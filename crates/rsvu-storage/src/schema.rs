@@ -36,7 +36,7 @@ use crate::ddl::{CORE_DDL, SEED_GLOBAL_META_SQL};
 pub fn init_schema(conn: &mut Connection) -> Result<(), RsvuError> {
     let existing_objects: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            "SELECT COUNT(*) FROM sqlite_master WHERE lower(name) NOT GLOB 'sqlite_*'",
             [],
             |r| r.get(0),
         )
@@ -325,7 +325,7 @@ mod tests {
         let foreign_path = tmp.path().join("foreign.db");
         let foreign = Connection::open(&foreign_path)?;
         foreign.execute_batch(
-            "CREATE TABLE legacy_junk (id INTEGER); INSERT INTO legacy_junk VALUES (42);",
+            "CREATE TABLE SQLiteCache (id INTEGER); INSERT INTO SQLiteCache VALUES (42);",
         )?;
         drop(foreign);
 
@@ -333,7 +333,7 @@ mod tests {
         assert!(matches!(foreign_open, Err(RsvuError::SelfCheckFailed(_))));
         let verify_foreign = Connection::open(&foreign_path)?;
         let table_count: i64 = verify_foreign.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            "SELECT COUNT(*) FROM sqlite_master WHERE lower(name) NOT GLOB 'sqlite_*'",
             [],
             |r| r.get(0),
         )?;

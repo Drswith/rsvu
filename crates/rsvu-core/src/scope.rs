@@ -470,6 +470,18 @@ mod tests {
             resolve_scope(&huge),
             Err(RsvuError::ScopeUnresolvable { .. })
         ));
+
+        let real_git_target = tmp.path().join("real-target-git");
+        fs::create_dir_all(&real_git_target)?;
+        let huge_gitfile = tmp.path().join("huge-gitfile-wt");
+        fs::create_dir_all(&huge_gitfile)?;
+        let mut gitfile_bytes = format!("gitdir: {}\n", real_git_target.display()).into_bytes();
+        gitfile_bytes.resize(17 * 1024, b'#');
+        fs::write(huge_gitfile.join(".git"), &gitfile_bytes)?;
+        assert!(matches!(
+            resolve_scope(&huge_gitfile),
+            Err(RsvuError::ScopeUnresolvable { .. })
+        ));
         Ok(())
     }
 }
