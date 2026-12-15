@@ -11,6 +11,7 @@ use rsvu_ingest::fts_bench::EvalQueryCase;
 use rsvu_ingest::{
     ExclusionPolicy, IngestOptions, Redactor, evaluate_frozen_v1_corpus, evaluate_fts_tokenizers,
     fts5_code_zh_callback, ingest_codex_jsonl_file, ingest_codex_jsonl_file_with_options,
+    search_frozen_scope_top5,
 };
 use rsvu_storage::{
     CustomTokenizer, MemoryBudget, StagedMessage, StoragePool, TokenizerKind, read_project_version,
@@ -491,16 +492,19 @@ fn fts5_tokenizer_selection_demonstrates_code_zh_advantage_on_synth_and_frozen_v
     )?;
     let ws_main_scope =
         resolve_scope(&frozen_scratch.join("ws/org_alpha/core_platform/packages/order-core"))?;
-    let trap_hits: i64 = pool_cz.with_reader(|r| {
-        r.query_row(
-            "SELECT COUNT(*) FROM fts_messages f JOIN messages m ON m.id = f.rowid
-             WHERE fts_messages MATCH '\"poll\"' AND m.repo_id = ?1
-               AND (m.worktree_id = ?2 OR (m.worktree_id = ?3 AND (m.redacted_content LIKE '%确认%' OR m.redacted_content LIKE '%拍板%')))
-               AND m.session_id = 'sess-a-003'",
-            rusqlite::params![ws_feat_scope.repo_id.as_str(), ws_feat_scope.worktree_id.as_str(), ws_main_scope.worktree_id.as_str()],
-            |row| row.get(0),
-        ).map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))
+    // Call production search path directly (no duplicated SQL!) and verify non-confirmed traps do not leak.
+    let top5 = pool_cz.with_reader(|r| {
+        search_frozen_scope_top5(
+            r,
+            &ws_feat_scope,
+            ws_main_scope.worktree_id.as_str(),
+            true,
+            "不要用 poll(2) 而是直接启 Tokio",
+        )
     })?;
-    assert_eq!(trap_hits, 0);
+    assert!(
+        top5.iter().all(|(sid, _)| sid != "sess-a-003"),
+        "non-confirmed trap session leaked across worktrees: {top5:?}"
+    );
     Ok(())
 }

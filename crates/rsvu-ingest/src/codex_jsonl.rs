@@ -181,18 +181,16 @@ pub fn ingest_codex_jsonl_file_with_options(
     };
 
     if let Some(prev) = &prev_cursor {
-        let persisted_opt: Option<PersistedIngestState> = prev
-            .db_cursor
-            .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok());
-        // Require a valid, non-reconciling PersistedIngestState at the current parser version;
-        // missing/legacy/corrupt snapshots trigger safe full reconciliation from offset 0.
+        let persisted_opt: Option<PersistedIngestState> =
+            prev.db_cursor.as_deref().and_then(parse_validated_snapshot);
+        // Validate snapshot structure AND domain Newtypes before accepting EOF fast-return or incremental continuation.
         if let Some(persisted) = persisted_opt
             && !persisted.reconciling
             && prev.fingerprint != RECONCILING_FINGERPRINT
             && prev.file_identity == file_identity
             && prev.parser_version == CODEX_PARSER_VERSION
             && file_len >= prev.byte_offset.as_u64()
+            && let Ok(active_state) = restore_active_state(persisted)
         {
             let prev_pos = prev.byte_offset.as_u64();
             let (prefix_hash, hasher_at_cursor) = hash_prefix(&mut file, prev_pos)?;
@@ -206,7 +204,6 @@ pub fn ingest_codex_jsonl_file_with_options(
                         commit: IngestCommitReport::default(),
                     });
                 }
-                let active_state = restore_active_state(persisted)?;
                 return ingest_from_offset(
                     pool,
                     &mut file,
@@ -242,6 +239,19 @@ pub fn ingest_codex_jsonl_file_with_options(
         opts,
         prev_cursor.is_some(),
     )
+}
+
+fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    if !obj.contains_key("active_workdir") {
+        return None;
+    }
+    let state: PersistedIngestState = serde_json::from_value(val).ok()?;
+    if state.state_schema != CODEX_PARSER_VERSION {
+        return None;
+    }
+    Some(state)
 }
 
 fn restore_active_state(p: PersistedIngestState) -> Result<ActiveStreamState, RsvuError> {

@@ -51,11 +51,15 @@ pub(crate) struct InlineAction {
     pub reverted: bool,
 }
 
-/// Minimal header deserialized first so unknown `type` events never fail parsing.
+/// Ultra-minimal header so unknown `type` events bypass all other field schemas cleanly.
 #[derive(Debug, Deserialize)]
 struct TypeHeader {
     #[serde(default)]
     r#type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TypedEventEnvelope {
     #[serde(default)]
     timestamp: Option<Value>,
     #[serde(default)]
@@ -109,11 +113,16 @@ pub(crate) fn parse_codex_line(
             category: "jsonl_parse",
             detail: format!("malformed JSONL record at byte offset {line_offset}"),
         })?;
-    let top_ts = header.timestamp.as_ref().and_then(parse_timestamp_value);
 
     match header.r#type.as_deref() {
         Some("session_meta") => {
-            let pl = header.payload.as_ref().and_then(Value::as_object);
+            let ev: TypedEventEnvelope =
+                serde_json::from_slice(trimmed_json).map_err(|_| RsvuError::Storage {
+                    category: "jsonl_parse",
+                    detail: format!("malformed session_meta at byte offset {line_offset}"),
+                })?;
+            let top_ts = ev.timestamp.as_ref().and_then(parse_timestamp_value);
+            let pl = ev.payload.as_ref().and_then(Value::as_object);
             let session_id = pl
                 .and_then(|m| m.get("session_id").or_else(|| m.get("id")))
                 .and_then(Value::as_str)
@@ -136,7 +145,13 @@ pub(crate) fn parse_codex_line(
             })
         }
         Some("response_item") => {
-            let Some(pl) = header.payload.as_ref().and_then(Value::as_object) else {
+            let ev: TypedEventEnvelope =
+                serde_json::from_slice(trimmed_json).map_err(|_| RsvuError::Storage {
+                    category: "jsonl_parse",
+                    detail: format!("malformed response_item at byte offset {line_offset}"),
+                })?;
+            let top_ts = ev.timestamp.as_ref().and_then(parse_timestamp_value);
+            let Some(pl) = ev.payload.as_ref().and_then(Value::as_object) else {
                 return Ok(ParsedCodexEvent::Ignored);
             };
             match pl.get("type").and_then(Value::as_str) {
@@ -156,11 +171,11 @@ pub(crate) fn parse_codex_line(
                         .map(extract_content_text)
                         .unwrap_or_default();
                     Ok(ParsedCodexEvent::Message {
-                        session_id: header.session_id,
+                        session_id: ev.session_id,
                         message_id,
-                        turn_seq: header.turn_seq,
+                        turn_seq: ev.turn_seq,
                         role,
-                        cwd: header.cwd,
+                        cwd: ev.cwd,
                         timestamp: top_ts,
                         content,
                         inline_action: None,

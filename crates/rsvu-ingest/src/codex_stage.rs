@@ -26,6 +26,7 @@ pub(crate) struct ActiveStreamState {
 impl ActiveStreamState {
     pub fn snapshot(&self, reconciling: bool) -> PersistedIngestState {
         PersistedIngestState {
+            state_schema: crate::codex_batch::CODEX_PARSER_VERSION,
             active_session_id: self.session_id.as_str().to_owned(),
             active_repo_id: self.scope.repo_id.as_str().to_owned(),
             active_worktree_id: self.scope.worktree_id.as_str().to_owned(),
@@ -140,26 +141,27 @@ pub(crate) fn apply_parsed_event(
             content,
             inline_action,
         } => {
-            let sid = match session_id.as_deref() {
+            let switched_session = match session_id.as_deref() {
                 Some(s) => {
                     let parsed_sid = SessionId::parse(s)?;
-                    if parsed_sid != state.session_id {
-                        state.session_id = parsed_sid.clone();
+                    let diff = parsed_sid != state.session_id;
+                    if diff {
+                        state.session_id = parsed_sid;
                         state.turn_seq = 0;
-                        state.excluded = false;
                         state.workdir = None;
                     }
-                    parsed_sid
+                    diff
                 }
-                None => state.session_id.clone(),
+                None => false,
             };
 
-            // Explicit `cwd` on a message inside an already-excluded session MUST NEVER bypass exclusion.
-            if state.excluded {
+            // Never allow an already-excluded session to bypass exclusion via inline `cwd`.
+            if !switched_session && state.excluded {
                 delta.state_after = state.snapshot(false);
                 return Ok(delta);
             }
 
+            let sid = state.session_id.clone();
             let (record_scope, active_base) = match cwd.as_deref().filter(|s| !s.trim().is_empty())
             {
                 Some(raw_cwd) => {
@@ -168,18 +170,32 @@ pub(crate) fn apply_parsed_event(
                         ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
                         ExclusionDecision::Excluded { .. }
                     ) {
+                        if switched_session {
+                            state.excluded = true;
+                            state.workdir = None;
+                        }
                         delta.state_after = state.snapshot(false);
                         return Ok(delta);
                     }
                     let Ok(resolved) = resolve_scope(&mapped) else {
+                        if switched_session {
+                            state.excluded = true;
+                            state.workdir = None;
+                        }
                         delta.state_after = state.snapshot(false);
                         return Ok(delta);
                     };
+                    state.excluded = false;
                     state.scope = resolved.clone();
                     state.workdir = Some(mapped.clone());
                     (resolved, Some(mapped))
                 }
-                None => (state.scope.clone(), state.workdir.clone()),
+                None => {
+                    if switched_session {
+                        state.excluded = false;
+                    }
+                    (state.scope.clone(), state.workdir.clone())
+                }
             };
 
             if ctx

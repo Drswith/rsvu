@@ -102,25 +102,39 @@ impl ExclusionPolicy {
     }
 
     /// Checks whether a message body or command argument references a path matching an excluded rule,
-    /// resolving any symlink targets relative to `base_dir` (or directly if absolute).
+    /// resolving any symlink targets relative to `base_dir` (including single-component names like `alias`).
     #[must_use]
     pub fn contains_excluded_path_reference_with_base(
         &self,
         text: &str,
         base_dir: Option<&Path>,
     ) -> Option<String> {
-        if !text.contains('/') && !text.contains('\\') {
+        let has_sep = text.contains('/') || text.contains('\\');
+        if !has_sep && base_dir.is_none() {
             return None;
         }
         for token in text.split(|c: char| {
             c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']')
         }) {
-            if !token.contains('/') && !token.contains('\\') {
+            if token.is_empty() {
                 continue;
             }
             let normalized = token.replace('\\', "/");
-            if let Some(rule_id) = self.match_path_with_base(Path::new(&normalized), base_dir) {
-                return Some(rule_id);
+            if token.contains('/') || token.contains('\\') {
+                if let Some(rule_id) = self.match_path_with_base(Path::new(&normalized), base_dir) {
+                    return Some(rule_id);
+                }
+            } else if let Some(base) = base_dir {
+                // Single-component token (e.g., `cat alias` where `alias -> ../.ssh`).
+                let candidate = base.join(&normalized);
+                if fs::symlink_metadata(&candidate).is_ok()
+                    && let Some(rule_id) = self.match_path_with_base(&candidate, None)
+                {
+                    return Some(rule_id);
+                }
+                if let Some(rule_id) = self.match_lexical(Path::new(&normalized)) {
+                    return Some(rule_id);
+                }
             }
         }
         None

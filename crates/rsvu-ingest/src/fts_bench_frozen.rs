@@ -70,6 +70,77 @@ struct ExpectedEvidence {
     message_id: String,
 }
 
+const FROZEN_SCOPED_SEARCH_SQL: &str = "
+    SELECT m.session_id, m.message_id
+    FROM fts_messages f
+    JOIN messages m ON m.id = f.rowid
+    WHERE fts_messages MATCH ?1
+      AND m.repo_id = ?2
+      AND (
+          m.worktree_id = ?3
+          OR (
+              ?4 = 1
+              AND m.worktree_id = ?5
+              AND (
+                  m.redacted_content LIKE '%确认%'
+                  OR m.redacted_content LIKE '%拍板%'
+              )
+          )
+      )
+    ORDER BY bm25(fts_messages)
+    LIMIT 5";
+
+/// Executes the scoped BM25 Top-5 search used by the frozen benchmark (`P2-1`).
+pub fn search_frozen_scope_top5(
+    conn: &rusqlite::Connection,
+    scope: &ResolvedScope,
+    main_wt_id: &str,
+    requires_confirmed: bool,
+    prompt: &str,
+) -> Result<Vec<(String, String)>, RsvuError> {
+    let mut stmt = conn
+        .prepare(FROZEN_SCOPED_SEARCH_SQL)
+        .map_err(|e| RsvuError::Storage {
+            category: "frozen_query_prep",
+            detail: e.to_string(),
+        })?;
+    let allow_shared_main = i64::from(u8::from(requires_confirmed));
+    let fts_expr = build_fair_or_query(prompt);
+    execute_scoped_stmt(&mut stmt, &fts_expr, scope, allow_shared_main, main_wt_id)
+}
+
+fn execute_scoped_stmt(
+    stmt: &mut rusqlite::Statement<'_>,
+    fts_expr: &str,
+    scope: &ResolvedScope,
+    allow_shared_main: i64,
+    main_wt_id: &str,
+) -> Result<Vec<(String, String)>, RsvuError> {
+    let mut top5 = Vec::new();
+    let rows = stmt
+        .query_map(
+            params![
+                fts_expr,
+                scope.repo_id.as_str(),
+                scope.worktree_id.as_str(),
+                allow_shared_main,
+                main_wt_id,
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(|e| RsvuError::Storage {
+            category: "frozen_query_exec",
+            detail: e.to_string(),
+        })?;
+    for r in rows {
+        top5.push(r.map_err(|e| RsvuError::Storage {
+            category: "frozen_query_row",
+            detail: e.to_string(),
+        })?);
+    }
+    Ok(top5)
+}
+
 /// Evaluates all 3 FTS5 tokenizers across the full read-only `fixtures/frozen/v1` corpus and 43 positive queries.
 pub fn evaluate_frozen_v1_corpus(
     fixtures_root: &Path,
@@ -201,26 +272,7 @@ pub fn evaluate_frozen_v1_corpus(
 
         pool.with_reader(|r| {
             let mut stmt = r
-                .prepare(
-                    "SELECT m.session_id, m.message_id
-                     FROM fts_messages f
-                     JOIN messages m ON m.id = f.rowid
-                     WHERE fts_messages MATCH ?1
-                       AND m.repo_id = ?2
-                       AND (
-                           m.worktree_id = ?3
-                           OR (
-                               ?4 = 1
-                               AND m.worktree_id = ?5
-                               AND (
-                                   m.redacted_content LIKE '%确认%'
-                                   OR m.redacted_content LIKE '%拍板%'
-                               )
-                           )
-                       )
-                     ORDER BY bm25(fts_messages)
-                     LIMIT 5",
-                )
+                .prepare(FROZEN_SCOPED_SEARCH_SQL)
                 .map_err(|e| RsvuError::Storage {
                     category: "frozen_query_prep",
                     detail: e.to_string(),
@@ -239,28 +291,13 @@ pub fn evaluate_frozen_v1_corpus(
 
                 for round in 0..rounds {
                     let t0 = Instant::now();
-                    let mut top5 = Vec::new();
-                    let rows = stmt
-                        .query_map(
-                            params![
-                                fts_expr,
-                                scope.repo_id.as_str(),
-                                scope.worktree_id.as_str(),
-                                allow_shared_main,
-                                main_wt_id,
-                            ],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                        )
-                        .map_err(|e| RsvuError::Storage {
-                            category: "frozen_query_exec",
-                            detail: format!("{}: {e}", q.query_id),
-                        })?;
-                    for r in rows {
-                        top5.push(r.map_err(|e| RsvuError::Storage {
-                            category: "frozen_query_row",
-                            detail: format!("{}: {e}", q.query_id),
-                        })?);
-                    }
+                    let top5 = execute_scoped_stmt(
+                        &mut stmt,
+                        &fts_expr,
+                        scope,
+                        allow_shared_main,
+                        main_wt_id,
+                    )?;
                     let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                     latencies_us.push(us);
                     if round == 0 {

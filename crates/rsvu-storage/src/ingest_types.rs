@@ -93,6 +93,8 @@ pub struct ActionExitUpdate {
 /// Exact parser stream state atomically persisted alongside `source_progress.byte_offset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedIngestState {
+    /// Snapshot schema version (must equal `CODEX_PARSER_VERSION`).
+    pub state_schema: u32,
     /// Active session identifier at the committed cursor offset.
     pub active_session_id: String,
     /// Active repository identity (`RepoId`) at the committed cursor offset.
@@ -104,7 +106,6 @@ pub struct PersistedIngestState {
     /// Whether the active directory was a Git worktree.
     pub active_is_git: bool,
     /// Optional resolved active session working directory path for relative action path exclusion.
-    #[serde(default)]
     pub active_workdir: Option<String>,
     /// Active `turn_seq` counter at the committed cursor offset.
     pub active_turn_seq: u32,
