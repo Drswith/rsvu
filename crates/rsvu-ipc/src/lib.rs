@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+mod client_connect;
+mod frame_io;
 pub mod lock;
 pub mod mcp;
 pub mod protocol;
@@ -9,11 +11,14 @@ pub mod runtime_paths;
 pub mod upgrade;
 
 pub use client::{IpcCancelSender, IpcClient, connect_or_spawn_daemon};
+pub use frame_io::{
+    read_frame_bounded, read_frame_bounded_until, write_frame_bounded, write_frame_bounded_until,
+};
 pub use lock::AdvisoryLock;
 pub use protocol::{
     DEFAULT_MAX_RESPONSE_BYTES, IPC_PROTOCOL_VERSION, IpcEnvelope, IpcError, IpcErrorCode,
     IpcRequest, IpcResponse, IpcResponseEnvelope, MAX_IPC_FRAME_BYTES, MIN_COMPAT_PROTOCOL_VERSION,
-    RequestContext, SearchScopeMode, is_ipc_timeout, read_frame_bounded, write_frame_bounded,
+    RequestContext, SearchScopeMode, is_ipc_timeout,
 };
 pub use runtime_paths::{
     RuntimePaths, ensure_private_dir_at, open_private_file_nofollow, write_private_file_nofollow,

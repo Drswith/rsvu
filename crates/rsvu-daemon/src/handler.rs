@@ -16,9 +16,7 @@ use rsvu_ipc::{
 use rsvu_storage::StoragePool;
 
 use crate::config::{DaemonConfig, DaemonMetrics, SanitizedLogRecord, SanitizedLogSink};
-use crate::handler_helpers::{
-    audit_snapshot_delta, error_tag, handle_hello, map_rsvu_error, run_slow_query_hook,
-};
+use crate::handler_helpers::{error_tag, handle_hello, map_rsvu_error, run_slow_query_hook};
 use crate::inflight::InFlightEntry;
 use crate::writer_queue::{ForgetOutcome, IngestJob, WriterQueueHandle};
 
@@ -183,7 +181,6 @@ impl HandlerState {
         }
 
         self.metrics.reads_started.fetch_add(1, Ordering::Relaxed);
-        let audit_before = self.engine.audit_snapshot();
         let read_res = self.pool.with_reader_cancellable(
             &entry.cancel,
             Duration::from_millis(self.config.read_timeout_ms),
@@ -201,24 +198,25 @@ impl HandlerState {
                     max_context_chars: max_context_chars.max(64),
                     include_global_rules,
                 };
-                self.engine.query_project_with_conn(conn, &req)
+                self.engine.query_project_with_conn_audited(conn, &req)
             },
         );
         match read_res {
-            Ok(resp) => match serde_json::to_value(&resp) {
-                Ok(data) => {
-                    let audit_after = self.engine.audit_snapshot();
-                    let delta = audit_snapshot_delta(&audit_before, &audit_after);
-                    IpcResponse::HookPrompt {
+            Ok((resp, req_audit)) => {
+                match (
+                    serde_json::to_value(&resp),
+                    serde_json::to_value(&req_audit),
+                ) {
+                    (Ok(data), Ok(audit)) => IpcResponse::HookPrompt {
                         data,
-                        audit: serde_json::to_value(delta).ok(),
-                    }
+                        audit: Some(audit),
+                    },
+                    _ => IpcResponse::Error(IpcError {
+                        code: IpcErrorCode::Internal,
+                        message: "failed to encode hook response".to_owned(),
+                    }),
                 }
-                Err(_) => IpcResponse::Error(IpcError {
-                    code: IpcErrorCode::Internal,
-                    message: "failed to encode hook response".to_owned(),
-                }),
-            },
+            }
             Err(RsvuError::Cancelled) => {
                 self.metrics.reads_cancelled.fetch_add(1, Ordering::Relaxed);
                 IpcResponse::Error(map_rsvu_error(RsvuError::Cancelled))
