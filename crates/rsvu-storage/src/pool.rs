@@ -264,6 +264,46 @@ impl StoragePool {
         out
     }
 
+    /// Reserves one bounded reader slot from this pool for an external source read pass.
+    ///
+    /// Flushes idle cached pages on the held internal reader via `PRAGMA shrink_memory` and
+    /// supplies `budget.reader_cache_kib` so the external connection stays inside the unified
+    /// `sqlite3_hard_heap_limit64` quota (`DRS-204`).
+    pub fn with_external_reader_slot<T, F>(&self, timeout: Duration, f: F) -> Result<T, RsvuError>
+    where
+        F: FnOnce(u32) -> Result<T, RsvuError>,
+    {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &self.readers;
+        let mut guard = lock.lock().map_err(|_| RsvuError::LockPoisoned)?;
+        let conn = loop {
+            if let Some(c) = guard.pop() {
+                break c;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RsvuError::SqliteBusy);
+            }
+            let wait_slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, wait_slice)
+                .map_err(|_| RsvuError::LockPoisoned)?;
+            guard = next_guard;
+        };
+        drop(guard);
+
+        let slot = ReaderSlot {
+            pool: self,
+            conn: Some(conn),
+        };
+        if let Some(conn_ref) = slot.conn.as_ref() {
+            let _ = conn_ref.execute_batch("PRAGMA shrink_memory;");
+        }
+        f(self.budget.reader_cache_kib)
+    }
+
     /// Reads back PRAGMAs, compile options, and global heap limits to verify runtime invariants.
     pub fn self_check(&self) -> Result<SelfCheckReport, RsvuError> {
         let writer_inv =

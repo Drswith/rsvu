@@ -3,6 +3,10 @@
 
 pub mod budget;
 pub(crate) mod ddl;
+pub mod external_wal;
+pub mod external_wal_backup;
+pub(crate) mod external_wal_pk;
+pub mod external_wal_sync;
 pub(crate) mod ingest_actions;
 pub(crate) mod ingest_reconcile;
 pub mod ingest_store;
@@ -13,6 +17,14 @@ pub(crate) mod pool_conn;
 pub mod schema;
 
 pub use budget::{MemoryBudget, SelfCheckReport};
+pub use external_wal::{
+    EXTERNAL_DB_CURSOR_VERSION, ExternalDbCursor, ExternalOpenConfig, ExternalRow,
+    ExternalRowChange, ExternalSyncDeferReason, ExternalSyncOutcome, ExternalSyncReport,
+    ExternalSyncTelemetry, ExternalTableSpec, SqlKeyValue, can_use_apfs_clonefile,
+    open_external_readonly, validate_sql_ident,
+};
+pub use external_wal_backup::BackupFallbackPolicy;
+pub use external_wal_sync::sync_external_sqlite_source;
 pub use ingest_store::{
     apply_purge_source_rows_in_tx, apply_source_batch_in_tx, commit_source_batch,
     load_source_cursor, load_source_resume_state, purge_source_rows_except, verify_fts_integrity,

@@ -302,7 +302,7 @@ pub fn verify_fts_integrity(conn: &mut Connection) -> Result<(), RsvuError> {
     Ok(())
 }
 
-fn write_source_progress(
+pub(crate) fn write_source_progress(
     tx: &Transaction<'_>,
     host: &str,
     source_id: &SourceId,
