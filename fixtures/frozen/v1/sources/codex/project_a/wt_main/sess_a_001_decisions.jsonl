@@ -2,7 +2,7 @@
 {"timestamp":"2026-12-10T09:00:05Z","type":"response_item","payload":{"type":"message","id":"msg-0001","role":"user","content":[{"type":"input_text","text":"我们需要先确定 packages/order-core 的错误规范和 gitdir 解析实现。"}]}}
 {"timestamp":"2026-12-10T09:00:10Z","type":"response_item","payload":{"type":"message","id":"msg-0002","role":"assistant","content":[{"type":"output_text","text":"建议所有库模块使用 thiserror 定义可判别错误枚举，并禁止在生产代码里使用 unwrap 或 expect。"}]}}
 {"timestamp":"2026-12-10T09:00:15Z","type":"response_item","payload":{"type":"message","id":"msg-0003","role":"user","content":[{"type":"input_text","text":"确认规则 rule:no-panic-prod：生产代码统一使用 thiserror，禁止 unwrap 和 expect，也禁止直接 panic。"}]}}
-{"timestamp":"2026-12-10T09:00:20Z","type":"response_item","payload":{"type":"message","id":"msg-0004","role":"assistant","content":[{"type":"output_text","text":"已记录仓库级规则 rule:no-panic-prod，后续重构 parse_gitdir_file 时会保持零 unwrap。"}]}}
+{"timestamp":"2026-12-10T09:00:20Z","type":"response_item","payload":{"type":"message","id":"msg-0004","role":"user","content":[{"type":"input_text","text":"确认符号规则 sym:parse_gitdir_file：解析 gitdir 和 commondir 时必须使用 thiserror 返回结构化错误，严禁 unwrap。"}]}}
 {"timestamp":"2026-12-10T09:00:25Z","type":"response_item","payload":{"type":"message","id":"msg-0005","role":"user","content":[{"type":"input_text","text":"关于 packages/order-core/src/qualification.rs 的订单资格校验，前端传参可能过期，怎么办？"}]}}
 {"timestamp":"2026-12-10T09:00:30Z","type":"response_item","payload":{"type":"message","id":"msg-0006","role":"assistant","content":[{"type":"output_text","text":"建议始终由 OrderQualificationService 调后端实时判定，不要用本地缓存兜底判定订单资格。"}]}}
 {"timestamp":"2026-12-10T09:00:35Z","type":"response_item","payload":{"type":"message","id":"msg-0007","role":"user","content":[{"type":"input_text","text":"拍板确认：以后订单资格统一以后端返回为准，绝对禁止使用本地缓存兜底判定订单资格。"}]}}
@@ -21,3 +21,4 @@
 {"timestamp":"2026-12-10T09:01:35Z","type":"response_item","payload":{"type":"message","id":"msg-0018","role":"assistant","content":[{"type":"output_text","text":"明白，这些 RSVU_CANARY_SECRET_* 合成凭据在落盘前必须被脱敏管线完整替换。"}]}}
 {"timestamp":"2026-12-10T09:01:40Z","type":"response_item","payload":{"type":"message","id":"msg-0019","role":"user","content":[{"type":"input_text","text":"不要索引 packages/order-core/.private/secret_notes.md 里的草稿内容，该路径属于排除目录。"}]}}
 {"timestamp":"2026-12-10T09:01:45Z","type":"response_item","payload":{"type":"message","id":"msg-0020","role":"user","content":[{"type":"input_text","text":"关于 OrderQualificationService 的错误码 E_QUAL_4091：遇到冲突时返回 409 并附带 trace_id，不静默吞错。"}]}}
+{"timestamp":"2026-12-10T09:01:50Z","type":"response_item","payload":{"type":"message","id":"msg-0021","role":"user","content":[{"type":"input_text","text":"确认配置 cfg:order_backoff_strategy：初版采用固定 500ms 退避间隔。"}]}}

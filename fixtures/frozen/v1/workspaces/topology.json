@@ -95,5 +95,97 @@
       "monorepo_subpath": "",
       "verification_goal": "非 Git 目录 repo_id == worktree_id 回退与隔离"
     }
-  }
+  },
+  "noise_workspaces": [
+    {
+      "workspace_key": "noise_2x_001",
+      "tier": "2x",
+      "rel_path": "noise_org/unrelated_proj_101",
+      "session_id": "noise-2x-001"
+    },
+    {
+      "workspace_key": "noise_2x_002",
+      "tier": "2x",
+      "rel_path": "noise_org/unrelated_proj_102",
+      "session_id": "noise-2x-002"
+    },
+    {
+      "workspace_key": "noise_2x_003",
+      "tier": "2x",
+      "rel_path": "noise_org/unrelated_proj_103",
+      "session_id": "noise-2x-003"
+    },
+    {
+      "workspace_key": "noise_5x_001",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_501",
+      "session_id": "noise-5x-001"
+    },
+    {
+      "workspace_key": "noise_5x_002",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_502",
+      "session_id": "noise-5x-002"
+    },
+    {
+      "workspace_key": "noise_5x_003",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_503",
+      "session_id": "noise-5x-003"
+    },
+    {
+      "workspace_key": "noise_5x_004",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_504",
+      "session_id": "noise-5x-004"
+    },
+    {
+      "workspace_key": "noise_5x_005",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_505",
+      "session_id": "noise-5x-005"
+    },
+    {
+      "workspace_key": "noise_5x_006",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_506",
+      "session_id": "noise-5x-006"
+    },
+    {
+      "workspace_key": "noise_5x_007",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_507",
+      "session_id": "noise-5x-007"
+    },
+    {
+      "workspace_key": "noise_5x_008",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_508",
+      "session_id": "noise-5x-008"
+    },
+    {
+      "workspace_key": "noise_5x_009",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_509",
+      "session_id": "noise-5x-009"
+    },
+    {
+      "workspace_key": "noise_5x_010",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_510",
+      "session_id": "noise-5x-010"
+    },
+    {
+      "workspace_key": "noise_5x_011",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_511",
+      "session_id": "noise-5x-011"
+    },
+    {
+      "workspace_key": "noise_5x_012",
+      "tier": "5x",
+      "rel_path": "noise_org/unrelated_proj_512",
+      "session_id": "noise-5x-012"
+    }
+  ]
 }

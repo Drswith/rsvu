@@ -197,7 +197,7 @@ def verify_sources_and_stats(
     base_recs, base_turns, _ = parse_jsonl_turns(base_raw, initial_turn_seq=0)
     app_recs, total_turns, _ = parse_jsonl_turns(app_raw, initial_turn_seq=base_turns)
 
-    assert_true(200 <= base_turns <= 500, f"long_session_base_messages {base_turns} out of 200-500")
+    assert_true(base_turns == 320, f"long_session_base_messages must be 320, got {base_turns}")
     assert_true(stats["long_session_base_messages"] == base_turns, "long_session_base_messages mismatch")
     assert_true(stats["long_session_base_lines"] == len(base_recs), "long_session_base_lines mismatch")
     assert_true(stats["long_session_base_bytes"] == len(base_raw), "long_session_base_bytes mismatch")
@@ -208,11 +208,13 @@ def verify_sources_and_stats(
     assert_true(stats["long_session_append_lines"] == len(app_recs), "long_session_append_lines mismatch")
     assert_true(stats["long_session_append_bytes"] == len(app_raw), "long_session_append_bytes mismatch")
 
-    # Concatenated unique IDs and Phase A-D structural checks
+    # Concatenated unique IDs and strict Phase A-D ordering & turn checks
     seen_ids: set[str] = set()
-    has_d1_early = False
-    has_c1_early = False
-    has_c1_restore = False
+    d1_turn: int | None = None
+    c1_turn: int | None = None
+    phase_b_user_turns: set[int] = set()
+    c1_restore_turn: int | None = None
+    tool_shock_turn: int | None = None
     max_single_tool_bytes = 0
     for rec in base_recs + app_recs:
         obj = rec["obj"]
@@ -221,23 +223,34 @@ def verify_sources_and_stats(
             pid = payload["id"]
             assert_true(pid not in seen_ids, f"Duplicate response_item id across base+appends: {pid}")
             seen_ids.add(pid)
+            tseq = rec["turn_seq"]
             if payload.get("type") == "message":
+                role = payload.get("role")
                 txt = "".join(c.get("text", "") for c in payload.get("content", []))
-                if rec["turn_seq"] < 30 and "rule:long-session-batch-commit" in txt:
-                    has_d1_early = True
-                if rec["turn_seq"] < 30 and "plan_x_incremental_compaction" in txt and "放弃" in txt:
-                    has_c1_early = True
-                if rec["turn_seq"] > base_turns and "恢复方案 X" in txt and "plan_x_incremental_compaction" in txt:
-                    has_c1_restore = True
+                if role == "user" and 321 <= tseq <= 370:
+                    phase_b_user_turns.add(tseq)
+                if role == "user" and "rule:long-session-batch-commit" in txt and "早期确认决策 D1" in txt:
+                    d1_turn = tseq
+                if role == "user" and "plan_x_incremental_compaction" in txt and "放弃" in txt and tseq < 30:
+                    c1_turn = tseq
+                if c1_restore_turn is None and role == "user" and "明确恢复方案 X" in txt and "plan_x_incremental_compaction" in txt and tseq > base_turns:
+                    c1_restore_turn = tseq
             elif payload.get("type") == "function_call_output":
                 out_len = len(payload.get("output", "").encode("utf-8"))
+                if out_len >= 2 * 1024 * 1024:
+                    tool_shock_turn = tseq
                 if out_len > max_single_tool_bytes:
                     max_single_tool_bytes = out_len
 
-    assert_true(has_d1_early, "Long session Phase A missing early D1")
-    assert_true(has_c1_early, "Long session Phase A missing early C1 abandonment")
-    assert_true((total_turns - base_turns) >= 50, "Long session Phase B needs >= 50 append turns")
-    assert_true(has_c1_restore, "Long session Phase C missing restoration turn")
+    assert_true(d1_turn == 10, f"Phase A D1 expected at turn 10, got {d1_turn}")
+    assert_true(c1_turn == 17, f"Phase A C1 abandonment expected at turn 17, got {c1_turn}")
+    assert_true(phase_b_user_turns == set(range(321, 371)), "Phase B missing continuous user turns 321..=370")
+    assert_true(c1_restore_turn == 371, f"Phase C restoration expected at turn 371, got {c1_restore_turn}")
+    assert_true(tool_shock_turn == 373, f"Phase D >= 2 MiB tool output expected at turn 373, got {tool_shock_turn}")
+    assert_true(
+        d1_turn < c1_turn < 321 and 370 < c1_restore_turn < tool_shock_turn,
+        "Phase A-D event sequence invariant violated",
+    )
     assert_true(
         max_single_tool_bytes >= 2 * 1024 * 1024,
         f"Long session Phase D missing >= 2 MiB single tool output (got {max_single_tool_bytes})",
@@ -262,19 +275,32 @@ def verify_oracles(
     base_bytes = by_rel[base_rel].read_bytes()
     app_bytes = by_rel[app_rel].read_bytes()
 
-    # Precompute turn_seq map per core file (continuing base_turns into appends)
-    turn_maps: dict[str, dict[int, tuple[str, int]]] = {}
+    # Precompute turn_seq map and session metadata per core file (continuing base_turns into appends)
+    turn_maps: dict[str, dict[int, tuple[str, int, dict[str, Any]]]] = {}
+    file_meta: dict[str, tuple[str, str]] = {}
     _, base_turns, _ = parse_jsonl_turns(base_bytes, 0)
     for rel, path in by_rel.items():
         if "scale_noise/" in rel:
             continue
         init_turn = base_turns if rel == app_rel else 0
         recs, _, _ = parse_jsonl_turns(path.read_bytes(), init_turn)
-        turn_maps[rel] = {r["offset"]: (r["obj"]["payload"]["id"], r["turn_seq"]) for r in recs if r["obj"].get("type") == "response_item"}
+        if recs and recs[0]["obj"].get("type") == "session_meta":
+            pl = recs[0]["obj"]["payload"]
+            file_meta[rel] = (pl["session_id"], pl["cwd"])
+        turn_maps[rel] = {
+            r["offset"]: (r["obj"]["payload"]["id"], r["turn_seq"], r["obj"]["payload"])
+            for r in recs
+            if r["obj"].get("type") == "response_item"
+        }
+    if base_rel in file_meta:
+        file_meta[app_rel] = file_meta[base_rel]
 
-    def verify_evidence_loc(ev: dict[str, Any], ctx: str) -> None:
+    def verify_evidence_loc(ev: dict[str, Any], ctx: str) -> tuple[str, dict[str, Any]]:
         rel = ev.get("source_rel_path") or core_basename_to_rel.get(ev["source_id"])
         assert_true(rel in by_rel, f"Unknown source in {ctx}: {ev}")
+        assert_true(Path(rel).name == ev["source_id"], f"source_id != basename(source_rel_path) in {ctx}")
+        meta_sid, _ = file_meta[rel]
+        assert_true(ev["session_id"] == meta_sid, f"session_id mismatch in {ctx}: {ev['session_id']} != {meta_sid}")
         raw = by_rel[rel].read_bytes()
         off = ev["byte_offset"]
         assert_true(0 <= off < len(raw), f"Offset out of range in {ctx}")
@@ -282,7 +308,7 @@ def verify_oracles(
         rec = json.loads(raw[off:nl].decode("utf-8"))
         assert_true(rec["type"] == "response_item", f"Evidence must be response_item in {ctx}")
         assert_true(rec["payload"]["id"] == ev["message_id"], f"message_id mismatch in {ctx}")
-        _, actual_turn = turn_maps[rel][off]
+        _, actual_turn, payload = turn_maps[rel][off]
         assert_true(actual_turn == ev["turn_seq"], f"turn_seq mismatch in {ctx}: {ev['turn_seq']} != {actual_turn}")
         if rel == app_rel:
             concat_off = ev.get("concatenated_byte_offset")
@@ -294,19 +320,26 @@ def verify_oracles(
             nl2 = concat_raw.find(b"\n", concat_off)
             rec2 = json.loads(concat_raw[concat_off:nl2].decode("utf-8"))
             assert_true(rec2["payload"]["id"] == ev["message_id"], f"Concatenated lookup failed in {ctx}")
+        return rel, payload
 
-    # 0. Verify preload_anchors in manifest
+    # 0. Verify preload_anchors in manifest (scope, cwd, role, and evidence consistency)
     anchors = manifest.get("preload_anchors", {})
     assert_true(len(anchors) >= 15, "preload_anchors missing or too small")
     for a_key, a_val in anchors.items():
-        verify_evidence_loc(a_val, f"preload_anchor:{a_key}")
-        assert_true(a_val["workspace_key"] in workspaces, f"Bad workspace_key in preload_anchor:{a_key}")
+        rel, payload = verify_evidence_loc(a_val, f"preload_anchor:{a_key}")
+        wk = a_val["workspace_key"]
+        assert_true(wk in workspaces, f"Bad workspace_key in preload_anchor:{a_key}")
+        expected_cwd = f"/workspace/{workspaces[wk]['rel_path']}"
+        assert_true(file_meta[rel][1] == expected_cwd, f"cwd mismatch for preload_anchor:{a_key}")
+        if a_val["scope_level"] in ("repo_confirmed", "subpackage_rule", "worktree_confirmed"):
+            assert_true(payload.get("role") == "user", f"Confirmed anchor {a_key} must be user-confirmed")
 
-    # 1. positive_queries.jsonl (every query must have >= 1 expected_top5_decisions)
+    # 1. positive_queries.jsonl (clean Hit@5 denominator + cross-session supersession check)
     pos_lines = (oracles / "positive_queries.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(pos_lines) >= 42, f"Expected >= 42 positive queries, got {len(pos_lines)}")
     slices_seen: set[str] = set()
     confirmed_queries = 0
+    cross_session_supersession_count = 0
     for line in pos_lines:
         q = json.loads(line)
         assert_true(q["workspace_key"] in workspaces, f"Invalid workspace_key in {q['query_id']}")
@@ -314,25 +347,42 @@ def verify_oracles(
         slices_seen.add(q["query_slice"])
         if q.get("requires_confirmed_decision"):
             confirmed_queries += 1
+        ev_sessions: set[str] = set()
         for dec in q["expected_top5_decisions"]:
             for ev in dec["expected_evidence"]:
                 verify_evidence_loc(ev, q["query_id"])
+                ev_sessions.add(ev["session_id"])
+        if q["query_slice"] == "supersession_lifecycle" and len(ev_sessions) >= 2:
+            cross_session_supersession_count += 1
     assert_true(slices_seen == REQUIRED_QUERY_SLICES, f"Missing query_slice(s): {REQUIRED_QUERY_SLICES - slices_seen}")
     assert_true(confirmed_queries >= 18, f"Expected >= 18 confirmed queries, got {confirmed_queries}")
+    assert_true(cross_session_supersession_count >= 1, "Expected >= 1 true cross-session supersession query")
 
-    # 2. legacy_misjudgments.jsonl (verify actual trigger_source + trigger_turn_seq exist)
+    # 2. legacy_misjudgments.jsonl (verify actual trigger_source, trigger_turn_seq, excerpt & assertions)
     mis_lines = (oracles / "legacy_misjudgments.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(mis_lines) >= 12, f"Expected >= 12 misjudgments, got {len(mis_lines)}")
     mis_cats: set[str] = set()
     for line in mis_lines:
         m = json.loads(line)
         mis_cats.add(m["category"])
+        assert_true(m["workspace_key"] in workspaces, f"Bad workspace_key in {m['case_id']}")
         rel = core_basename_to_rel[m["trigger_source"]]
-        valid_turns = {t for _, t in turn_maps[rel].values()}
-        assert_true(
-            m["trigger_turn_seq"] in valid_turns,
-            f"trigger_turn_seq {m['trigger_turn_seq']} not found in {rel} for {m['case_id']}",
-        )
+        turn_texts = []
+        for _, tseq, pl in turn_maps[rel].values():
+            if tseq == m["trigger_turn_seq"]:
+                if pl.get("type") == "message":
+                    turn_texts.append("".join(c.get("text", "") for c in pl.get("content", [])))
+                elif pl.get("type") == "function_call_output":
+                    turn_texts.append(pl.get("output", ""))
+        assert_true(bool(turn_texts), f"trigger_turn_seq {m['trigger_turn_seq']} not found in {rel} for {m['case_id']}")
+        assertion = m.get("rsvu_expected_assertion", {})
+        assert_true(isinstance(assertion, dict) and len(assertion) >= 2, f"Missing assertion in {m['case_id']}")
+        if "active_topic_key" in assertion:
+            topic_tail = assertion["active_topic_key"].split(":", 1)[-1]
+            assert_true(
+                any(topic_tail in txt or assertion["active_summary_must_affirm"] in txt for txt in turn_texts),
+                f"{m['case_id']} trigger turn text does not match active_topic_key",
+            )
     for req in ("state_edit_not_abandonment", "restored_plan_no_stale_ban", "quote_or_negation_or_transient_retry"):
         assert_true(req in mis_cats, f"Missing misjudgment category: {req}")
 
@@ -389,7 +439,12 @@ def verify_oracles(
     assert_true(cnt_b_sib >= 20, f"sibling_subpackage count {cnt_b_sib} < 20")
     assert_true(cnt_b_near >= 20, f"lexical_near_miss count {cnt_b_near} < 20")
 
-    # 4. privacy_and_forgetting.jsonl (content-level verification)
+    # 4. privacy_and_forgetting.jsonl (content-level + cross-scope verification)
+    core_texts_by_cwd: dict[str, str] = {}
+    for rel, (_, cwd) in file_meta.items():
+        core_texts_by_cwd.setdefault(cwd, "")
+        core_texts_by_cwd[cwd] += by_rel[rel].read_text(encoding="utf-8") + "\n"
+
     priv_lines = (oracles / "privacy_and_forgetting.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(priv_lines) >= 10, f"Expected >= 10 privacy cases, got {len(priv_lines)}")
     for line in priv_lines:
@@ -411,8 +466,13 @@ def verify_oracles(
             nl = raw.find(b"\n", off)
             assert_true(p["forbidden_marker"] in raw[off:nl].decode("utf-8"), f"{p['case_id']} marker missing")
         else:
+            q_wk = p["query_workspace"]
+            q_cwd = f"/workspace/{workspaces[q_wk]['rel_path']}"
+            q_corpus = core_texts_by_cwd.get(q_cwd, "")
+            other_corpus = "\n".join(txt for c, txt in core_texts_by_cwd.items() if c != q_cwd)
             for marker in p["forbidden_markers"]:
-                assert_true(marker in all_codex_corpus, f"{p['case_id']} marker '{marker}' absent from corpus")
+                assert_true(marker in other_corpus, f"{p['case_id']} marker '{marker}' absent from other scopes")
+                assert_true(marker not in q_corpus, f"{p['case_id']} marker '{marker}' leaked into query_workspace corpus")
 
     # Verify manifest oracle_summary matches exact counts
     osumm = manifest["oracle_summary"]
@@ -425,9 +485,16 @@ def verify_oracles(
     assert_true(osumm["privacy_and_forgetting_cases"] == len(priv_lines), "oracle_summary privacy mismatch")
 
 
-def verify_materialize_skeleton(root: Path) -> None:
+def verify_materialize_skeleton(root: Path, by_rel: dict[str, Path]) -> None:
     topo = json.loads((root / "workspaces" / "topology.json").read_text(encoding="utf-8"))
     script = root / "workspaces" / "materialize_git_skeleton.sh"
+
+    # Verify non-empty directory is refused
+    with tempfile.TemporaryDirectory(prefix="rsvu_topo_nonempty_") as tmp_ne:
+        (Path(tmp_ne) / "existing_file.txt").write_text("keep", encoding="utf-8")
+        r_ne = subprocess.run(["bash", str(script), tmp_ne], capture_output=True, text=True)
+        assert_true(r_ne.returncode != 0, "materialize_git_skeleton.sh must refuse non-empty target directory")
+
     with tempfile.TemporaryDirectory(prefix="rsvu_topo_test_") as tmp:
         proc = subprocess.run(
             ["bash", str(script), tmp],
@@ -449,6 +516,24 @@ def verify_materialize_skeleton(root: Path) -> None:
             expected_path = (Path(topo_out["root"]) / meta["rel_path"]).resolve()
             assert_true(Path(topo_out[key]).resolve() == expected_path, f"Path mismatch for {key}")
             assert_true(expected_path.is_dir(), f"Missing materialized dir for {key}")
+
+        noise_map = topo_out.get("noise_workspaces", {})
+        for nw in topo.get("noise_workspaces", []):
+            wk = nw["workspace_key"]
+            assert_true(wk in noise_map, f"Missing noise workspace in materialized output: {wk}")
+            expected_nw = (Path(topo_out["root"]) / nw["rel_path"]).resolve()
+            assert_true(Path(noise_map[wk]).resolve() == expected_nw and expected_nw.is_dir(), f"Noise dir missing: {wk}")
+
+        # Verify every session_meta cwd across all 1x, 2x, 5x JSONL resolves to a real materialized dir
+        mat_root = Path(topo_out["root"]).resolve()
+        for rel, p in by_rel.items():
+            first_line = p.read_bytes().splitlines()[0]
+            obj = json.loads(first_line.decode("utf-8"))
+            if obj.get("type") == "session_meta":
+                cwd = obj["payload"]["cwd"]
+                assert_true(cwd.startswith("/workspace/"), f"Unexpected cwd prefix in {rel}: {cwd}")
+                resolved = (mat_root / cwd.removeprefix("/workspace/")).resolve()
+                assert_true(resolved.is_dir(), f"Unresolvable session_meta cwd {cwd} in {rel}")
 
         common_alpha_order = canonical(git_out(topo_out["proj_a_main_order"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
         common_alpha_billing = canonical(git_out(topo_out["proj_a_main_billing"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -482,7 +567,7 @@ def main() -> None:
     manifest = verify_manifests(root)
     by_rel, core_basename_to_rel, all_codex_corpus = verify_sources_and_stats(root, manifest)
     verify_oracles(root, by_rel, core_basename_to_rel, all_codex_corpus, manifest)
-    verify_materialize_skeleton(root)
+    verify_materialize_skeleton(root, by_rel)
     print(f"VERIFIED OK: {root}")
     print(f"tree_root_sha256={manifest['tree_root_sha256']}")
 

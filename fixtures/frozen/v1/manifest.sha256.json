@@ -14,10 +14,10 @@
     "auditor_note": "All paths normalized to logical /workspace mounts; all secret-shaped strings are synthetic RSVU_CANARY_SECRET_* test canaries."
   },
   "corpus_stats": {
-    "scale_1x_bytes": 8963840,
-    "scale_1x_messages": 1110,
-    "scale_2x_total_bytes": 18379007,
-    "scale_5x_total_bytes": 45274922,
+    "scale_1x_bytes": 8965334,
+    "scale_1x_messages": 1114,
+    "scale_2x_total_bytes": 18380501,
+    "scale_5x_total_bytes": 45276416,
     "noise_2x_bytes": 9415167,
     "noise_5x_bytes": 36311082,
     "long_session_base_messages": 320,
@@ -28,9 +28,9 @@
     "long_session_append_bytes": 2252336
   },
   "oracle_summary": {
-    "positive_queries_total": 42,
-    "confirmed_decision_queries": 38,
-    "legacy_misjudgments_total": 12,
+    "positive_queries_total": 43,
+    "confirmed_decision_queries": 39,
+    "legacy_misjudgments_total": 13,
     "negative_tasks_total": 110,
     "negative_stratum_a_in_repo_unrelated": 65,
     "negative_stratum_b_adversarial_overlap": 45,
@@ -41,6 +41,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0003",
@@ -51,76 +52,84 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0007",
-      "turn_seq": 4,
-      "byte_offset": 1934
+      "turn_seq": 5,
+      "byte_offset": 1963
     },
     "path:packages/order-core/src/retry_policy.rs": {
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0009",
-      "turn_seq": 6,
-      "byte_offset": 2468
+      "turn_seq": 7,
+      "byte_offset": 2497
     },
     "cfg:busy_timeout": {
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0011",
-      "turn_seq": 8,
-      "byte_offset": 2953
+      "turn_seq": 9,
+      "byte_offset": 2982
     },
     "cmd:cargo-clippy-gate": {
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0016",
-      "turn_seq": 11,
-      "byte_offset": 4735
+      "turn_seq": 12,
+      "byte_offset": 4764
     },
     "err:E_QUAL_4091": {
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0020",
-      "turn_seq": 14,
-      "byte_offset": 6031
+      "turn_seq": 15,
+      "byte_offset": 6060
     },
     "sym:parse_gitdir_file": {
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0004",
-      "turn_seq": 2,
+      "turn_seq": 3,
       "byte_offset": 1106
     },
-    "sess-a-001#turn9": {
+    "sess-a-001#turn10": {
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "history_contrast",
+      "source_id": "sess_a_001_decisions.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "session_id": "sess-a-001",
       "message_id": "msg-0012",
-      "turn_seq": 9,
-      "byte_offset": 3230
+      "turn_seq": 10,
+      "byte_offset": 3259
     },
     "sym:fts_messages": {
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_002_lifecycle.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
       "session_id": "sess-a-002",
       "message_id": "msg-0005",
@@ -131,6 +140,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_002_lifecycle.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
       "session_id": "sess-a-002",
       "message_id": "msg-0008",
@@ -141,6 +151,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_002_lifecycle.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
       "session_id": "sess-a-002",
       "message_id": "msg-0010",
@@ -151,6 +162,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_002_lifecycle.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
       "session_id": "sess-a-002",
       "message_id": "msg-0011",
@@ -161,6 +173,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_002_lifecycle.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
       "session_id": "sess-a-002",
       "message_id": "msg-0012",
@@ -171,6 +184,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "history_contrast",
+      "source_id": "sess_a_003_traps.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_003_traps.jsonl",
       "session_id": "sess-a-003",
       "message_id": "out-0002",
@@ -181,6 +195,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_billing",
       "scope_level": "subpackage_rule",
+      "source_id": "sess_a_004_billing_sync.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_004_billing_sync.jsonl",
       "session_id": "sess-a-billing-001",
       "message_id": "msg-0001",
@@ -191,6 +206,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_billing",
       "scope_level": "subpackage_rule",
+      "source_id": "sess_a_004_billing_sync.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_main/sess_a_004_billing_sync.jsonl",
       "session_id": "sess-a-billing-001",
       "message_id": "msg-0003",
@@ -201,6 +217,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_wt_feature",
       "scope_level": "worktree_local_inferred",
+      "source_id": "sess_a_wt2_local.jsonl",
       "source_rel_path": "sources/codex/project_a/wt_feature/sess_a_wt2_local.jsonl",
       "session_id": "sess-a-wt2-001",
       "message_id": "msg-0001",
@@ -211,6 +228,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_long_base.jsonl",
       "source_rel_path": "sources/codex/project_a/long_sessions/sess_a_long_base.jsonl",
       "session_id": "sess-a-long-001",
       "message_id": "msg-0019",
@@ -221,6 +239,7 @@
       "repo_key": "repo_alpha",
       "workspace_key": "proj_a_main_order",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_a_long_appends.jsonl",
       "source_rel_path": "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl",
       "session_id": "sess-a-long-001",
       "message_id": "msg-0740",
@@ -232,6 +251,7 @@
       "repo_key": "repo_beta",
       "workspace_key": "proj_b_independent",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_b_001_baseline.jsonl",
       "source_rel_path": "sources/codex/project_b/wt_main/sess_b_001_baseline.jsonl",
       "session_id": "sess-b-001",
       "message_id": "msg-0002",
@@ -242,6 +262,7 @@
       "repo_key": "repo_beta",
       "workspace_key": "proj_b_independent",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_b_001_baseline.jsonl",
       "source_rel_path": "sources/codex/project_b/wt_main/sess_b_001_baseline.jsonl",
       "session_id": "sess-b-001",
       "message_id": "msg-0003",
@@ -252,6 +273,7 @@
       "repo_key": "repo_beta",
       "workspace_key": "proj_b_independent",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_b_001_baseline.jsonl",
       "source_rel_path": "sources/codex/project_b/wt_main/sess_b_001_baseline.jsonl",
       "session_id": "sess-b-001",
       "message_id": "msg-0004",
@@ -262,6 +284,7 @@
       "repo_key": "repo_gamma",
       "workspace_key": "proj_b_same_name",
       "scope_level": "repo_confirmed",
+      "source_id": "sess_b_collision.jsonl",
       "source_rel_path": "sources/codex/project_b/same_name_collision/sess_b_collision.jsonl",
       "session_id": "sess-gamma-001",
       "message_id": "msg-0001",
@@ -272,11 +295,23 @@
       "repo_key": "non_git_scratch",
       "workspace_key": "scratch_non_git",
       "scope_level": "worktree_confirmed",
+      "source_id": "sess_nongit_001.jsonl",
       "source_rel_path": "sources/codex/non_git_scratch/sess_nongit_001.jsonl",
       "session_id": "sess-nongit-001",
       "message_id": "msg-0001",
       "turn_seq": 1,
       "byte_offset": 272
+    },
+    "cfg:order_backoff_strategy": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_id": "sess_a_005_cross_session_restore.jsonl",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_005_cross_session_restore.jsonl",
+      "session_id": "sess-a-005",
+      "message_id": "msg-0001",
+      "turn_seq": 1,
+      "byte_offset": 284
     }
   },
   "thresholds": {
@@ -289,36 +324,36 @@
     "negative_overall_stage4_pilot_rate_max": 0.01,
     "negative_strong_directive_false_count_max": 0
   },
-  "tree_root_sha256": "de16d6b203345fae3a86411b32eabfe8aae498eae0e90c7a7777f3137eb8027b",
+  "tree_root_sha256": "053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd",
   "files": [
     {
       "rel_path": "oracles/legacy_misjudgments.jsonl",
       "category": "oracle_misjudgment",
-      "sha256": "74f82d841a4578e063d99d91bb95a01aee7a08f68245b462cb9b31063479e402",
-      "byte_size": 6889,
-      "line_count": 12,
+      "sha256": "ef433b828a27506a3f8e62a80341eb6fe9547de24897517bc0668a327699949e",
+      "byte_size": 7595,
+      "line_count": 13,
       "readonly_required": true
     },
     {
       "rel_path": "oracles/negative_tasks.jsonl",
       "category": "oracle_negative",
-      "sha256": "58db653334e70618663e79c0916f3be8032decaba789da4c47eccbb0f98b2fdb",
-      "byte_size": 56110,
+      "sha256": "838233fe495d1badf85e60323eff8615fada866d3f18d8a1d9307c7f015f36aa",
+      "byte_size": 56116,
       "line_count": 110,
       "readonly_required": true
     },
     {
       "rel_path": "oracles/positive_queries.jsonl",
       "category": "oracle_positive",
-      "sha256": "83f3f0b9b92f8e684bb80485d290856bbecebfdc2255340c83cd13df8bb1fb35",
-      "byte_size": 28866,
-      "line_count": 42,
+      "sha256": "2d6fc9aee10b935cf5435b242d5a27f585adafcecf3162a2183e17fef29211c6",
+      "byte_size": 30053,
+      "line_count": 43,
       "readonly_required": true
     },
     {
       "rel_path": "oracles/privacy_and_forgetting.jsonl",
       "category": "oracle_privacy",
-      "sha256": "e1ccf853c05453a653179f53b5f03691efd53aa8d8bd452d70f68353a8836f21",
+      "sha256": "c3f9920ab6fc1161ce51f8f48aae81cdb78a6626446d687f81fca907dc026830",
       "byte_size": 3270,
       "line_count": 12,
       "readonly_required": true
@@ -358,17 +393,17 @@
     {
       "rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
       "category": "source_codex",
-      "sha256": "81f6370355171d1ef16b23816de053c89a70d0c1706e372ecb29974916ba5776",
-      "byte_size": 6319,
-      "line_count": 23,
+      "sha256": "c31def99bed264bc566d673acc9c5e2a4e65e8a3a47a2f2e5753e42ff203684a",
+      "byte_size": 6593,
+      "line_count": 24,
       "readonly_required": true
     },
     {
       "rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
       "category": "source_codex",
-      "sha256": "5a54830c57487efcd81b4ac8d1e69d333f260361077cbe9330262853c88ea801",
-      "byte_size": 3705,
-      "line_count": 13,
+      "sha256": "da4319874c67a73c3a5b84edbb9df2672ba86b45ac03788dc14ff92d15caf1b1",
+      "byte_size": 3996,
+      "line_count": 14,
       "readonly_required": true
     },
     {
@@ -385,6 +420,14 @@
       "sha256": "f2e5000862064b44c2ba549ba5d161b00ad1f5ed88f228d52a661d4adfd423c7",
       "byte_size": 1149,
       "line_count": 4,
+      "readonly_required": true
+    },
+    {
+      "rel_path": "sources/codex/project_a/wt_main/sess_a_005_cross_session_restore.jsonl",
+      "category": "source_codex",
+      "sha256": "cd981afb099d63fe5fbe04481acb9b9a61b76b2066a458d9c76a2adbb131d941",
+      "byte_size": 929,
+      "line_count": 3,
       "readonly_required": true
     },
     {
@@ -526,17 +569,17 @@
     {
       "rel_path": "workspaces/materialize_git_skeleton.sh",
       "category": "workspace_topology",
-      "sha256": "19d36bdc75c816861d70b8cad185883d1a8a7ec4a83422307fbb328c4ff5ec7b",
-      "byte_size": 1863,
-      "line_count": 63,
+      "sha256": "f5fbfe19d5ec6538b2449cada06508a627c2404bf6cd2096f72b00cc6370ef1d",
+      "byte_size": 4249,
+      "line_count": 112,
       "readonly_required": true
     },
     {
       "rel_path": "workspaces/topology.json",
       "category": "workspace_topology",
-      "sha256": "277d790238edcbe13b572618c920606b559e7019c410b8d8ae194cfb97d664cf",
-      "byte_size": 3204,
-      "line_count": 99,
+      "sha256": "b7cc8edf46ece376037e7810100720dd83d3e0c42035acc70f3026db857d70da",
+      "byte_size": 5587,
+      "line_count": 191,
       "readonly_required": true
     }
   ]

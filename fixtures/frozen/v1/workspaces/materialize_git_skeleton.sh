@@ -7,6 +7,21 @@ if [ "$#" -ne 1 ]; then
 fi
 
 TARGET_DIR="$1"
+if [ -L "$TARGET_DIR" ]; then
+  echo "ERROR: target_dir must not be a symlink: $TARGET_DIR" >&2
+  exit 1
+fi
+if [ -e "$TARGET_DIR" ]; then
+  if [ ! -d "$TARGET_DIR" ]; then
+    echo "ERROR: target_dir exists and is not a directory: $TARGET_DIR" >&2
+    exit 1
+  fi
+  if [ -n "$(ls -A "$TARGET_DIR" 2>/dev/null)" ]; then
+    echo "ERROR: target_dir must be empty or non-existent: $TARGET_DIR" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$TARGET_DIR"
 TARGET_ABS="$(cd "$TARGET_DIR" && pwd)"
 
@@ -47,6 +62,23 @@ SCRATCH_DIR="$TARGET_ABS/scratch/adhoc_scripts"
 mkdir -p "$SCRATCH_DIR"
 printf '# non-git scratch workspace\n' > "$SCRATCH_DIR/README.txt"
 
+# Materialize noise project directories so all 2x/5x session_meta cwds resolve deterministically
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_101" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_102" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_103" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_501" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_502" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_503" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_504" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_505" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_506" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_507" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_508" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_509" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_510" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_511" "src"
+init_repo "$TARGET_ABS/noise_org/unrelated_proj_512" "src"
+
 cat <<JSON > "$TARGET_ABS/materialized_topology.json"
 {
   "root": "$TARGET_ABS",
@@ -56,7 +88,24 @@ cat <<JSON > "$TARGET_ABS/materialized_topology.json"
   "proj_a_symlink_alias": "$TARGET_ABS/aliases/order_core_link",
   "proj_b_independent": "$BETA_MAIN",
   "proj_b_same_name": "$GAMMA_MAIN",
-  "scratch_non_git": "$SCRATCH_DIR"
+  "scratch_non_git": "$SCRATCH_DIR",
+  "noise_workspaces": {
+    "noise_2x_001": "$TARGET_ABS/noise_org/unrelated_proj_101",
+    "noise_2x_002": "$TARGET_ABS/noise_org/unrelated_proj_102",
+    "noise_2x_003": "$TARGET_ABS/noise_org/unrelated_proj_103",
+    "noise_5x_001": "$TARGET_ABS/noise_org/unrelated_proj_501",
+    "noise_5x_002": "$TARGET_ABS/noise_org/unrelated_proj_502",
+    "noise_5x_003": "$TARGET_ABS/noise_org/unrelated_proj_503",
+    "noise_5x_004": "$TARGET_ABS/noise_org/unrelated_proj_504",
+    "noise_5x_005": "$TARGET_ABS/noise_org/unrelated_proj_505",
+    "noise_5x_006": "$TARGET_ABS/noise_org/unrelated_proj_506",
+    "noise_5x_007": "$TARGET_ABS/noise_org/unrelated_proj_507",
+    "noise_5x_008": "$TARGET_ABS/noise_org/unrelated_proj_508",
+    "noise_5x_009": "$TARGET_ABS/noise_org/unrelated_proj_509",
+    "noise_5x_010": "$TARGET_ABS/noise_org/unrelated_proj_510",
+    "noise_5x_011": "$TARGET_ABS/noise_org/unrelated_proj_511",
+    "noise_5x_012": "$TARGET_ABS/noise_org/unrelated_proj_512"
+  }
 }
 JSON
 

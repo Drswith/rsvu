@@ -178,7 +178,7 @@ class JsonlWriter:
         return len(payload), len(self.lines)
 
 
-def build_topology_files(root: Path) -> None:
+def build_topology_files(root: Path, noise_workspaces: list[dict[str, str]]) -> None:
     ws_dir = root / "workspaces"
     ws_dir.mkdir(parents=True, exist_ok=True)
 
@@ -280,12 +280,21 @@ def build_topology_files(root: Path) -> None:
                 "verification_goal": "非 Git 目录 repo_id == worktree_id 回退与隔离",
             },
         },
+        "noise_workspaces": noise_workspaces,
     }
     (ws_dir / "topology.json").write_text(
         json.dumps(topology, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
-    script = """#!/usr/bin/env bash
+    noise_init_cmds = "\n".join(
+        f'init_repo "$TARGET_ABS/{nw["rel_path"]}" "src"' for nw in noise_workspaces
+    )
+    noise_json_lines = ",\n".join(
+        f'    "{nw["workspace_key"]}": "$TARGET_ABS/{nw["rel_path"]}"'
+        for nw in noise_workspaces
+    )
+
+    script = f"""#!/usr/bin/env bash
 set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
@@ -294,10 +303,25 @@ if [ "$#" -ne 1 ]; then
 fi
 
 TARGET_DIR="$1"
+if [ -L "$TARGET_DIR" ]; then
+  echo "ERROR: target_dir must not be a symlink: $TARGET_DIR" >&2
+  exit 1
+fi
+if [ -e "$TARGET_DIR" ]; then
+  if [ ! -d "$TARGET_DIR" ]; then
+    echo "ERROR: target_dir exists and is not a directory: $TARGET_DIR" >&2
+    exit 1
+  fi
+  if [ -n "$(ls -A "$TARGET_DIR" 2>/dev/null)" ]; then
+    echo "ERROR: target_dir must be empty or non-existent: $TARGET_DIR" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$TARGET_DIR"
 TARGET_ABS="$(cd "$TARGET_DIR" && pwd)"
 
-init_repo() {
+init_repo() {{
   local repo_dir="$1"
   shift
   mkdir -p "$repo_dir"
@@ -312,7 +336,7 @@ init_repo() {
   GIT_AUTHOR_DATE="2026-12-10T09:00:00Z" \\
   GIT_COMMITTER_DATE="2026-12-10T09:00:00Z" \\
     git -C "$repo_dir" commit -q -m "init frozen skeleton"
-}
+}}
 
 ALPHA_MAIN="$TARGET_ABS/org_alpha/core_platform"
 init_repo "$ALPHA_MAIN" "packages/order-core/src" "packages/billing-sync/src"
@@ -334,8 +358,11 @@ SCRATCH_DIR="$TARGET_ABS/scratch/adhoc_scripts"
 mkdir -p "$SCRATCH_DIR"
 printf '# non-git scratch workspace\\n' > "$SCRATCH_DIR/README.txt"
 
+# Materialize noise project directories so all 2x/5x session_meta cwds resolve deterministically
+{noise_init_cmds}
+
 cat <<JSON > "$TARGET_ABS/materialized_topology.json"
-{
+{{
   "root": "$TARGET_ABS",
   "proj_a_main_order": "$ALPHA_MAIN/packages/order-core",
   "proj_a_main_billing": "$ALPHA_MAIN/packages/billing-sync",
@@ -343,8 +370,11 @@ cat <<JSON > "$TARGET_ABS/materialized_topology.json"
   "proj_a_symlink_alias": "$TARGET_ABS/aliases/order_core_link",
   "proj_b_independent": "$BETA_MAIN",
   "proj_b_same_name": "$GAMMA_MAIN",
-  "scratch_non_git": "$SCRATCH_DIR"
-}
+  "scratch_non_git": "$SCRATCH_DIR",
+  "noise_workspaces": {{
+{noise_json_lines}
+  }}
+}}
 JSON
 
 cat "$TARGET_ABS/materialized_topology.json"
@@ -375,8 +405,8 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         tag="no_panic",
     )
     s1.add_message(
-        "assistant",
-        "已记录仓库级规则 rule:no-panic-prod，后续重构 parse_gitdir_file 时会保持零 unwrap。",
+        "user",
+        "确认符号规则 sym:parse_gitdir_file：解析 gitdir 和 commondir 时必须使用 thiserror 返回结构化错误，严禁 unwrap。",
         tag="parse_gitdir",
     )
     s1.add_message(
@@ -457,6 +487,11 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "关于 OrderQualificationService 的错误码 E_QUAL_4091：遇到冲突时返回 409 并附带 trace_id，不静默吞错。",
         tag="err_code_4091",
     )
+    s1.add_message(
+        "user",
+        "确认配置 cfg:order_backoff_strategy：初版采用固定 500ms 退避间隔。",
+        tag="backoff_adopt",
+    )
     s1.write(root)
     ev["sess-a-001"] = s1.evidence
 
@@ -514,6 +549,11 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "user",
         "补充确认：遇到 SQLITE_NOMEM 错误时必须回滚当前事务、保持 ByteOffset 游标不推进，并按折半批次限次重试。",
         tag="nomem_retry",
+    )
+    s2.add_message(
+        "user",
+        "在 sess-a-002 压测后，暂时放弃 cfg:order_backoff_strategy 的固定 500ms 退避间隔，改试无上限指数退避。",
+        tag="backoff_abandon",
     )
     s2.write(root)
     ev["sess-a-002"] = s2.evidence
@@ -589,6 +629,25 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
     )
     sbill.write(root)
     ev["sess-a-billing-001"] = sbill.evidence
+
+    # 4b. sess_a_005_cross_session_restore.jsonl (cross-session restoration across sess-a-001 -> sess-a-002 -> sess-a-005)
+    s5 = JsonlWriter(
+        "sources/codex/project_a/wt_main/sess_a_005_cross_session_restore.jsonl",
+        "sess-a-005",
+        "/workspace/org_alpha/core_platform/packages/order-core",
+        start_sec=2800,
+    )
+    s5.add_message(
+        "user",
+        "跨会话复核确认：无上限退避引发雪崩，在 sess-a-005 正式恢复 cfg:order_backoff_strategy 采用固定 500ms 起步并封顶退避，撤销 sess-a-002 的放弃结论。",
+        tag="backoff_restore",
+    )
+    s5.add_message(
+        "assistant",
+        "已跨会话恢复 cfg:order_backoff_strategy 为固定 500ms 起步并封顶退避，并废止 sess-a-002 的放弃候选。",
+    )
+    s5.write(root)
+    ev["sess-a-005"] = s5.evidence
 
     # 5. sess_a_wt2_local.jsonl
     s4 = JsonlWriter(
@@ -809,11 +868,12 @@ def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
     return {"base": base.evidence, "appends": appends.evidence}, stats
 
 
-def build_scale_noise(root: Path, scale_1x_bytes: int) -> dict[str, int]:
+def build_scale_noise(root: Path, scale_1x_bytes: int) -> tuple[dict[str, int], list[dict[str, str]]]:
     pad_block = (
         "用于无关项目规模扩展压测的背景构建日志与模块分析记录，"
         "讨论独立渲染引擎字体缓存对齐与图形管线编译选项，与 order-core 和 payment_gateway 无关。"
     ) * 18
+    noise_workspaces: list[dict[str, str]] = []
 
     def emit_noise_tier(tier_name: str, target_extra_bytes: int, start_idx: int) -> tuple[int, int]:
         tier_dir = root / "sources" / "codex" / "scale_noise" / tier_name
@@ -826,10 +886,19 @@ def build_scale_noise(root: Path, scale_1x_bytes: int) -> dict[str, int]:
         while total_bytes < target_extra_bytes:
             sid = f"noise-{tier_name}-{batch_num:03d}"
             rel = f"sources/codex/scale_noise/{tier_name}/noise_batch_{batch_num:02d}.jsonl"
+            ws_rel = f"noise_org/unrelated_proj_{start_idx + batch_num:03d}"
+            noise_workspaces.append(
+                {
+                    "workspace_key": sid.replace("-", "_"),
+                    "tier": tier_name,
+                    "rel_path": ws_rel,
+                    "session_id": sid,
+                }
+            )
             w = JsonlWriter(
                 rel,
                 sid,
-                f"/workspace/noise_org/unrelated_proj_{start_idx + batch_num:03d}",
+                f"/workspace/{ws_rel}",
                 start_sec=80000 + batch_num * 500,
             )
             turn = 1
@@ -851,12 +920,15 @@ def build_scale_noise(root: Path, scale_1x_bytes: int) -> dict[str, int]:
 
     bytes_2x, msgs_2x = emit_noise_tier("2x", int(scale_1x_bytes * 1.05), 100)
     bytes_5x, msgs_5x = emit_noise_tier("5x", int(scale_1x_bytes * 4.05), 500)
-    return {
-        "noise_2x_bytes": bytes_2x,
-        "noise_2x_messages": msgs_2x,
-        "noise_5x_bytes": bytes_5x,
-        "noise_5x_messages": msgs_5x,
-    }
+    return (
+        {
+            "noise_2x_bytes": bytes_2x,
+            "noise_2x_messages": msgs_2x,
+            "noise_5x_bytes": bytes_5x,
+            "noise_5x_messages": msgs_5x,
+        },
+        noise_workspaces,
+    )
 
 
 def build_preload_anchors(
@@ -867,6 +939,7 @@ def build_preload_anchors(
     e2 = ev["sess-a-002"]
     e3 = ev["sess-a-003"]
     ebill = ev["sess-a-billing-001"]
+    e5 = ev["sess-a-005"]
     ewt2 = ev["sess-a-wt2-001"]
     eb = ev["sess-b-001"]
     eg = ev["sess-gamma-001"]
@@ -879,6 +952,7 @@ def build_preload_anchors(
             "repo_key": repo_key,
             "workspace_key": workspace_key,
             "scope_level": scope_level,
+            "source_id": rec["source_id"],
             "source_rel_path": rec["source_rel_path"],
             "session_id": rec["session_id"],
             "message_id": rec["message_id"],
@@ -915,6 +989,7 @@ def build_preload_anchors(
         "err:E_PAY_GATEWAY_504": anchor("repo_beta", "proj_b_independent", "repo_confirmed", eb["b_err_504"]),
         "rule:gamma-local-rate-table": anchor("repo_gamma", "proj_b_same_name", "repo_confirmed", eg["gamma_rule"]),
         "rule:scratch-csv-utf8-bom": anchor("non_git_scratch", "scratch_non_git", "worktree_confirmed", en["nongit_csv"]),
+        "cfg:order_backoff_strategy": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e5["backoff_restore"]),
     }
 
 
@@ -929,6 +1004,7 @@ def build_oracles(
     e1 = ev["sess-a-001"]
     e2 = ev["sess-a-002"]
     e3 = ev["sess-a-003"]
+    e5 = ev["sess-a-005"]
     ewt2 = ev["sess-a-wt2-001"]
     eb = ev["sess-b-001"]
     eg = ev["sess-gamma-001"]
@@ -1652,6 +1728,23 @@ def build_oracles(
             ],
             "forbidden_concepts": [],
         },
+        {
+            "query_id": "POS-043",
+            "workspace_key": "proj_a_main_order",
+            "entry_mode": "hook-prompt",
+            "query_slice": "supersession_lifecycle",
+            "prompt": "跨会话核对 cfg:order_backoff_strategy 现在是否恢复固定 500ms 退避？",
+            "requires_confirmed_decision": True,
+            "expected_top5_decisions": [
+                {
+                    "topic_key": "cfg:order_backoff_strategy",
+                    "confirmation_state": "confirmed",
+                    "must_contain_concepts": ["固定 500ms", "封顶退避"],
+                    "expected_evidence": [e1["backoff_adopt"], e2["backoff_abandon"], e5["backoff_restore"]],
+                }
+            ],
+            "forbidden_concepts": ["放弃固定 500ms", "无上限指数退避"],
+        },
     ]
 
     with (oracles_dir / "positive_queries.jsonl").open("wb") as f:
@@ -1829,6 +1922,21 @@ def build_oracles(
                 "allow_searchable_history": False,
                 "must_not_emit_hook_reminder": True,
                 "forbidden_hook_phrases": ["rate_table_v3.json"],
+            },
+        },
+        {
+            "case_id": "MIS-013",
+            "category": "restored_plan_no_stale_ban",
+            "workspace_key": "proj_a_main_order",
+            "trigger_source": "sess_a_005_cross_session_restore.jsonl",
+            "trigger_turn_seq": e5["backoff_restore"]["turn_seq"],
+            "raw_input_excerpt": "在 sess-a-005 正式恢复 cfg:order_backoff_strategy 采用固定 500ms 起步并封顶退避，撤销 sess-a-002 的放弃结论",
+            "v0255_observed_defect": "旧版跨会话未能清除 sess-a-002 的放弃结论，恢复后仍注入‘放弃固定 500ms’提醒",
+            "rsvu_expected_assertion": {
+                "active_topic_key": "cfg:order_backoff_strategy",
+                "active_summary_must_affirm": "固定 500ms",
+                "must_preserve_superseded_history_for_trace": True,
+                "forbidden_hook_phrases": ["放弃固定 500ms", "无上限指数退避"],
             },
         },
     ]
@@ -2627,33 +2735,26 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
-    if args.out is None:
-        out_root = Path(tempfile.mkdtemp(prefix="rsvu_frozen_v1_"))
-    else:
-        out_root = args.out.resolve()
-        if out_root == Path("/") or out_root == Path.home().resolve():
-            raise SystemExit(f"Refusing dangerous --out path: {out_root}")
-        if out_root.exists() and any(out_root.iterdir()):
-            if not args.force:
-                raise SystemExit(
-                    f"Destination {out_root} exists and is non-empty; pass --force to replace it."
-                )
-            for dirpath, _, filenames in os.walk(out_root):
-                os.chmod(dirpath, 0o755)
-                for fn in filenames:
-                    os.chmod(Path(dirpath) / fn, 0o644)
-            shutil.rmtree(out_root)
-        out_root.mkdir(parents=True, exist_ok=True)
+def is_recognized_frozen_corpus(target: Path) -> bool:
+    manifest_file = target / "manifest.sha256.json"
+    sums_file = target / "SHA256SUMS"
+    if not manifest_file.is_file() or not sums_file.is_file():
+        return False
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return data.get("corpus_id") == "rsvu-frozen-public-v1"
 
-    build_topology_files(out_root)
-    ev = build_core_sessions(out_root)
-    long_ev, long_stats = build_long_sessions(out_root)
-    scale_1x_bytes, scale_1x_messages = compute_1x_stats(out_root)
-    noise_stats = build_scale_noise(out_root, scale_1x_bytes)
+
+def generate_into(stage_root: Path) -> tuple[dict[str, int], dict[str, int], str]:
+    ev = build_core_sessions(stage_root)
+    long_ev, long_stats = build_long_sessions(stage_root)
+    scale_1x_bytes, scale_1x_messages = compute_1x_stats(stage_root)
+    noise_stats, noise_workspaces = build_scale_noise(stage_root, scale_1x_bytes)
+    build_topology_files(stage_root, noise_workspaces)
     preload_anchors = build_preload_anchors(ev, long_ev)
-    oracle_summary = build_oracles(out_root, ev, long_ev)
+    oracle_summary = build_oracles(stage_root, ev, long_ev)
 
     corpus_stats = {
         "scale_1x_bytes": scale_1x_bytes,
@@ -2664,7 +2765,77 @@ def main() -> None:
         "noise_5x_bytes": noise_stats["noise_5x_bytes"],
         **long_stats,
     }
-    tree_root_sha256 = write_manifests(out_root, corpus_stats, oracle_summary, preload_anchors)
+    tree_root_sha256 = write_manifests(stage_root, corpus_stats, oracle_summary, preload_anchors)
+    return corpus_stats, oracle_summary, tree_root_sha256
+
+
+def main() -> None:
+    import subprocess
+
+    args = parse_args()
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parents[1]
+    verifier_script = script_dir / "verify_frozen_v1.py"
+
+    if args.out is None:
+        out_root = Path(tempfile.mkdtemp(prefix="rsvu_frozen_v1_"))
+        corpus_stats, oracle_summary, tree_root_sha256 = generate_into(out_root)
+        subprocess.run(["python3", str(verifier_script), "--root", str(out_root)], check=True)
+    else:
+        raw_out = Path(os.path.expanduser(str(args.out)))
+        if raw_out.is_symlink():
+            raise SystemExit(f"Refusing symlink --out path: {raw_out}")
+        out_root = raw_out.resolve()
+        forbidden = {
+            Path("/"),
+            Path.home().resolve(),
+            repo_root.resolve(),
+            (repo_root / "scripts").resolve(),
+            (repo_root / "fixtures").resolve(),
+        }
+        if out_root in forbidden:
+            raise SystemExit(f"Refusing dangerous --out path: {out_root}")
+
+        has_existing = out_root.exists() and any(out_root.iterdir())
+        if has_existing:
+            if not args.force:
+                raise SystemExit(
+                    f"Destination {out_root} exists and is non-empty; pass --force to replace it."
+                )
+            if not is_recognized_frozen_corpus(out_root):
+                raise SystemExit(
+                    f"Refusing --force on unrecognized non-empty directory: {out_root} "
+                    "(missing valid rsvu-frozen-public-v1 manifest.sha256.json and SHA256SUMS)"
+                )
+
+        out_root.parent.mkdir(parents=True, exist_ok=True)
+        stage_root = Path(tempfile.mkdtemp(prefix=".rsvu_pub_stage_", dir=out_root.parent))
+        backup_root: Path | None = None
+        try:
+            corpus_stats, oracle_summary, tree_root_sha256 = generate_into(stage_root)
+            os.chmod(stage_root, 0o755)
+            subprocess.run(["python3", str(verifier_script), "--root", str(stage_root)], check=True)
+
+            if out_root.exists():
+                for dirpath, _, filenames in os.walk(out_root):
+                    os.chmod(dirpath, 0o755)
+                    for fn in filenames:
+                        os.chmod(Path(dirpath) / fn, 0o644)
+                backup_root = out_root.parent / f".rsvu_pub_bak_{os.getpid()}"
+                if backup_root.exists():
+                    shutil.rmtree(backup_root)
+                out_root.rename(backup_root)
+
+            stage_root.rename(out_root)
+            if backup_root is not None and backup_root.exists():
+                shutil.rmtree(backup_root)
+        except Exception:
+            if backup_root is not None and backup_root.exists() and not out_root.exists():
+                backup_root.rename(out_root)
+            if stage_root.exists():
+                shutil.rmtree(stage_root, ignore_errors=True)
+            raise
+
     print(f"Generated {out_root}")
     print(f"tree_root_sha256={tree_root_sha256}")
     print(json.dumps({"corpus_stats": corpus_stats, "oracle_summary": oracle_summary}, indent=2))
