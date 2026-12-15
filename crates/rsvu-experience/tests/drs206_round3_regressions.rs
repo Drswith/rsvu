@@ -263,7 +263,10 @@ fn opencode_single_long_session_update_and_delete_reconcile_cleanly()
                 json!({"type":"text","text":"decision longturnupdated005 verified"}).to_string()
             ],
         )?;
-        c.execute("DELETE FROM part WHERE id = 'pt-170'", [])?;
+        c.execute(
+            "DELETE FROM part WHERE id IN ('pt-000', 'pt-170', 'pt-179')",
+            [],
+        )?;
     }
 
     let rep2 = ingest_opencode_sqlite_and_extract(
@@ -278,15 +281,33 @@ fn opencode_single_long_session_update_and_delete_reconcile_cleanly()
         WindowBudget::default(),
     )?;
     assert_eq!(rep2.messages_updated, 1);
-    assert_eq!(rep2.messages_deleted, 1);
+    assert_eq!(rep2.messages_deleted, 3);
 
     let ro = open_ro(&local_db)?;
-    assert_eq!(count_like(&ro, "longturnmarker170")?, 0);
-    assert_eq!(search_hits(&ro, &repo, "longturnmarker170")?, 0);
+    for gone in [
+        "longturnmarker000",
+        "longturnmarker170",
+        "longturnmarker179",
+    ] {
+        assert_eq!(count_like(&ro, gone)?, 0);
+        assert_eq!(search_hits(&ro, &repo, gone)?, 0);
+    }
     assert_eq!(search_hits(&ro, &repo, "longturnmarker005")?, 0);
     assert_eq!(search_hits(&ro, &repo, "longturnupdated005")?, 1);
-    assert_eq!(search_hits(&ro, &repo, "longturnmarker001")?, 1);
-    assert_eq!(search_hits(&ro, &repo, "longturnmarker179")?, 1);
+    for kept in [
+        "longturnmarker001",
+        "longturnmarker100",
+        "longturnmarker178",
+    ] {
+        assert_eq!(search_hits(&ro, &repo, kept)?, 1);
+    }
+    let stale_cand_cnt: i64 = ro.query_row(
+        "SELECT COUNT(*) FROM experience_candidates
+         WHERE source_id = ?1 AND (turn_seq = 0 OR turn_seq = 179)",
+        params![sid.as_str()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(stale_cand_cnt, 0);
     let stage_rows: i64 =
         ro.query_row("SELECT COUNT(*) FROM opencode_stage_meta", [], |r| r.get(0))?;
     assert_eq!(stage_rows, 0);
