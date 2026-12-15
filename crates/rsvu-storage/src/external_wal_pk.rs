@@ -1,34 +1,25 @@
-//! Helper routines for monotonic-PK fingerprint reconciliation, bounded row decoding, and local commits.
+//! Bounded `O(batch_size)` PK-state streaming reconciliation & `SQLITE_NOMEM` shrink-retry (`DRS-204`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
 
-use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use sha2::{Digest, Sha256};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use rsvu_core::{ByteOffset, RsvuError, SourceId};
-use rsvu_sqlite_ffi::current_heap_limits;
+use rsvu_core::{RsvuError, SourceId};
 
 use crate::external_wal::{
     ExternalDbCursor, ExternalOpenConfig, ExternalRow, ExternalRowChange, ExternalSqlErr,
-    ExternalSyncOutcome, ExternalSyncTelemetry, SqlKeyValue, classify_external_sql_err,
+    ExternalSyncDeferReason, ExternalSyncOutcome, ExternalSyncTelemetry, SqlKeyValue,
+    classify_external_sql_err,
 };
-use crate::ingest_store::write_source_progress;
-use crate::ingest_types::SourceCursor;
-use crate::pool::StoragePool;
+use crate::external_wal_tx::{
+    SyncTargetCtx, collect_bounded_rows, commit_local_delta_with_state, run_short_read_tx,
+};
 use crate::schema::map_sql_err;
-
-const EXTERNAL_SOURCE_PARSER_VERSION: u32 = 1;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_monotonic_pk_fingerprint<F>(
-    pool: &StoragePool,
+    ctx: &SyncTargetCtx<'_>,
     ext_conn: &Connection,
-    host: &str,
-    source_id: &SourceId,
-    ext_db_path: &Path,
     table: &str,
     pk_col: &str,
     payload_cols: &[String],
@@ -40,403 +31,324 @@ pub(crate) fn sync_monotonic_pk_fingerprint<F>(
 where
     F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
 {
-    let old_watermark = cursor.last_pk.clone();
-    let max_pk_sql = format!("SELECT {pk_col} FROM {table} ORDER BY {pk_col} DESC LIMIT 1");
-    let hw_pk: Option<SqlKeyValue> = match run_short_read_tx(ext_conn, telemetry, |c| {
-        c.query_row(&max_pk_sql, [], |r| {
-            Ok(SqlKeyValue::from_value_ref(r.get_ref(0)?))
-        })
-        .optional()
-        .map_err(classify_external_sql_err)
-        .and_then(|opt| opt.transpose().map_err(ExternalSqlErr::Fatal))
-    }) {
-        Ok(v) => v,
-        Err(ExternalSqlErr::Defer(reason)) => return Ok(ExternalSyncOutcome::Deferred(reason)),
-        Err(ExternalSqlErr::Fatal(e)) => return Err(e),
-    };
-
     let select_cols = payload_cols.join(", ");
     let batch_limit = i64::try_from(cfg.max_batch_rows.max(1)).unwrap_or(i64::MAX);
-
-    if let Some(ref target_pk) = hw_pk {
-        let init_sql = format!(
-            "SELECT {pk_col}, {select_cols} FROM {table} WHERE {pk_col} <= ?1 ORDER BY {pk_col} ASC LIMIT ?2"
-        );
-        let inc_sql = format!(
-            "SELECT {pk_col}, {select_cols} FROM {table} WHERE {pk_col} > ?1 AND {pk_col} <= ?2 ORDER BY {pk_col} ASC LIMIT ?3"
-        );
-        loop {
-            if cursor.last_pk != SqlKeyValue::None && &cursor.last_pk >= target_pk {
-                break;
-            }
-            let rows = match run_short_read_tx(ext_conn, telemetry, |c| {
-                let mut st = if cursor.last_pk == SqlKeyValue::None {
-                    c.prepare(&init_sql).map_err(classify_external_sql_err)?
-                } else {
-                    c.prepare(&inc_sql).map_err(classify_external_sql_err)?
-                };
-                let mut q = if cursor.last_pk == SqlKeyValue::None {
-                    st.query(params![target_pk, batch_limit])
-                } else {
-                    st.query(params![&cursor.last_pk, target_pk, batch_limit])
-                }
-                .map_err(classify_external_sql_err)?;
-                collect_bounded_rows(&mut q, payload_cols.len(), false, cfg.max_batch_bytes)
-            }) {
-                Ok(v) => v,
-                Err(ExternalSqlErr::Defer(reason)) => {
-                    return Ok(ExternalSyncOutcome::Deferred(reason));
-                }
-                Err(ExternalSqlErr::Fatal(e)) => return Err(e),
-            };
-            if rows.is_empty() {
-                break;
-            }
-            let Some(last) = rows.last() else {
-                break;
-            };
-            let mut next_cursor = cursor.clone();
-            next_cursor.last_pk = last.pk.clone();
-            next_cursor.total_synced_rows = next_cursor
-                .total_synced_rows
-                .saturating_add(u64::try_from(rows.len()).unwrap_or(0));
-            for r in &rows {
-                next_cursor
-                    .pk_fingerprints
-                    .insert(r.pk.display_key(), r.content_sha256.clone());
-            }
-            let count = rows.len();
-            let changes: Vec<ExternalRowChange> =
-                rows.into_iter().map(ExternalRowChange::Upsert).collect();
-            commit_local_delta(
-                pool,
-                host,
-                source_id,
-                ext_db_path,
-                &changes,
-                &next_cursor,
-                on_batch,
-            )?;
-            *cursor = next_cursor;
-            telemetry.batches_committed = telemetry.batches_committed.saturating_add(1);
-            telemetry.rows_upserted = telemetry
-                .rows_upserted
-                .saturating_add(u64::try_from(count).unwrap_or(0));
-        }
-    }
-
-    if old_watermark != SqlKeyValue::None && !cursor.pk_fingerprints.is_empty() {
-        reconcile_old_pk_fingerprints(
-            pool,
-            ext_conn,
-            host,
-            source_id,
-            ext_db_path,
-            table,
-            pk_col,
-            &select_cols,
-            payload_cols.len(),
-            &old_watermark,
-            cfg,
-            cursor,
-            telemetry,
-            on_batch,
-        )
-    } else {
-        Ok(ExternalSyncOutcome::Completed)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reconcile_old_pk_fingerprints<F>(
-    pool: &StoragePool,
-    ext_conn: &Connection,
-    host: &str,
-    source_id: &SourceId,
-    ext_db_path: &Path,
-    table: &str,
-    pk_col: &str,
-    select_cols: &str,
-    payload_len: usize,
-    old_watermark: &SqlKeyValue,
-    cfg: &ExternalOpenConfig,
-    cursor: &mut ExternalDbCursor,
-    telemetry: &mut ExternalSyncTelemetry,
-    on_batch: &mut F,
-) -> Result<ExternalSyncOutcome, RsvuError>
-where
-    F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
-{
-    let batch_limit = i64::try_from(cfg.max_batch_rows.max(1)).unwrap_or(i64::MAX);
-    let page_sql_start = format!(
-        "SELECT {pk_col}, {select_cols} FROM {table} WHERE {pk_col} <= ?1 ORDER BY {pk_col} ASC LIMIT ?2"
+    let init_sql =
+        format!("SELECT {pk_col}, {select_cols} FROM {table} ORDER BY {pk_col} ASC LIMIT ?1");
+    let next_sql = format!(
+        "SELECT {pk_col}, {select_cols} FROM {table} WHERE {pk_col} > ?1 ORDER BY {pk_col} ASC LIMIT ?2"
     );
-    let page_sql_next = format!(
-        "SELECT {pk_col}, {select_cols} FROM {table} WHERE {pk_col} > ?1 AND {pk_col} <= ?2 ORDER BY {pk_col} ASC LIMIT ?3"
-    );
+
     let mut scan_pk = SqlKeyValue::None;
-    let mut seen_keys = Vec::<String>::new();
+    let mut last_seen_pk = SqlKeyValue::None;
 
     loop {
-        let rows = match run_short_read_tx(ext_conn, telemetry, |c| {
+        let ext_rows = match run_short_read_tx(ext_conn, telemetry, |c| {
             let mut st = if scan_pk == SqlKeyValue::None {
-                c.prepare(&page_sql_start)
-                    .map_err(classify_external_sql_err)?
+                c.prepare(&init_sql).map_err(classify_external_sql_err)?
             } else {
-                c.prepare(&page_sql_next)
-                    .map_err(classify_external_sql_err)?
+                c.prepare(&next_sql).map_err(classify_external_sql_err)?
             };
             let mut q = if scan_pk == SqlKeyValue::None {
-                st.query(params![old_watermark, batch_limit])
+                st.query(params![batch_limit])
             } else {
-                st.query(params![&scan_pk, old_watermark, batch_limit])
+                st.query(params![&scan_pk, batch_limit])
             }
             .map_err(classify_external_sql_err)?;
-            collect_bounded_rows(&mut q, payload_len, false, cfg.max_batch_bytes)
+            collect_bounded_rows(&mut q, payload_cols.len(), false, cfg.max_batch_bytes)
         }) {
             Ok(v) => v,
             Err(ExternalSqlErr::Defer(reason)) => return Ok(ExternalSyncOutcome::Deferred(reason)),
             Err(ExternalSqlErr::Fatal(e)) => return Err(e),
         };
-        if rows.is_empty() {
-            break;
-        }
-        let mut changes = Vec::new();
-        let mut next_fps = cursor.pk_fingerprints.clone();
-        for row in &rows {
-            let key = row.pk.display_key();
-            seen_keys.push(key.clone());
-            if let Some(prev_hash) = next_fps.get(&key)
-                && prev_hash != &row.content_sha256
-            {
-                next_fps.insert(key, row.content_sha256.clone());
-                changes.push(ExternalRowChange::Update(row.clone()));
-            }
-        }
-        if !changes.is_empty() {
-            let updated_n = u64::try_from(changes.len()).unwrap_or(0);
-            let mut next_cursor = cursor.clone();
-            next_cursor.pk_fingerprints = next_fps;
-            commit_local_delta(
-                pool,
-                host,
-                source_id,
-                ext_db_path,
-                &changes,
-                &next_cursor,
-                on_batch,
-            )?;
-            *cursor = next_cursor;
-            telemetry.batches_committed = telemetry.batches_committed.saturating_add(1);
-            telemetry.rows_updated = telemetry.rows_updated.saturating_add(updated_n);
-        }
-        let Some(last) = rows.last() else {
-            break;
-        };
-        scan_pk = last.pk.clone();
-    }
 
-    let seen_set: BTreeSet<&str> = seen_keys.iter().map(String::as_str).collect();
-    let old_bound = old_watermark.display_key();
-    let mut deletions = Vec::new();
-    let mut remaining_fps: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in &cursor.pk_fingerprints {
-        let within_old = match old_watermark {
-            SqlKeyValue::Integer(bound) => k.parse::<i64>().is_ok_and(|id| id <= *bound),
-            SqlKeyValue::Text(_) => k <= &old_bound,
-            SqlKeyValue::None => false,
-        };
-        if within_old && !seen_set.contains(k.as_str()) {
-            deletions.push(ExternalRowChange::Delete(k.clone()));
-        } else {
-            remaining_fps.insert(k.clone(), v.clone());
-        }
-    }
-    if !deletions.is_empty() {
-        let deleted_n = u64::try_from(deletions.len()).unwrap_or(0);
-        let mut next_cursor = cursor.clone();
-        next_cursor.pk_fingerprints = remaining_fps;
-        commit_local_delta(
-            pool,
-            host,
-            source_id,
-            ext_db_path,
-            &deletions,
-            &next_cursor,
+        let window_end = ext_rows.last().map(|r| r.pk.clone());
+        let present_map: BTreeMap<SqlKeyValue, ()> =
+            ext_rows.iter().map(|r| (r.pk.clone(), ())).collect();
+
+        if let Some(defer) = prune_missing_pks_in_window(
+            ctx,
+            &scan_pk,
+            window_end.as_ref(),
+            &present_map,
+            cfg.max_batch_rows.max(1),
+            cursor,
+            telemetry,
             on_batch,
-        )?;
-        *cursor = next_cursor;
-        telemetry.batches_committed = telemetry.batches_committed.saturating_add(1);
-        telemetry.rows_deleted = telemetry.rows_deleted.saturating_add(deleted_n);
+        )? {
+            return Ok(defer);
+        }
+
+        if ext_rows.is_empty() {
+            break;
+        }
+        let batch_changes = classify_external_batch(ctx, &ext_rows)?;
+        if !batch_changes.is_empty() {
+            commit_pk_changes_with_nomem_shrink(ctx, &batch_changes, cursor, telemetry, on_batch)?;
+        }
+
+        if let Some(end_pk) = window_end {
+            scan_pk = end_pk.clone();
+            last_seen_pk = end_pk;
+        }
     }
 
+    cursor.last_pk = last_seen_pk;
+    persist_cursor_only(ctx, cursor)?;
     Ok(ExternalSyncOutcome::Completed)
 }
 
-pub(crate) fn run_short_read_tx<T, F>(
-    conn: &Connection,
+#[allow(clippy::too_many_arguments)]
+fn prune_missing_pks_in_window<F>(
+    ctx: &SyncTargetCtx<'_>,
+    after_pk: &SqlKeyValue,
+    up_to_pk: Option<&SqlKeyValue>,
+    present_map: &BTreeMap<SqlKeyValue, ()>,
+    page_limit: usize,
+    cursor: &mut ExternalDbCursor,
     telemetry: &mut ExternalSyncTelemetry,
-    f: F,
-) -> Result<T, ExternalSqlErr>
+    on_batch: &mut F,
+) -> Result<Option<ExternalSyncOutcome>, RsvuError>
 where
-    F: FnOnce(&Connection) -> Result<T, ExternalSqlErr>,
+    F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
 {
-    let started = Instant::now();
-    conn.execute_batch("BEGIN DEFERRED;")
-        .map_err(classify_external_sql_err)?;
-    let res = f(conn);
-    let _ = conn.execute_batch("ROLLBACK;");
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    telemetry.external_tx_count = telemetry.external_tx_count.saturating_add(1);
-    telemetry.external_tx_us_max = telemetry.external_tx_us_max.max(elapsed_us);
-    telemetry.external_tx_us_samples.push(elapsed_us);
-    record_heap_highwater(telemetry);
-    if !conn.is_autocommit() {
-        return Err(ExternalSqlErr::Fatal(RsvuError::Storage {
-            category: "external_tx_cleanup",
-            detail: "external read connection remained non-autocommit after ROLLBACK".to_owned(),
-        }));
+    let mut page_after = after_pk.clone();
+    let limit_i64 = i64::try_from(page_limit.max(1)).unwrap_or(i64::MAX);
+
+    loop {
+        let local_keys = match ctx.pool.with_reader_timeout(ctx.timeout, |r| {
+            load_local_pks_window(r, ctx.host, ctx.source_id, &page_after, up_to_pk, limit_i64)
+        }) {
+            Ok(v) => v,
+            Err(RsvuError::SqliteBusy) => {
+                return Ok(Some(ExternalSyncOutcome::Deferred(
+                    ExternalSyncDeferReason::Busy,
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        if local_keys.is_empty() {
+            break;
+        }
+        let Some(next_after) = local_keys.last().cloned() else {
+            break;
+        };
+        let deletions: Vec<ExternalRowChange> = local_keys
+            .into_iter()
+            .filter(|k| !present_map.contains_key(k))
+            .map(ExternalRowChange::Delete)
+            .collect();
+        if !deletions.is_empty() {
+            commit_pk_changes_with_nomem_shrink(ctx, &deletions, cursor, telemetry, on_batch)?;
+        }
+        page_after = next_after;
     }
-    res
+    Ok(None)
 }
 
-pub(crate) fn collect_bounded_rows(
-    rows: &mut rusqlite::Rows<'_>,
-    payload_len: usize,
-    has_seq: bool,
-    max_batch_bytes: usize,
-) -> Result<Vec<ExternalRow>, ExternalSqlErr> {
+fn load_local_pks_window(
+    conn: &Connection,
+    host: &str,
+    source_id: &SourceId,
+    after_pk: &SqlKeyValue,
+    up_to_pk: Option<&SqlKeyValue>,
+    limit: i64,
+) -> Result<Vec<SqlKeyValue>, RsvuError> {
+    let (ak, ai, at) = after_pk.sql_parts();
     let mut out = Vec::new();
-    let mut approx_bytes = 0_usize;
-    while let Some(row) = rows.next().map_err(classify_external_sql_err)? {
-        let parsed = decode_external_row(row, payload_len, has_seq)?;
-        approx_bytes = approx_bytes.saturating_add(64).saturating_add(
-            parsed
-                .fields
-                .iter()
-                .map(|f| f.as_deref().map_or(0, str::len))
-                .sum::<usize>(),
-        );
-        out.push(parsed);
-        if approx_bytes >= max_batch_bytes.max(1024) {
-            break;
+    match up_to_pk {
+        Some(end_pk) => {
+            let (ek, ei, et) = end_pk.sql_parts();
+            let mut st = conn
+                .prepare(
+                    "SELECT pk_kind, pk_int, pk_text FROM external_pk_state
+                     WHERE host = ?1 AND source_id = ?2
+                       AND (pk_kind > ?3 OR (pk_kind = ?3 AND ((?3 = 1 AND pk_int > ?4) OR (?3 = 2 AND pk_text > ?5))))
+                       AND (pk_kind < ?6 OR (pk_kind = ?6 AND ((?6 = 1 AND pk_int <= ?7) OR (?6 = 2 AND pk_text <= ?8))))
+                     ORDER BY pk_kind ASC, pk_int ASC, pk_text ASC
+                     LIMIT ?9",
+                )
+                .map_err(map_sql_err)?;
+            let mut rows = st
+                .query(params![
+                    host,
+                    source_id.as_str(),
+                    ak,
+                    ai,
+                    at,
+                    ek,
+                    ei,
+                    et,
+                    limit
+                ])
+                .map_err(map_sql_err)?;
+            while let Some(r) = rows.next().map_err(map_sql_err)? {
+                out.push(SqlKeyValue::from_sql_parts(
+                    r.get(0).map_err(map_sql_err)?,
+                    r.get(1).map_err(map_sql_err)?,
+                    r.get(2).map_err(map_sql_err)?,
+                )?);
+            }
+        }
+        None => {
+            let mut st = conn
+                .prepare(
+                    "SELECT pk_kind, pk_int, pk_text FROM external_pk_state
+                     WHERE host = ?1 AND source_id = ?2
+                       AND (pk_kind > ?3 OR (pk_kind = ?3 AND ((?3 = 1 AND pk_int > ?4) OR (?3 = 2 AND pk_text > ?5))))
+                     ORDER BY pk_kind ASC, pk_int ASC, pk_text ASC
+                     LIMIT ?6",
+                )
+                .map_err(map_sql_err)?;
+            let mut rows = st
+                .query(params![host, source_id.as_str(), ak, ai, at, limit])
+                .map_err(map_sql_err)?;
+            while let Some(r) = rows.next().map_err(map_sql_err)? {
+                out.push(SqlKeyValue::from_sql_parts(
+                    r.get(0).map_err(map_sql_err)?,
+                    r.get(1).map_err(map_sql_err)?,
+                    r.get(2).map_err(map_sql_err)?,
+                )?);
+            }
         }
     }
     Ok(out)
 }
 
-fn decode_external_row(
-    row: &Row<'_>,
-    payload_len: usize,
-    has_seq: bool,
-) -> Result<ExternalRow, ExternalSqlErr> {
-    let (change_seq, pk, start_col) = if has_seq {
-        let seq = SqlKeyValue::from_value_ref(row.get_ref(0).map_err(classify_external_sql_err)?)
-            .map_err(ExternalSqlErr::Fatal)?;
-        let pk = SqlKeyValue::from_value_ref(row.get_ref(1).map_err(classify_external_sql_err)?)
-            .map_err(ExternalSqlErr::Fatal)?;
-        (seq, pk, 2_usize)
-    } else {
-        let pk = SqlKeyValue::from_value_ref(row.get_ref(0).map_err(classify_external_sql_err)?)
-            .map_err(ExternalSqlErr::Fatal)?;
-        (SqlKeyValue::None, pk, 1_usize)
-    };
-    let mut fields = Vec::with_capacity(payload_len);
-    let mut hasher = Sha256::new();
-    for idx in 0..payload_len {
-        let vref = row
-            .get_ref(start_col + idx)
-            .map_err(classify_external_sql_err)?;
-        fields.push(encode_typed_field(&mut hasher, vref)?);
-    }
-    let content_sha256 = format!("{:x}", hasher.finalize());
-    Ok(ExternalRow {
-        change_seq,
-        pk,
-        fields,
-        content_sha256,
+fn classify_external_batch(
+    ctx: &SyncTargetCtx<'_>,
+    ext_rows: &[ExternalRow],
+) -> Result<Vec<ExternalRowChange>, RsvuError> {
+    ctx.pool.with_reader_timeout(ctx.timeout, |conn| {
+        let mut st = conn
+            .prepare_cached(
+                "SELECT content_sha256 FROM external_pk_state
+                 WHERE host = ?1 AND source_id = ?2 AND pk_kind = ?3 AND pk_int = ?4 AND pk_text = ?5",
+            )
+            .map_err(map_sql_err)?;
+        let mut changes = Vec::new();
+        for row in ext_rows {
+            let (kind, pi, pt) = row.pk.sql_parts();
+            let prev: Option<String> = st
+                .query_row(params![ctx.host, ctx.source_id.as_str(), kind, pi, pt], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(map_sql_err)?;
+            match prev {
+                None => changes.push(ExternalRowChange::Upsert(row.clone())),
+                Some(old_sha) if old_sha != row.content_sha256 => {
+                    changes.push(ExternalRowChange::Update(row.clone()));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(changes)
     })
 }
 
-fn encode_typed_field(
-    hasher: &mut Sha256,
-    vref: ValueRef<'_>,
-) -> Result<Option<String>, ExternalSqlErr> {
-    match vref {
-        ValueRef::Null => {
-            hasher.update([0x00]);
-            Ok(None)
-        }
-        ValueRef::Integer(i) => {
-            hasher.update([0x01]);
-            hasher.update(i.to_le_bytes());
-            Ok(Some(i.to_string()))
-        }
-        ValueRef::Real(f) => {
-            hasher.update([0x02]);
-            hasher.update(f.to_bits().to_le_bytes());
-            Ok(Some(f.to_string()))
-        }
-        ValueRef::Text(bytes) => {
-            hasher.update([0x03]);
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-            let s = std::str::from_utf8(bytes).map_err(|e| {
-                ExternalSqlErr::Fatal(RsvuError::Storage {
-                    category: "external_payload_utf8",
-                    detail: e.to_string(),
-                })
-            })?;
-            Ok(Some(s.to_owned()))
-        }
-        ValueRef::Blob(bytes) => {
-            hasher.update([0x04]);
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-            Ok(Some(format!("blob:{}b", bytes.len())))
-        }
-    }
-}
-
-pub(crate) fn commit_local_delta<F>(
-    pool: &StoragePool,
-    host: &str,
-    source_id: &SourceId,
-    ext_db_path: &Path,
+fn commit_pk_changes_with_nomem_shrink<F>(
+    ctx: &SyncTargetCtx<'_>,
     changes: &[ExternalRowChange],
-    next_cursor: &ExternalDbCursor,
+    cursor: &mut ExternalDbCursor,
+    telemetry: &mut ExternalSyncTelemetry,
     on_batch: &mut F,
 ) -> Result<(), RsvuError>
 where
     F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
 {
-    let encoded_cursor = next_cursor.encode_json()?;
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let source_cursor = SourceCursor {
-        file_identity: format!("sqlite:{}", ext_db_path.display()),
-        byte_offset: ByteOffset::new(next_cursor.total_synced_rows),
-        fingerprint: next_cursor.last_pk.display_key(),
-        parser_version: EXTERNAL_SOURCE_PARSER_VERSION,
-        db_cursor: Some(encoded_cursor),
-    };
+    let mut offset = 0_usize;
+    let mut chunk_len = changes.len().max(1);
+    while offset < changes.len() {
+        let end = (offset + chunk_len).min(changes.len());
+        let slice = &changes[offset..end];
+        let mut next_cursor = cursor.clone();
+        let (upserts, updates, deletes) = count_change_kinds(slice);
+        next_cursor.total_synced_rows = next_cursor.total_synced_rows.saturating_add(upserts);
 
-    pool.with_writer(|w| {
-        let tx = w
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        on_batch(&tx, changes)?;
-        write_source_progress(&tx, host, source_id, &source_cursor, now_unix)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    })
+        let res = commit_local_delta_with_state(ctx, slice, &next_cursor, on_batch, |tx, sc| {
+            apply_pk_state_tx(tx, ctx.host, ctx.source_id, sc)
+        });
+        match res {
+            Ok(()) => {
+                *cursor = next_cursor;
+                telemetry.batches_committed = telemetry.batches_committed.saturating_add(1);
+                telemetry.rows_upserted = telemetry.rows_upserted.saturating_add(upserts);
+                telemetry.rows_updated = telemetry.rows_updated.saturating_add(updates);
+                telemetry.rows_deleted = telemetry.rows_deleted.saturating_add(deletes);
+                offset = end;
+            }
+            Err(RsvuError::SqliteNoMem { .. }) if slice.len() > 1 => {
+                chunk_len = (slice.len() / 2).max(1);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
-pub(crate) fn record_heap_highwater(telemetry: &mut ExternalSyncTelemetry) {
-    let heap = current_heap_limits();
-    let used = u64::try_from(heap.memory_used_bytes.max(0)).unwrap_or(0);
-    let high = u64::try_from(heap.memory_highwater_bytes.max(0)).unwrap_or(0);
-    telemetry.sqlite_heap_highwater_bytes =
-        telemetry.sqlite_heap_highwater_bytes.max(used).max(high);
+fn count_change_kinds(changes: &[ExternalRowChange]) -> (u64, u64, u64) {
+    let (mut u, mut m, mut d) = (0_u64, 0_u64, 0_u64);
+    for ch in changes {
+        match ch {
+            ExternalRowChange::Upsert(_) => u += 1,
+            ExternalRowChange::Update(_) => m += 1,
+            ExternalRowChange::Delete(_) => d += 1,
+        }
+    }
+    (u, m, d)
+}
+
+fn apply_pk_state_tx(
+    tx: &Transaction<'_>,
+    host: &str,
+    source_id: &SourceId,
+    changes: &[ExternalRowChange],
+) -> Result<(), RsvuError> {
+    let mut upsert_st = tx
+        .prepare_cached(
+            "INSERT INTO external_pk_state (host, source_id, pk_kind, pk_int, pk_text, content_sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(host, source_id, pk_kind, pk_int, pk_text)
+             DO UPDATE SET content_sha256 = excluded.content_sha256",
+        )
+        .map_err(map_sql_err)?;
+    let mut del_st = tx
+        .prepare_cached(
+            "DELETE FROM external_pk_state
+             WHERE host = ?1 AND source_id = ?2 AND pk_kind = ?3 AND pk_int = ?4 AND pk_text = ?5",
+        )
+        .map_err(map_sql_err)?;
+    for ch in changes {
+        match ch {
+            ExternalRowChange::Upsert(r) | ExternalRowChange::Update(r) => {
+                let (k, i, t) = r.pk.sql_parts();
+                upsert_st
+                    .execute(params![
+                        host,
+                        source_id.as_str(),
+                        k,
+                        i,
+                        t,
+                        &r.content_sha256
+                    ])
+                    .map_err(map_sql_err)?;
+            }
+            ExternalRowChange::Delete(pk) => {
+                let (k, i, t) = pk.sql_parts();
+                del_st
+                    .execute(params![host, source_id.as_str(), k, i, t])
+                    .map_err(map_sql_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn persist_cursor_only(
+    ctx: &SyncTargetCtx<'_>,
+    cursor: &ExternalDbCursor,
+) -> Result<(), RsvuError> {
+    let mut noop = |_conn: &Connection, _ch: &[ExternalRowChange]| Ok(());
+    commit_local_delta_with_state(ctx, &[], cursor, &mut noop, |_, _| Ok(()))
 }

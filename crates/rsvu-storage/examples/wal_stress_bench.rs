@@ -222,7 +222,16 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let live_end_id = live_start_id + i64::try_from(live_rows).unwrap_or(4_000) - 1;
 
     let writer_handle = thread::spawn(move || -> Result<Vec<f64>, String> {
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop_guard = StopOnDrop(stop_w);
         let mut conn = Connection::open(&ext_w).map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")
+            .map_err(|e| e.to_string())?;
         conn.busy_timeout(Duration::from_millis(500))
             .map_err(|e| e.to_string())?;
         let mut lats = Vec::with_capacity(usize::try_from(live_rows).unwrap_or(4_000));
@@ -250,7 +259,6 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        stop_w.store(true, Ordering::Release);
         Ok(lats)
     });
 

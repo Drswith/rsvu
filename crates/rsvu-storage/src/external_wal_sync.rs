@@ -9,25 +9,21 @@ use rusqlite::{Connection, OptionalExtension, params};
 use rsvu_core::{RsvuError, SourceId};
 
 use crate::external_wal::{
-    ExternalDbCursor, ExternalOpenConfig, ExternalRowChange, ExternalSqlErr, ExternalSyncOutcome,
-    ExternalSyncReport, ExternalSyncTelemetry, ExternalTableSpec, SqlKeyValue,
-    classify_external_sql_err, open_external_readonly,
+    ExternalDbCursor, ExternalOpenConfig, ExternalRow, ExternalRowChange, ExternalSqlErr,
+    ExternalSyncDeferReason, ExternalSyncOutcome, ExternalSyncReport, ExternalSyncTelemetry,
+    ExternalTableSpec, SqlKeyValue, classify_external_sql_err, open_external_readonly,
 };
-use crate::external_wal_backup::{TempSnapshotGuard, create_bounded_cold_snapshot};
-use crate::external_wal_pk::{
-    collect_bounded_rows, commit_local_delta, record_heap_highwater, run_short_read_tx,
-    sync_monotonic_pk_fingerprint,
+use crate::external_wal_backup::create_bounded_cold_snapshot;
+use crate::external_wal_pk::sync_monotonic_pk_fingerprint;
+use crate::external_wal_tx::{
+    SyncTargetCtx, collect_bounded_rows, commit_local_delta_with_state, record_heap_highwater,
+    run_short_read_tx,
 };
 use crate::ingest_store::load_source_cursor;
 use crate::pool::StoragePool;
 
-/// Synchronizes rows from an external active SQLite WAL database (or bounded cold backup fallback
-/// for non-WAL hosts) using short read-only snapshots and post-commit cursor advancement.
-///
-/// The external connection is opened with `SQLITE_OPEN_READONLY` and `PRAGMA query_only = ON`,
-/// respects the pool's reader quota (`with_external_reader_slot`), closes its external snapshot
-/// *before* opening any local write transaction, and advances `source_progress.db_cursor` only
-/// atomically inside the local commit.
+/// Synchronizes rows from an external active SQLite WAL database (or bounded in-memory cold
+/// backup fallback for non-WAL hosts) using short read-only snapshots and post-commit cursor advancement.
 pub fn sync_external_sqlite_source<F>(
     pool: &StoragePool,
     host: &str,
@@ -41,7 +37,19 @@ where
     F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
 {
     spec.validate()?;
-    let existing_cursor = pool.with_reader(|r| load_source_cursor(r, host, source_id))?;
+    let existing_cursor = match pool.with_reader_timeout(cfg.slot_acquire_timeout, |r| {
+        load_source_cursor(r, host, source_id)
+    }) {
+        Ok(c) => c,
+        Err(RsvuError::SqliteBusy) => {
+            return Ok(ExternalSyncReport {
+                external_journal_mode: "unknown".to_owned(),
+                outcome: ExternalSyncOutcome::Deferred(ExternalSyncDeferReason::Busy),
+                telemetry: ExternalSyncTelemetry::default(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let mut cursor = match existing_cursor
         .as_ref()
         .and_then(|c| c.db_cursor.as_deref())
@@ -52,6 +60,13 @@ where
 
     let mut telemetry = ExternalSyncTelemetry::default();
     let mut host_journal_mode = "unknown".to_owned();
+    let ctx = SyncTargetCtx {
+        pool,
+        host,
+        source_id,
+        ext_db_path,
+        timeout: cfg.slot_acquire_timeout,
+    };
 
     let outcome = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
         let (primary_conn, journal_mode) =
@@ -61,18 +76,11 @@ where
             };
         host_journal_mode.clone_from(&journal_mode);
 
-        let mut _snap_guard: Option<TempSnapshotGuard> = None;
         let read_conn = if journal_mode.eq_ignore_ascii_case("wal") {
             primary_conn
         } else {
-            let temp_dir = pool
-                .db_path()
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("/tmp"));
-            let (guard, restarts) = match create_bounded_cold_snapshot(
+            let (mem_snap, restarts) = match create_bounded_cold_snapshot(
                 &primary_conn,
-                temp_dir,
                 reader_cache_kib,
                 &cfg.backup_policy,
             ) {
@@ -83,13 +91,7 @@ where
             telemetry.used_backup_fallback = true;
             telemetry.backup_restarts = restarts;
             cursor.fallback_snapshot_count = cursor.fallback_snapshot_count.saturating_add(1);
-            let (snap_conn, _) =
-                match open_external_readonly(guard.path(), cfg.busy_timeout_ms, reader_cache_kib) {
-                    Ok(pair) => pair,
-                    Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
-                };
-            _snap_guard = Some(guard);
-            snap_conn
+            mem_snap
         };
 
         match spec {
@@ -99,11 +101,8 @@ where
                 pk_col,
                 payload_cols,
             } => sync_indexed_watermark(
-                pool,
+                &ctx,
                 &read_conn,
-                host,
-                source_id,
-                ext_db_path,
                 table,
                 seq_col,
                 pk_col,
@@ -118,11 +117,8 @@ where
                 pk_col,
                 payload_cols,
             } => sync_monotonic_pk_fingerprint(
-                pool,
+                &ctx,
                 &read_conn,
-                host,
-                source_id,
-                ext_db_path,
                 table,
                 pk_col,
                 payload_cols,
@@ -144,11 +140,8 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn sync_indexed_watermark<F>(
-    pool: &StoragePool,
+    ctx: &SyncTargetCtx<'_>,
     ext_conn: &Connection,
-    host: &str,
-    source_id: &SourceId,
-    ext_db_path: &Path,
     table: &str,
     seq_col: &str,
     pk_col: &str,
@@ -243,33 +236,7 @@ where
             break;
         }
 
-        let Some(last) = rows.last() else {
-            break;
-        };
-        let mut next_cursor = cursor.clone();
-        next_cursor.last_change_seq = last.change_seq.clone();
-        next_cursor.last_pk = last.pk.clone();
-        next_cursor.total_synced_rows = next_cursor
-            .total_synced_rows
-            .saturating_add(u64::try_from(rows.len()).unwrap_or(0));
-
-        let count = rows.len();
-        let changes: Vec<ExternalRowChange> =
-            rows.into_iter().map(ExternalRowChange::Upsert).collect();
-        commit_local_delta(
-            pool,
-            host,
-            source_id,
-            ext_db_path,
-            &changes,
-            &next_cursor,
-            on_batch,
-        )?;
-        *cursor = next_cursor;
-        telemetry.batches_committed = telemetry.batches_committed.saturating_add(1);
-        telemetry.rows_upserted = telemetry
-            .rows_upserted
-            .saturating_add(u64::try_from(count).unwrap_or(0));
+        commit_indexed_batch_with_nomem_shrink(ctx, &rows, cursor, telemetry, on_batch)?;
 
         if cfg.inter_batch_pause_ms > 0 {
             thread::sleep(Duration::from_millis(cfg.inter_batch_pause_ms));
@@ -277,4 +244,52 @@ where
     }
 
     Ok(ExternalSyncOutcome::Completed)
+}
+
+fn commit_indexed_batch_with_nomem_shrink<F>(
+    ctx: &SyncTargetCtx<'_>,
+    rows: &[ExternalRow],
+    cursor: &mut ExternalDbCursor,
+    telemetry: &mut ExternalSyncTelemetry,
+    on_batch: &mut F,
+) -> Result<(), RsvuError>
+where
+    F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
+{
+    let mut offset = 0_usize;
+    let mut chunk_len = rows.len().max(1);
+    while offset < rows.len() {
+        let end = (offset + chunk_len).min(rows.len());
+        let slice = &rows[offset..end];
+        let Some(last) = slice.last() else {
+            break;
+        };
+        let mut next_cursor = cursor.clone();
+        next_cursor.last_change_seq = last.change_seq.clone();
+        next_cursor.last_pk = last.pk.clone();
+        next_cursor.total_synced_rows = next_cursor
+            .total_synced_rows
+            .saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+
+        let changes: Vec<ExternalRowChange> = slice
+            .iter()
+            .cloned()
+            .map(ExternalRowChange::Upsert)
+            .collect();
+        match commit_local_delta_with_state(ctx, &changes, &next_cursor, on_batch, |_, _| Ok(())) {
+            Ok(()) => {
+                *cursor = next_cursor;
+                telemetry.batches_committed = telemetry.batches_committed.saturating_add(1);
+                telemetry.rows_upserted = telemetry
+                    .rows_upserted
+                    .saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+                offset = end;
+            }
+            Err(RsvuError::SqliteNoMem { .. }) if slice.len() > 1 => {
+                chunk_len = (slice.len() / 2).max(1);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }

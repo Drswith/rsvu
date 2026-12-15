@@ -1,15 +1,16 @@
-//! Bounded cold-snapshot `Online Backup` fallback for non-WAL or legacy external databases (`DRS-204`).
+//! Pure in-memory bounded `Online Backup` cold-snapshot fallback (`DRS-204`).
+//!
+//! Copies strictly into an in-memory SQLite database constrained by `sqlite3_hard_heap_limit64`
+//! so unredacted external session data is never written to temporary files on disk.
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
 
-use crate::external_wal::{ExternalSyncDeferReason, classify_external_sql_err};
+use crate::external_wal::ExternalSyncDeferReason;
 
 /// Hard resource & time ceilings preventing `Online Backup` from thrashing or resetting forever.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,28 +39,6 @@ impl Default for BackupFallbackPolicy {
     }
 }
 
-/// RAII guard owning a temporary snapshot DB file and cleaning up all SQLite sidecars on drop.
-pub(crate) struct TempSnapshotGuard {
-    db_path: PathBuf,
-}
-
-impl TempSnapshotGuard {
-    pub(crate) fn path(&self) -> &Path {
-        &self.db_path
-    }
-}
-
-impl Drop for TempSnapshotGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.db_path);
-        if let Some(base) = self.db_path.to_str() {
-            for suffix in ["-wal", "-shm", "-journal"] {
-                let _ = fs::remove_file(format!("{base}{suffix}"));
-            }
-        }
-    }
-}
-
 fn is_busy_sqlite_err(err: &rusqlite::Error) -> bool {
     matches!(
         err,
@@ -73,42 +52,26 @@ fn is_busy_sqlite_err(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// Copies a bounded cold snapshot from `src_conn` into a unique file inside `temp_dir`.
+/// Copies a bounded cold snapshot from `src_conn` strictly into an in-memory SQLite connection.
 ///
-/// Aborts and removes incomplete temporary files immediately if total wall time, busy retries,
-/// or concurrent write restarts exceed `policy`.
+/// Zero bytes are ever persisted to disk. Aborts and drops the in-memory connection immediately if
+/// total wall time, busy retries, concurrent write restarts, or `SQLITE_NOMEM` exceed budgets.
 pub(crate) fn create_bounded_cold_snapshot(
     src_conn: &Connection,
-    temp_dir: &Path,
     reader_cache_kib: u32,
     policy: &BackupFallbackPolicy,
-) -> Result<(TempSnapshotGuard, u32), ExternalSyncDeferReason> {
+) -> Result<(Connection, u32), ExternalSyncDeferReason> {
     if !policy.enabled {
         return Err(ExternalSyncDeferReason::BackupBudgetExceeded);
     }
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let snap_path = temp_dir.join(format!("rsvu_ext_snap_{}_{}.db", std::process::id(), nanos));
-    let guard = TempSnapshotGuard {
-        db_path: snap_path.clone(),
-    };
-
-    let dst_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let mut dst_conn = Connection::open_with_flags(&snap_path, dst_flags).map_err(|e| {
-        match classify_external_sql_err(e) {
-            crate::external_wal::ExternalSqlErr::Defer(r) => r,
-            crate::external_wal::ExternalSqlErr::Fatal(_) => {
-                ExternalSyncDeferReason::BackupBudgetExceeded
-            }
-        }
-    })?;
-    let _ = dst_conn.execute_batch(&format!(
-        "PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF; PRAGMA cache_size = -{reader_cache_kib}; PRAGMA temp_store = FILE;"
-    ));
+    let mut dst_conn =
+        Connection::open_in_memory().map_err(|_| ExternalSyncDeferReason::BackupBudgetExceeded)?;
+    dst_conn
+        .execute_batch(&format!(
+            "PRAGMA cache_size = -{reader_cache_kib}; PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;"
+        ))
+        .map_err(|_| ExternalSyncDeferReason::BackupBudgetExceeded)?;
 
     let backup = Backup::new(src_conn, &mut dst_conn)
         .map_err(|_| ExternalSyncDeferReason::BackupBudgetExceeded)?;
@@ -125,8 +88,16 @@ pub(crate) fn create_bounded_cold_snapshot(
         match backup.step(policy.pages_per_step.max(1)) {
             Ok(StepResult::Done) => {
                 drop(backup);
-                drop(dst_conn);
-                return Ok((guard, restarts));
+                dst_conn
+                    .execute_batch("PRAGMA query_only = ON;")
+                    .map_err(|_| ExternalSyncDeferReason::BackupBudgetExceeded)?;
+                let qo: i64 = dst_conn
+                    .pragma_query_value(None, "query_only", |r| r.get(0))
+                    .map_err(|_| ExternalSyncDeferReason::BackupBudgetExceeded)?;
+                if qo != 1 {
+                    return Err(ExternalSyncDeferReason::BackupBudgetExceeded);
+                }
+                return Ok((dst_conn, restarts));
             }
             Ok(StepResult::More) => {
                 let rem = backup.progress().remaining;

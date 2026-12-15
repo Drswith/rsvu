@@ -7,6 +7,7 @@ pub mod external_wal;
 pub mod external_wal_backup;
 pub(crate) mod external_wal_pk;
 pub mod external_wal_sync;
+pub(crate) mod external_wal_tx;
 pub(crate) mod ingest_actions;
 pub(crate) mod ingest_reconcile;
 pub mod ingest_store;

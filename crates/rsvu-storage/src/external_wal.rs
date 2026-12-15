@@ -1,6 +1,5 @@
 //! Non-invasive read-only external WAL database types, cursor state, and safety guards (`DRS-204`).
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -69,6 +68,31 @@ impl SqlKeyValue {
         }
     }
 
+    /// Returns typed `(pk_kind, pk_int, pk_text)` tuple for collision-free SQLite PK storage.
+    #[must_use]
+    pub fn sql_parts(&self) -> (i64, i64, &str) {
+        match self {
+            Self::None => (0, 0, ""),
+            Self::Integer(v) => (1, *v, ""),
+            Self::Text(s) => (2, 0, s.as_str()),
+        }
+    }
+
+    pub(crate) fn from_sql_parts(
+        pk_kind: i64,
+        pk_int: i64,
+        pk_text: String,
+    ) -> Result<Self, RsvuError> {
+        match pk_kind {
+            1 => Ok(Self::Integer(pk_int)),
+            2 => Ok(Self::Text(pk_text)),
+            other => Err(RsvuError::Storage {
+                category: "external_pk_kind",
+                detail: format!("invalid stored pk_kind {other}"),
+            }),
+        }
+    }
+
     pub(crate) fn from_value_ref(v: ValueRef<'_>) -> Result<Self, RsvuError> {
         match v {
             ValueRef::Null => Ok(Self::None),
@@ -121,8 +145,6 @@ pub struct ExternalDbCursor {
     pub last_change_seq: SqlKeyValue,
     /// Last locally committed primary key tie-breaker.
     pub last_pk: SqlKeyValue,
-    /// Content SHA-256 fingerprints keyed by `pk.display_key()` (for `MonotonicPkWithFingerprint`).
-    pub pk_fingerprints: BTreeMap<String, String>,
     /// Cumulative rows synced cleanly across batches.
     pub total_synced_rows: u64,
     /// Count of bounded cold-snapshot fallbacks executed for this source.
@@ -135,7 +157,6 @@ impl Default for ExternalDbCursor {
             schema_version: EXTERNAL_DB_CURSOR_VERSION,
             last_change_seq: SqlKeyValue::None,
             last_pk: SqlKeyValue::None,
-            pk_fingerprints: BTreeMap::new(),
             total_synced_rows: 0,
             fallback_snapshot_count: 0,
         }
@@ -281,7 +302,7 @@ pub enum ExternalRowChange {
     /// Existing PK whose content digest changed in `MonotonicPkWithFingerprint` mode.
     Update(ExternalRow),
     /// Previously tracked PK missing from the external table snapshot.
-    Delete(String),
+    Delete(SqlKeyValue),
 }
 
 /// Reason an external sync pass safely deferred without advancing `db_cursor`.
@@ -423,8 +444,10 @@ pub fn open_external_readonly(
             },
         )?;
 
+    // Clamp to `i32::MAX` because `rusqlite 0.32.1::Connection::busy_timeout` panics above `i32::MAX` ms.
+    let clamped_ms = busy_timeout_ms.min(i32::MAX as u32);
     if conn
-        .busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))
+        .busy_timeout(Duration::from_millis(u64::from(clamped_ms)))
         .is_err()
     {
         return Err(ExternalSyncDeferReason::Busy);

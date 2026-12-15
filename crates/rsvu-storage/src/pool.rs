@@ -264,15 +264,7 @@ impl StoragePool {
         out
     }
 
-    /// Reserves one bounded reader slot from this pool for an external source read pass.
-    ///
-    /// Flushes idle cached pages on the held internal reader via `PRAGMA shrink_memory` and
-    /// supplies `budget.reader_cache_kib` so the external connection stays inside the unified
-    /// `sqlite3_hard_heap_limit64` quota (`DRS-204`).
-    pub fn with_external_reader_slot<T, F>(&self, timeout: Duration, f: F) -> Result<T, RsvuError>
-    where
-        F: FnOnce(u32) -> Result<T, RsvuError>,
-    {
+    fn checkout_reader_with_timeout(&self, timeout: Duration) -> Result<ReaderSlot<'_>, RsvuError> {
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &self.readers;
         let mut guard = lock.lock().map_err(|_| RsvuError::LockPoisoned)?;
@@ -293,11 +285,34 @@ impl StoragePool {
             guard = next_guard;
         };
         drop(guard);
-
-        let slot = ReaderSlot {
+        Ok(ReaderSlot {
             pool: self,
             conn: Some(conn),
+        })
+    }
+
+    /// Checks out a bounded read-only connection within `timeout`, returning `SqliteBusy` if elapsed.
+    pub fn with_reader_timeout<T, F>(&self, timeout: Duration, f: F) -> Result<T, RsvuError>
+    where
+        F: FnOnce(&Connection) -> Result<T, RsvuError>,
+    {
+        let slot = self.checkout_reader_with_timeout(timeout)?;
+        let Some(conn_ref) = slot.conn.as_ref() else {
+            return Err(RsvuError::SelfCheckFailed("empty reader slot".to_owned()));
         };
+        f(conn_ref)
+    }
+
+    /// Reserves one bounded reader slot from this pool for an external source read pass.
+    ///
+    /// Flushes idle cached pages on the held internal reader via `PRAGMA shrink_memory` and
+    /// supplies `budget.reader_cache_kib` so the external connection stays inside the unified
+    /// `sqlite3_hard_heap_limit64` quota (`DRS-204`).
+    pub fn with_external_reader_slot<T, F>(&self, timeout: Duration, f: F) -> Result<T, RsvuError>
+    where
+        F: FnOnce(u32) -> Result<T, RsvuError>,
+    {
+        let slot = self.checkout_reader_with_timeout(timeout)?;
         if let Some(conn_ref) = slot.conn.as_ref() {
             let _ = conn_ref.execute_batch("PRAGMA shrink_memory;");
         }

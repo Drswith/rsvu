@@ -71,11 +71,14 @@ fn apply_changes_strict(conn: &Connection, changes: &[ExternalRowChange]) -> Res
                 })?;
             }
             ExternalRowChange::Delete(pk) => {
-                conn.execute("DELETE FROM synced_rows WHERE pk = ?1", params![pk])
-                    .map_err(|e| RsvuError::Storage {
-                        category: "strict_delete",
-                        detail: e.to_string(),
-                    })?;
+                conn.execute(
+                    "DELETE FROM synced_rows WHERE pk = ?1",
+                    params![pk.display_key()],
+                )
+                .map_err(|e| RsvuError::Storage {
+                    category: "strict_delete",
+                    detail: e.to_string(),
+                })?;
             }
         }
     }
@@ -298,12 +301,15 @@ fn fault_injection_busy_uncommitted_crash_replay_fingerprint_and_backup_limits()
         ..ExternalOpenConfig::default()
     };
 
-    // 1. Simulated local crash / SQLITE_NOMEM on batch 2 preserves batch 1 cursor only.
-    let mut batch_seen = 0_u32;
+    // 1. Simulated unrecoverable crash / SQLITE_NOMEM at pk=3 preserves batch 1 cursor only.
     let Err(err) =
         sync_external_sqlite_source(&pool, "cursor", &src, &ext_db, &spec, &cfg, |c, ch| {
-            batch_seen += 1;
-            if batch_seen == 2 {
+            if ch.iter().any(|x| {
+                matches!(
+                    x,
+                    ExternalRowChange::Upsert(r) if r.pk == rsvu_storage::SqlKeyValue::Integer(3)
+                )
+            }) {
                 return Err(RsvuError::SqliteNoMem {
                     committed_items: 2,
                     remaining_items: 2,
@@ -313,7 +319,7 @@ fn fault_injection_busy_uncommitted_crash_replay_fingerprint_and_backup_limits()
             apply_changes_strict(c, ch)
         })
     else {
-        return Err("expected SqliteNoMem on batch 2".into());
+        return Err("expected SqliteNoMem on pk=3".into());
     };
     assert!(matches!(err, RsvuError::SqliteNoMem { .. }));
     let cur_mid = pool.with_reader(|r| load_source_cursor(r, "cursor", &src))?;
