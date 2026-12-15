@@ -1,11 +1,15 @@
-//! Isolated C FFI boundary for SQLite process-global heap limits and memory reclamation.
+//! Isolated C FFI boundary for SQLite process-global heap limits, memory reclamation, and FTS5 tokenizers.
 #![deny(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod fts5;
 
 use rusqlite::ffi;
 use serde::{Deserialize, Serialize};
 
 use rsvu_core::RsvuError;
+
+pub use fts5::{Fts5TokenizeMode, SafeTokenizerFn, TokenSink, register_fts5_tokenizer};
 
 /// Point-in-time snapshot of SQLite global allocator limits and current usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

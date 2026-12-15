@@ -8,6 +8,39 @@ use rsvu_core::{ProjectVersion, RepoId, RsvuError, WorktreeId};
 /// Current storage schema version for `rsvu` Stage 1.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Candidate FTS5 tokenizers evaluated and version-tracked in `global_meta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenizerKind {
+    /// Built-in SQLite `unicode61` tokenizer (`fts_tokenizer_version = 1`).
+    Unicode61,
+    /// Built-in SQLite `trigram` tokenizer (`fts_tokenizer_version = 2`).
+    Trigram,
+    /// Custom `rsvu_code_zh` dual-retention CJK + code/path tokenizer (`fts_tokenizer_version = 3`).
+    RsvuCodeZhV1,
+}
+
+impl TokenizerKind {
+    /// Numeric version persisted in `global_meta.fts_tokenizer_version`.
+    #[must_use]
+    pub const fn version_id(self) -> u32 {
+        match self {
+            Self::Unicode61 => 1,
+            Self::Trigram => 2,
+            Self::RsvuCodeZhV1 => 3,
+        }
+    }
+
+    /// SQLite FTS5 `tokenize='...'` clause value.
+    #[must_use]
+    pub const fn sql_clause(self) -> &'static str {
+        match self {
+            Self::Unicode61 => "unicode61",
+            Self::Trigram => "trigram",
+            Self::RsvuCodeZhV1 => "rsvu_code_zh",
+        }
+    }
+}
+
 /// Cross-project global policy versions checked on every cache hit (`DRS-193` §3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalPolicyVersions {
@@ -77,6 +110,36 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), RsvuError> {
     tx.execute_batch(CORE_DDL).map_err(map_sql_err)?;
     tx.execute_batch(SEED_GLOBAL_META_SQL)
         .map_err(map_sql_err)?;
+    tx.commit().map_err(map_sql_err)?;
+    Ok(())
+}
+
+/// Ensures `fts_messages` uses `kind`, rebuilding atomically if `fts_tokenizer_version` changed.
+pub fn ensure_fts_tokenizer(conn: &mut Connection, kind: TokenizerKind) -> Result<(), RsvuError> {
+    let current = read_global_versions(conn)?.fts_tokenizer_version;
+    if current == kind.version_id() {
+        return Ok(());
+    }
+    let ddl = format!(
+        "DROP TABLE IF EXISTS fts_messages;
+         CREATE VIRTUAL TABLE fts_messages USING fts5(
+             redacted_content,
+             content='messages',
+             content_rowid='id',
+             tokenize='{}'
+         );
+         INSERT INTO fts_messages(fts_messages) VALUES('rebuild');",
+        kind.sql_clause()
+    );
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    tx.execute_batch(&ddl).map_err(map_sql_err)?;
+    tx.execute(
+        "UPDATE global_meta SET fts_tokenizer_version = ?1 WHERE singleton_id = 1",
+        params![i64::from(kind.version_id())],
+    )
+    .map_err(map_sql_err)?;
     tx.commit().map_err(map_sql_err)?;
     Ok(())
 }
