@@ -30,7 +30,9 @@ pub use external_wal::{
     open_external_readonly, validate_sql_ident,
 };
 pub use external_wal_backup::BackupFallbackPolicy;
-pub use external_wal_sync::sync_external_sqlite_source;
+pub use external_wal_sync::{
+    ExternalKvPrefixQuery, read_external_kv_prefix_rows, sync_external_sqlite_source,
+};
 pub use ingest_store::{
     apply_purge_source_rows_in_tx, apply_source_batch_in_tx, commit_source_batch,
     load_source_cursor, load_source_resume_state, purge_source_rows_except, verify_fts_integrity,

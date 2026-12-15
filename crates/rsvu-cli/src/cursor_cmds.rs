@@ -20,11 +20,18 @@ use crate::query_cmds::{
 };
 
 pub(crate) fn run_ingest_cursor(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
-    let cursor_db =
+    let raw_cursor_db =
         parse_path_flag(flags, "--cursor-db").ok_or_else(|| RsvuError::InvalidDomainValue {
             field: "--cursor-db",
             reason: "missing required --cursor-db <PATH> argument".to_owned(),
         })?;
+    if !raw_cursor_db.is_absolute() {
+        return Err(RsvuError::InvalidDomainValue {
+            field: "--cursor-db",
+            reason: "--cursor-db must be an absolute path".to_owned(),
+        });
+    }
+    let cursor_db = std::fs::canonicalize(&raw_cursor_db).unwrap_or(raw_cursor_db);
     let default_workdir = match parse_path_flag(flags, "--cwd") {
         Some(cwd) => {
             if !cwd.is_absolute() {
@@ -41,15 +48,7 @@ pub(crate) fn run_ingest_cursor(db_path: &Path, flags: &[OsString]) -> Result<()
     let source_id = match parse_str_flag(flags, "--source-id") {
         Some(raw) => SourceId::parse(&raw)?,
         None => {
-            let abs = if cursor_db.is_absolute() {
-                cursor_db.clone()
-            } else {
-                parse_path_flag(flags, "--cwd")
-                    .map(|c| c.join(&cursor_db))
-                    .unwrap_or_else(|| cursor_db.clone())
-            };
-            let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
-            let digest = sha256_parts(&[canon.as_os_str().as_encoded_bytes()]);
+            let digest = sha256_parts(&[cursor_db.as_os_str().as_encoded_bytes()]);
             SourceId::parse(&format!("cursor-{}", &digest[..16]))?
         }
     };

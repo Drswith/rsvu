@@ -7,6 +7,7 @@ pub mod analyzer;
 pub(crate) mod anchor_extract;
 pub(crate) mod codex_extract;
 pub mod cursor_extract;
+pub(crate) mod cursor_extract_batch;
 pub mod evidence;
 pub mod model;
 pub mod privacy;

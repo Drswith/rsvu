@@ -108,3 +108,18 @@ fn hook_cursor_requires_explicit_session_id_and_fails_open()
     assert_eq!(audit["degraded_reason"], json!("missing_session_id"));
     Ok(())
 }
+
+#[test]
+fn ingest_cursor_rejects_relative_cursor_db_path() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let rsvu_db = tmp.path().join("rsvu.db");
+    let out = Command::new(env!("CARGO_BIN_EXE_rsvu"))
+        .args(["ingest-cursor", "--db"])
+        .arg(&rsvu_db)
+        .args(["--cursor-db", "state.vscdb"])
+        .output()?;
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--cursor-db"), "unexpected stderr: {err}");
+    Ok(())
+}

@@ -2,14 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-use rusqlite::{Connection, params};
+use std::time::Duration;
 
 use rsvu_core::{RsvuError, TurnSeq, resolve_scope};
 use rsvu_storage::{
-    BackupFallbackPolicy, ExternalOpenConfig, ExternalRow, ExternalTableSpec, SqlKeyValue,
-    StagedAction, StagedMessage, StoragePool, open_external_readonly,
+    BackupFallbackPolicy, ExternalKvPrefixQuery, ExternalOpenConfig, ExternalRow,
+    ExternalSyncDeferReason, ExternalTableSpec, SqlKeyValue, StagedAction, StagedMessage,
+    StoragePool, read_external_kv_prefix_rows,
 };
 
 use crate::codex_parser::{build_compact_summary, hash_message_fields, remap_cwd_path};
@@ -57,49 +56,58 @@ impl Default for CursorIngestOptions {
 /// Pre-loads `composerData:<composerId>` workspace metadata using bounded short read-only
 /// transactions before scanning `bubbleId:` entries (since `"bubbleId:" < "composerData:"`).
 ///
-/// Gracefully returns an empty map when the table does not use `cursorDiskKV` or read-only
-/// pre-load defers, leaving full fallback handling to `sync_external_sqlite_source`.
+/// Propagates transient external lock/budget defers as `Ok(Err(reason))` so callers defer safely
+/// rather than falsely continuing with empty composer metadata.
 pub fn load_cursor_composer_meta_short_tx(
     pool: &StoragePool,
     ext_db_path: &Path,
     cfg: &ExternalOpenConfig,
-) -> Result<BTreeMap<String, CursorComposerMeta>, RsvuError> {
+) -> Result<Result<BTreeMap<String, CursorComposerMeta>, ExternalSyncDeferReason>, RsvuError> {
+    let query = ExternalKvPrefixQuery {
+        table: "cursorDiskKV",
+        pk_col: "key",
+        val_col: "value",
+        lower_inclusive: "composerData:",
+        upper_exclusive: "composerData;",
+    };
+    let rows = match read_external_kv_prefix_rows(pool, ext_db_path, &query, cfg)? {
+        Ok(rows) => rows,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let mut meta_map = BTreeMap::new();
-    let res = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
-        let Ok((conn, _journal_mode)) =
-            open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib)
-        else {
-            return Ok(());
+    for row in rows {
+        let SqlKeyValue::Text(ref k) = row.pk else {
+            continue;
         };
-        if !has_cursor_disk_kv_table(&conn) {
-            return Ok(());
+        if let Some(cid) = parse_cursor_composer_pk(k)
+            && let Some(val) = row.fields.first().and_then(|v| v.as_deref())
+            && let Some(parsed) = parse_cursor_composer_json(val)
+        {
+            meta_map.insert(cid, parsed);
         }
-        let page_limit = i64::try_from(cfg.max_batch_rows.clamp(16, 256)).unwrap_or(128);
-        let mut after_key = String::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            let page = read_composer_page(&conn, &after_key, page_limit);
-            let Ok(rows) = page else {
-                break;
-            };
-            if rows.is_empty() {
-                break;
-            }
-            for (k, v) in rows {
-                after_key = k.clone();
-                if let Some(cid) = parse_cursor_composer_pk(&k)
-                    && let Some(parsed) = parse_cursor_composer_json(&v)
-                {
-                    meta_map.insert(cid, parsed);
-                }
-            }
-        }
-        Ok(())
-    });
-    match res {
-        Ok(()) | Err(RsvuError::SqliteBusy) => Ok(meta_map),
-        Err(e) => Err(e),
     }
+    Ok(Ok(meta_map))
+}
+
+/// Loads all `bubbleId:<composer_id>:*` rows for one mutated composer via bounded short read-only
+/// transactions (with non-WAL cold snapshot fallback), propagating `Busy` / budget defers instead
+/// of silently truncating or returning empty results.
+pub fn load_composer_bubbles_short_tx(
+    pool: &StoragePool,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    composer_id: &str,
+) -> Result<Result<Vec<ExternalRow>, ExternalSyncDeferReason>, RsvuError> {
+    let prefix = format!("bubbleId:{composer_id}:");
+    let upper = format!("bubbleId:{composer_id};");
+    let query = ExternalKvPrefixQuery {
+        table: "cursorDiskKV",
+        pk_col: "key",
+        val_col: "value",
+        lower_inclusive: &prefix,
+        upper_exclusive: &upper,
+    };
+    read_external_kv_prefix_rows(pool, ext_db_path, &query, cfg)
 }
 
 /// Evaluates exclusion rules, resolves `(RepoId, WorktreeId)`, redacts sensitive credentials,
@@ -237,123 +245,4 @@ fn derive_worktree_root(effective_workdir: &Path, subpath: Option<&str>) -> Path
         }
     }
     root
-}
-
-/// Loads all `bubbleId:<composer_id>:*` rows for one mutated composer via bounded short read-only
-/// transactions so workspace reassignment or deletion can reconcile already-indexed bubbles.
-pub fn load_composer_bubbles_short_tx(
-    pool: &StoragePool,
-    ext_db_path: &Path,
-    cfg: &ExternalOpenConfig,
-    composer_id: &str,
-) -> Result<Vec<ExternalRow>, RsvuError> {
-    let prefix = format!("bubbleId:{composer_id}:");
-    let upper = format!("bubbleId:{composer_id};");
-    let mut out = Vec::new();
-    let res = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
-        let Ok((conn, _journal_mode)) =
-            open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib)
-        else {
-            return Ok(());
-        };
-        if !has_cursor_disk_kv_table(&conn) {
-            return Ok(());
-        }
-        let page_limit = i64::try_from(cfg.max_batch_rows.clamp(16, 256)).unwrap_or(128);
-        let mut after_key = String::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            let page = read_kv_range_page(&conn, &prefix, &upper, &after_key, page_limit);
-            let Ok(rows) = page else {
-                break;
-            };
-            if rows.is_empty() {
-                break;
-            }
-            for (k, v) in rows {
-                after_key = k.clone();
-                out.push(ExternalRow {
-                    change_seq: SqlKeyValue::None,
-                    pk: SqlKeyValue::Text(k),
-                    fields: vec![v],
-                    content_sha256: String::new(),
-                });
-            }
-        }
-        Ok(())
-    });
-    match res {
-        Ok(()) | Err(RsvuError::SqliteBusy) => Ok(out),
-        Err(e) => Err(e),
-    }
-}
-
-fn read_kv_range_page(
-    conn: &Connection,
-    lower_inclusive: &str,
-    upper_exclusive: &str,
-    after_key: &str,
-    limit: i64,
-) -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
-    let mut out = Vec::new();
-    let sql = if after_key.is_empty() {
-        "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
-         WHERE key >= ?1 AND key < ?2
-         ORDER BY key ASC LIMIT ?3"
-    } else {
-        "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
-         WHERE key > ?1 AND key < ?2
-         ORDER BY key ASC LIMIT ?3"
-    };
-    let mut st = conn.prepare(sql)?;
-    let bound_low = if after_key.is_empty() {
-        lower_inclusive
-    } else {
-        after_key
-    };
-    let mut rows = st.query(params![bound_low, upper_exclusive, limit])?;
-    while let Some(r) = rows.next()? {
-        out.push((r.get(0)?, r.get(1)?));
-    }
-    Ok(out)
-}
-
-fn has_cursor_disk_kv_table(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cursorDiskKV'",
-        [],
-        |r| r.get::<_, i64>(0),
-    )
-    .is_ok()
-}
-
-fn read_composer_page(
-    conn: &Connection,
-    after_key: &str,
-    limit: i64,
-) -> Result<Vec<(String, String)>, rusqlite::Error> {
-    let mut out = Vec::new();
-    let sql = if after_key.is_empty() {
-        "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
-         WHERE key >= 'composerData:' AND key < 'composerData;'
-         ORDER BY key ASC LIMIT ?1"
-    } else {
-        "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
-         WHERE key > ?1 AND key < 'composerData;'
-         ORDER BY key ASC LIMIT ?2"
-    };
-    let mut st = conn.prepare(sql)?;
-    let mut rows = if after_key.is_empty() {
-        st.query(params![limit])?
-    } else {
-        st.query(params![after_key, limit])?
-    };
-    while let Some(r) = rows.next()? {
-        let k: String = r.get(0)?;
-        let v: Option<String> = r.get(1)?;
-        if let Some(text) = v {
-            out.push((k, text));
-        }
-    }
-    Ok(out)
 }
