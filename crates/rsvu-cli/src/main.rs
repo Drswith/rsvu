@@ -10,8 +10,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, resolve_scope};
+use rsvu_ingest::{evaluate_frozen_v1_corpus, fts5_code_zh_callback};
 use rsvu_sqlite_ffi::{configure_and_verify_heap_limits, current_heap_limits};
-use rsvu_storage::{MemoryBudget, SelfCheckReport, StoragePool, is_sqlite_nomem};
+use rsvu_storage::{
+    CustomTokenizer, MemoryBudget, SelfCheckReport, StoragePool, TokenizerKind, is_sqlite_nomem,
+};
 
 #[derive(Debug, Serialize)]
 struct SelfCheckOutput {
@@ -37,7 +40,7 @@ fn main() -> ExitCode {
     let Some(first) = args.first() else {
         let _ = writeln!(
             io::stderr(),
-            "usage: rsvu <init-db|self-check|hook-prompt|mcp-stdio> [options]"
+            "usage: rsvu <init-db|self-check|bench-fts|hook-prompt|mcp-stdio> [options]"
         );
         return ExitCode::from(2);
     };
@@ -59,6 +62,16 @@ fn main() -> ExitCode {
         return run_hook_prompt(&args[1..]);
     }
 
+    if subcmd == "bench-fts" {
+        return match run_bench_fts(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "rsvu error: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     match run_admin_command(subcmd, &args[1..]) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -78,6 +91,50 @@ fn run_hook_prompt(flags: &[OsString]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn open_default_pool(db_path: &std::path::Path) -> Result<StoragePool, RsvuError> {
+    StoragePool::open_with_tokenizer(
+        db_path,
+        MemoryBudget::default(),
+        TokenizerKind::RsvuCodeZhV1,
+        Some(CustomTokenizer {
+            name: "rsvu_code_zh",
+            callback: fts5_code_zh_callback,
+        }),
+    )
+}
+
+fn run_bench_fts(flags: &[OsString]) -> Result<(), RsvuError> {
+    let fixtures_root =
+        parse_path_flag(flags, "--fixtures").ok_or_else(|| RsvuError::InvalidDomainValue {
+            field: "--fixtures",
+            reason: "missing required --fixtures <DIR> argument".to_owned(),
+        })?;
+    let rounds = match parse_path_flag(flags, "--rounds") {
+        Some(val) => val
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| RsvuError::InvalidDomainValue {
+                field: "--rounds",
+                reason: "--rounds must be a positive integer".to_owned(),
+            })?,
+        None => 20,
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let scratch =
+        std::env::temp_dir().join(format!("rsvu-bench-fts-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).map_err(|e| RsvuError::Storage {
+        category: "bench_mkdir",
+        detail: e.kind().to_string(),
+    })?;
+    let metrics = evaluate_frozen_v1_corpus(&fixtures_root, &scratch, rounds);
+    let _ = std::fs::remove_dir_all(&scratch);
+    write_json_stdout(&metrics?)
+}
+
 fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), RsvuError> {
     let db_path = parse_path_flag(flags, "--db").ok_or_else(|| RsvuError::InvalidDomainValue {
         field: "--db",
@@ -86,12 +143,12 @@ fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), RsvuError> 
 
     match subcmd {
         "init-db" => {
-            let pool = StoragePool::open(&db_path, MemoryBudget::default())?;
+            let pool = open_default_pool(&db_path)?;
             let report = pool.self_check()?;
             write_json_stdout(&report)
         }
         "self-check" => {
-            let pool = StoragePool::open(&db_path, MemoryBudget::default())?;
+            let pool = open_default_pool(&db_path)?;
             let scope = match parse_path_flag(flags, "--cwd") {
                 Some(cwd) => Some(resolve_scope(&cwd)?),
                 None => None,
