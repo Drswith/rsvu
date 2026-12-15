@@ -170,6 +170,20 @@ CREATE TABLE IF NOT EXISTS decision_evidence (
 
 CREATE INDEX IF NOT EXISTS idx_decision_evidence_msg
     ON decision_evidence (host, source_id, session_id, message_id, decision_id);
+
+CREATE TABLE IF NOT EXISTS external_pk_state (
+    host            TEXT NOT NULL,
+    source_id       TEXT NOT NULL,
+    pk_kind         INTEGER NOT NULL CHECK (pk_kind IN (1, 2)),
+    pk_int          INTEGER NOT NULL DEFAULT 0,
+    pk_text         TEXT NOT NULL DEFAULT '',
+    content_sha256  TEXT NOT NULL,
+    sync_gen        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (host, source_id, pk_kind, pk_int, pk_text)
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_pk_gen
+    ON external_pk_state (host, source_id, sync_gen, pk_kind, pk_int, pk_text);
 ";
 
 pub(crate) const SEED_GLOBAL_META_SQL: &str = "

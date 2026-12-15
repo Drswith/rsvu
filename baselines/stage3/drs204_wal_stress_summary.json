@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-15T21:29:08Z",
+  "machine": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "arch": "arm64"
+  },
+  "frozen_corpus_sha256": {
+    "pre": "053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd",
+    "post": "053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd",
+    "unchanged": true
+  },
+  "stress_metrics": {
+    "ext_db_bytes": 577355776,
+    "ext_db_mib": 550.609,
+    "expected_total_rows": 144500,
+    "synced_rows_count": 144500,
+    "missing_rows": 0,
+    "duplicate_rows": 0,
+    "writer_busy_errors": 0,
+    "baseline_writer_p50_ms": 0.016,
+    "baseline_writer_p95_ms": 0.024,
+    "concurrent_writer_p50_ms": 0.016,
+    "concurrent_writer_p95_ms": 0.025,
+    "external_tx_count": 315,
+    "external_tx_us_p50": 6478,
+    "external_tx_us_p95": 6804,
+    "external_tx_us_max": 7423,
+    "wal_bytes_max": 4124152,
+    "wal_bytes_after_truncate": 0,
+    "sqlite_heap_highwater_bytes": 23069008,
+    "hard_heap_limit_bytes": 33554432
+  },
+  "gates": {
+    "ext_db_ge_500_mib": true,
+    "zero_missing_rows": true,
+    "zero_duplicate_rows": true,
+    "zero_writer_busy_errors": true,
+    "external_tx_p95_lt_50ms": true,
+    "wal_reclaimed_after_checkpoint": true,
+    "heap_within_hard_limit": true,
+    "frozen_sha_unchanged": true
+  },
+  "all_gates_passed": true
+}
