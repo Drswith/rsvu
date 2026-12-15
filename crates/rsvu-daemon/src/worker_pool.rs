@@ -13,11 +13,13 @@ pub(crate) struct WorkerPool {
     state: PoolState,
     joins: Arc<Mutex<Vec<JoinHandle<()>>>>,
     active_count: Arc<AtomicUsize>,
+    max_queued: usize,
 }
 
 impl WorkerPool {
     pub(crate) fn spawn(size: usize) -> Self {
         let n = size.max(2);
+        let max_queued = n.saturating_mul(16).max(32);
         let state = Arc::new((
             Mutex::new((VecDeque::<TaskFn>::new(), false)),
             Condvar::new(),
@@ -64,17 +66,21 @@ impl WorkerPool {
             state,
             joins: Arc::new(Mutex::new(joins)),
             active_count,
+            max_queued,
         }
     }
 
-    pub(crate) fn submit(&self, task: TaskFn) {
+    pub(crate) fn submit(&self, task: TaskFn) -> bool {
         let (lock, cvar) = &*self.state;
         if let Ok(mut guard) = lock.lock()
             && !guard.1
+            && guard.0.len() < self.max_queued
         {
             guard.0.push_back(task);
             cvar.notify_one();
+            return true;
         }
+        false
     }
 
     pub(crate) fn shutdown_and_join(&self) {

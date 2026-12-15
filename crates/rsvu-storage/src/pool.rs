@@ -198,17 +198,29 @@ impl StoragePool {
     /// Checks out a read-only connection with timeout & cancellation support.
     ///
     /// Supplies the connection's SQLite [`InterruptHandle`] to `on_acquire` immediately after
-    /// checkout so callers can interrupt long-running queries on client disconnect or `Cancel`.
-    pub fn with_reader_cancellable<T, F>(
+    /// checkout and runs `on_release` strictly before returning the connection to the pool so
+    /// callers can detach any interrupt handle prior to reuse.
+    pub fn with_reader_cancellable<T, F, R>(
         &self,
         cancel: &AtomicBool,
         timeout: Duration,
         on_acquire: impl FnOnce(InterruptHandle),
+        on_release: R,
         f: F,
     ) -> Result<T, RsvuError>
     where
+        R: FnOnce(),
         F: FnOnce(&Connection) -> Result<T, RsvuError>,
     {
+        struct ReleaseGuard<R: FnOnce()>(Option<R>);
+        impl<R: FnOnce()> Drop for ReleaseGuard<R> {
+            fn drop(&mut self) {
+                if let Some(cb) = self.0.take() {
+                    cb();
+                }
+            }
+        }
+
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &self.readers;
         let mut guard = lock.lock().map_err(|_| RsvuError::LockPoisoned)?;
@@ -237,6 +249,7 @@ impl StoragePool {
             pool: self,
             conn: Some(conn),
         };
+        let _release_guard = ReleaseGuard(Some(on_release));
         let Some(conn_ref) = slot.conn.as_ref() else {
             return Err(RsvuError::SelfCheckFailed("empty reader slot".to_owned()));
         };

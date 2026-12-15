@@ -3,8 +3,9 @@
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use rsvu_core::RsvuError;
 use rsvu_experience::ProjectExperienceEngine;
 use rsvu_ingest::fts5_code_zh_callback;
-use rsvu_ipc::AdvisoryLock;
+use rsvu_ipc::{AdvisoryLock, write_private_file_nofollow};
 use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
 
 use crate::config::{DaemonConfig, DaemonMetrics, SanitizedLogSink};
@@ -64,6 +65,15 @@ impl DaemonServer {
     /// Acquires `daemon.lock` (`flock`), initializes `0700` dir & `0600` socket, WAL pool,
     /// single-writer queue, and macOS FSEvents watcher.
     pub fn bind_and_start(config: DaemonConfig) -> Result<Self, DaemonStartError> {
+        for ws in &config.watch_sources {
+            if ws.host != "codex" {
+                return Err(DaemonStartError::Failed(format!(
+                    "unsupported watch host '{}': Stage 2.1 daemon ingest supports host='codex' only",
+                    ws.host
+                )));
+            }
+        }
+
         config
             .runtime_paths
             .ensure_private_dir()
@@ -73,9 +83,7 @@ impl DaemonServer {
             .map_err(|e| DaemonStartError::Failed(e.to_string()))?
             .ok_or(DaemonStartError::AlreadyRunning)?;
 
-        if config.runtime_paths.socket_path.exists() {
-            let _ = fs::remove_file(&config.runtime_paths.socket_path);
-        }
+        check_and_remove_socket(&config.runtime_paths.socket_path)?;
 
         let listener = UnixListener::bind(&config.runtime_paths.socket_path)
             .map_err(|e| DaemonStartError::Failed(format!("socket bind failed: {e}")))?;
@@ -88,10 +96,11 @@ impl DaemonServer {
             .set_nonblocking(true)
             .map_err(|e| DaemonStartError::Failed(format!("socket nonblocking failed: {e}")))?;
 
-        let _ = fs::write(
+        write_private_file_nofollow(
             &config.runtime_paths.pid_path,
-            format!("{}\n", std::process::id()),
-        );
+            format!("{}\n", std::process::id()).as_bytes(),
+        )
+        .map_err(|e| DaemonStartError::Failed(format!("pid write failed: {e}")))?;
 
         let budget = MemoryBudget {
             reader_count: config.max_concurrent_reads.max(1),
@@ -234,6 +243,7 @@ impl DaemonServer {
                     Err(_) => break,
                 }
             }
+            conn_joins.retain(|j| !j.is_finished());
         }
 
         self.watcher.shutdown_and_join();
@@ -242,9 +252,27 @@ impl DaemonServer {
         for j in conn_joins {
             let _ = j.join();
         }
-        let _ = fs::remove_file(&self.config.runtime_paths.socket_path);
+        let _ = check_and_remove_socket(&self.config.runtime_paths.socket_path);
         let _ = fs::remove_file(&self.config.runtime_paths.pid_path);
         Ok(())
+    }
+}
+
+fn check_and_remove_socket(path: &Path) -> Result<(), DaemonStartError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(DaemonStartError::Failed(format!(
+                    "refusing to unlink non-socket path at {}",
+                    path.display()
+                )));
+            }
+            fs::remove_file(path).map_err(|e| {
+                DaemonStartError::Failed(format!("failed to unlink stale socket: {e}"))
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(DaemonStartError::Failed(format!("socket stat failed: {e}"))),
     }
 }
 

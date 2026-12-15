@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
+use rsvu_experience::IngestExtractMode;
 
 use crate::coalescer::{EventCoalescer, normalize_watch_path};
 use crate::config::{DaemonMetrics, SanitizedLogRecord, SanitizedLogSink, WatchSourceConfig};
@@ -92,7 +93,7 @@ impl WatcherHandle {
         }
 
         // Initial startup reconciliation across existing source files.
-        reconcile_all_sources(&normalized, &writer, &logs);
+        let initial_retry = reconcile_all_sources(&normalized, &writer, &logs);
 
         let stop_bg = Arc::clone(&stop);
         let join = thread::Builder::new()
@@ -106,6 +107,7 @@ impl WatcherHandle {
                     debounce,
                     max_coalesce_delay,
                     reconcile_interval,
+                    initial_retry,
                     &metrics,
                     &logs,
                 );
@@ -140,6 +142,7 @@ fn run_watcher_loop(
     debounce: Duration,
     max_coalesce_delay: Duration,
     reconcile_interval: Option<Duration>,
+    mut pending_retry: Vec<PathBuf>,
     metrics: &DaemonMetrics,
     logs: &SanitizedLogSink,
 ) {
@@ -147,7 +150,11 @@ fn run_watcher_loop(
     let mut last_reconcile = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
-        let wait = if coalescer.has_pending() {
+        if !pending_retry.is_empty() {
+            pending_retry = flush_ready_paths(&pending_retry, sources, writer, metrics, logs);
+        }
+
+        let wait = if coalescer.has_pending() || !pending_retry.is_empty() {
             Duration::from_millis(10)
         } else {
             Duration::from_millis(100)
@@ -165,18 +172,28 @@ fn run_watcher_loop(
         }
 
         let ready = coalescer.poll_ready(Instant::now());
-        flush_ready_paths(&ready, sources, writer, metrics, logs);
+        let rejected = flush_ready_paths(&ready, sources, writer, metrics, logs);
+        for p in rejected {
+            if !pending_retry.contains(&p) {
+                pending_retry.push(p);
+            }
+        }
 
         if let Some(interval) = reconcile_interval
             && last_reconcile.elapsed() >= interval
         {
-            reconcile_all_sources(sources, writer, logs);
+            for p in reconcile_all_sources(sources, writer, logs) {
+                if !pending_retry.contains(&p) {
+                    pending_retry.push(p);
+                }
+            }
             last_reconcile = Instant::now();
         }
     }
 
     let remaining = coalescer.drain_all();
-    flush_ready_paths(&remaining, sources, writer, metrics, logs);
+    let _ = flush_ready_paths(&pending_retry, sources, writer, metrics, logs);
+    let _ = flush_ready_paths(&remaining, sources, writer, metrics, logs);
 }
 
 fn record_if_jsonl(
@@ -197,26 +214,29 @@ fn flush_ready_paths(
     writer: &WriterQueueHandle,
     metrics: &DaemonMetrics,
     logs: &SanitizedLogSink,
-) {
+) -> Vec<PathBuf> {
     if ready.is_empty() {
-        return;
+        return Vec::new();
     }
     metrics.batches_flushed.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let mut dispatched = 0_u64;
+    let mut rejected = Vec::new();
     for path in ready {
-        if let Some(job) = build_job_for_path(path, sources)
-            && writer.enqueue_ingest_async(job).is_ok()
-        {
-            dispatched = dispatched.saturating_add(1);
+        if let Some(job) = build_job_for_path(path, sources) {
+            match writer.enqueue_ingest_async(job) {
+                Ok(()) => dispatched = dispatched.saturating_add(1),
+                Err(_) => rejected.push(path.clone()),
+            }
         }
     }
     logs.record(SanitizedLogRecord {
         event: "fsevents_flush",
         count: dispatched,
         elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        error_code: None,
+        error_code: (!rejected.is_empty()).then_some("writer_queue_full"),
     });
+    rejected
 }
 
 fn build_job_for_path(path: &Path, sources: &[NormalizedWatchRoot]) -> Option<IngestJob> {
@@ -233,6 +253,7 @@ fn build_job_for_path(path: &Path, sources: &[NormalizedWatchRoot]) -> Option<In
                 source_id: sid,
                 default_workdir: nr.cfg.default_workdir.clone(),
                 path_prefix_remap: nr.cfg.path_prefix_remap.clone(),
+                extract_mode: IngestExtractMode::OnlineAppend,
                 reply: None,
             });
         }
@@ -244,25 +265,25 @@ fn reconcile_all_sources(
     sources: &[NormalizedWatchRoot],
     writer: &WriterQueueHandle,
     logs: &SanitizedLogSink,
-) {
+) -> Vec<PathBuf> {
     let started = Instant::now();
     let mut count = 0_u64;
+    let mut rejected = Vec::new();
     for nr in sources {
         let mut found = BTreeMap::new();
         collect_jsonl_recursive(&nr.canonical_root, &nr.canonical_root, &mut found);
         for (sid, full_path) in found {
-            if writer
-                .enqueue_ingest_async(IngestJob {
-                    path: full_path,
-                    host: nr.cfg.host.clone(),
-                    source_id: sid,
-                    default_workdir: nr.cfg.default_workdir.clone(),
-                    path_prefix_remap: nr.cfg.path_prefix_remap.clone(),
-                    reply: None,
-                })
-                .is_ok()
-            {
-                count = count.saturating_add(1);
+            match writer.enqueue_ingest_async(IngestJob {
+                path: full_path.clone(),
+                host: nr.cfg.host.clone(),
+                source_id: sid,
+                default_workdir: nr.cfg.default_workdir.clone(),
+                path_prefix_remap: nr.cfg.path_prefix_remap.clone(),
+                extract_mode: IngestExtractMode::OfflineCatchup { segment_turns: 32 },
+                reply: None,
+            }) {
+                Ok(()) => count = count.saturating_add(1),
+                Err(_) => rejected.push(full_path),
             }
         }
     }
@@ -270,8 +291,9 @@ fn reconcile_all_sources(
         event: "reconcile_scan",
         count,
         elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        error_code: None,
+        error_code: (!rejected.is_empty()).then_some("writer_queue_full"),
     });
+    rejected
 }
 
 fn collect_jsonl_recursive(root: &Path, dir: &Path, out: &mut BTreeMap<String, PathBuf>) {

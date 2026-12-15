@@ -28,6 +28,13 @@ impl InFlightEntry {
         }
     }
 
+    /// Detaches any stored SQLite interrupt handle before returning the connection to the pool.
+    pub fn detach_interrupt(&self) {
+        if let Ok(mut guard) = self.interrupt.lock() {
+            *guard = None;
+        }
+    }
+
     pub fn trigger_cancel(&self) -> bool {
         let already = self.cancel.swap(true, Ordering::AcqRel);
         if let Ok(guard) = self.interrupt.lock()
@@ -96,5 +103,30 @@ impl InFlightRegistry {
     /// Returns total currently tracked in-flight requests across all connections.
     pub fn len(&self) -> usize {
         self.entries.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detach_interrupt_prevents_late_cancel_after_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        let reg = InFlightRegistry::default();
+        let entry = reg.register(1, 1);
+        let handle = conn.get_interrupt_handle();
+        entry.attach_interrupt(handle);
+        entry.detach_interrupt();
+        assert!(reg.cancel_request(1, 1));
+        // Subsequent query on the same connection is NOT interrupted.
+        let val: i64 = conn.query_row(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 5000) SELECT SUM(x) FROM cnt",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(val > 0);
+        Ok(())
     }
 }

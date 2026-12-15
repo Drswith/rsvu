@@ -95,13 +95,17 @@ pub(crate) fn map_rsvu_error(err: RsvuError) -> IpcError {
             code: IpcErrorCode::MissingContext,
             message: "target cwd could not be safely resolved".to_owned(),
         },
+        RsvuError::InvalidDomainValue { field, .. } => IpcError {
+            code: IpcErrorCode::InvalidRequest,
+            message: format!("invalid domain field '{field}'"),
+        },
         RsvuError::ProtocolMismatch { .. } => IpcError {
             code: IpcErrorCode::ProtocolMismatch,
-            message: err.to_string(),
+            message: "IPC protocol version incompatible".to_owned(),
         },
-        other => IpcError {
+        _ => IpcError {
             code: IpcErrorCode::Internal,
-            message: other.to_string(),
+            message: "internal daemon error".to_owned(),
         },
     }
 }

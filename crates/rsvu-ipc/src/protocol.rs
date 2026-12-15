@@ -27,7 +27,8 @@ pub struct RequestContext {
 }
 
 impl RequestContext {
-    /// Validates that `cwd` is non-empty/absolute and `host` is non-empty.
+    /// Validates that `cwd` is non-empty/absolute, `host` is non-empty, and `session_id`
+    /// satisfies [`SessionId::parse`] even after JSON deserialization.
     pub fn validate(&self) -> Result<(), IpcError> {
         if self.cwd.as_os_str().is_empty() || !self.cwd.is_absolute() {
             return Err(IpcError {
@@ -39,6 +40,12 @@ impl RequestContext {
             return Err(IpcError {
                 code: IpcErrorCode::MissingContext,
                 message: "non-empty host identifier is required in RequestContext".to_owned(),
+            });
+        }
+        if SessionId::parse(self.session_id.as_str()).is_err() {
+            return Err(IpcError {
+                code: IpcErrorCode::MissingContext,
+                message: "valid non-empty session_id is required in RequestContext".to_owned(),
             });
         }
         Ok(())

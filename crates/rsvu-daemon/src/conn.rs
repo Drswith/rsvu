@@ -164,12 +164,7 @@ fn dispatch_line(
     match serde_json::from_str::<IpcEnvelope>(line) {
         Ok(env) => match env.payload {
             IpcRequest::Cancel { target_request_id } => {
-                if inflight.cancel_request(conn_id, target_request_id) {
-                    handler
-                        .metrics
-                        .reads_cancelled
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                let _ = inflight.cancel_request(conn_id, target_request_id);
                 let _ = write_response_locked(
                     writer,
                     &IpcResponseEnvelope {
@@ -196,11 +191,24 @@ fn dispatch_line(
                 let h = handler.clone();
                 let inf = inflight.clone();
                 let wr = Arc::clone(writer);
-                workers.submit(Box::new(move || {
+                let accepted = workers.submit(Box::new(move || {
                     let resp = h.handle_request(env.request_id, other, &entry);
                     inf.unregister(conn_id, env.request_id);
                     let _ = write_response_locked(&wr, &resp);
                 }));
+                if !accepted {
+                    inflight.unregister(conn_id, env.request_id);
+                    let _ = write_response_locked(
+                        writer,
+                        &IpcResponseEnvelope {
+                            request_id: env.request_id,
+                            payload: IpcResponse::Error(IpcError {
+                                code: IpcErrorCode::QueueFull,
+                                message: "worker queue full; try again shortly".to_owned(),
+                            }),
+                        },
+                    );
+                }
             }
         },
         Err(_) => {
@@ -230,6 +238,7 @@ fn write_response_locked(
     let Ok(mut stream) = writer.lock() else {
         return Err(RsvuError::LockPoisoned);
     };
+    let write_deadline = Instant::now() + Duration::from_millis(500);
     let mut written = 0_usize;
     while written < encoded.len() {
         match stream.write(&encoded[written..]) {
@@ -242,6 +251,9 @@ fn write_response_locked(
             Ok(n) => written += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= write_deadline {
+                    return Err(RsvuError::SqliteBusy);
+                }
                 let mut pfd = [PollFd::new(&*stream, PollFlags::OUT)];
                 let _ = poll(&mut pfd, Some(&POLL_50MS));
             }

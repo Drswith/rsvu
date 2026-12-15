@@ -1,5 +1,6 @@
 //! Single-writer serial queue executing deduplicated incremental ingest and forget jobs.
 
+use rusqlite::params;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -8,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rsvu_core::{RsvuError, SessionId, SourceId, resolve_scope};
+use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId, resolve_scope};
 use rsvu_experience::{
     IngestExtractMode, WindowBudget, ingest_codex_file_and_extract, tighten_privacy_forget_session,
 };
@@ -24,7 +25,14 @@ pub(crate) struct IngestJob {
     pub source_id: String,
     pub default_workdir: Option<PathBuf>,
     pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
+    pub extract_mode: IngestExtractMode,
     pub reply: Option<SyncSender<Result<(usize, u64), RsvuError>>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ForgetOutcome {
+    Purged(usize),
+    UnauthorizedCrossProject,
 }
 
 #[derive(Debug)]
@@ -32,7 +40,9 @@ pub(crate) struct ForgetJob {
     pub host: String,
     pub source_id: String,
     pub session_id: SessionId,
-    pub reply: SyncSender<Result<usize, RsvuError>>,
+    pub repo_id: RepoId,
+    pub worktree_id: WorktreeId,
+    pub reply: SyncSender<Result<ForgetOutcome, RsvuError>>,
 }
 
 enum QueueItem {
@@ -155,13 +165,15 @@ impl WriterQueueHandle {
         rx.recv().map_err(|_| RsvuError::Cancelled)?
     }
 
-    /// Enqueues a session forget operation on the serial writer thread.
+    /// Enqueues a scoped session forget operation on the serial writer thread.
     pub fn enqueue_forget_sync(
         &self,
         host: String,
         source_id: String,
         session_id: SessionId,
-    ) -> Result<usize, RsvuError> {
+        repo_id: RepoId,
+        worktree_id: WorktreeId,
+    ) -> Result<ForgetOutcome, RsvuError> {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let (lock, cvar) = &*self.state;
@@ -169,10 +181,15 @@ impl WriterQueueHandle {
             if guard.closed {
                 return Err(RsvuError::Cancelled);
             }
+            if guard.items.len() >= guard.max_pending {
+                return Err(RsvuError::SqliteBusy);
+            }
             guard.items.push_back(QueueItem::Forget(ForgetJob {
                 host,
                 source_id,
                 session_id,
+                repo_id,
+                worktree_id,
                 reply: tx,
             }));
             cvar.notify_one();
@@ -241,21 +258,58 @@ fn run_writer_loop(
                 }
             }
             QueueItem::Forget(job) => {
-                let res = SourceId::parse(&job.source_id).and_then(|sid| {
-                    tighten_privacy_forget_session(pool, &job.host, &sid, &job.session_id)
-                });
+                let res = execute_forget_job(pool, &job);
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 metrics.writes_completed.fetch_add(1, Ordering::Relaxed);
+                let (cnt, err_tag) = match &res {
+                    Ok(ForgetOutcome::Purged(n)) => (u64::try_from(*n).unwrap_or(0), None),
+                    Ok(ForgetOutcome::UnauthorizedCrossProject) => (0, Some("forget_unauthorized")),
+                    Err(_) => (0, Some("forget_failed")),
+                };
                 logs.record(SanitizedLogRecord {
                     event: "writer_forget",
-                    count: u64::try_from(*res.as_ref().unwrap_or(&0)).unwrap_or(0),
+                    count: cnt,
                     elapsed_us,
-                    error_code: res.as_ref().err().map(|_| "forget_failed"),
+                    error_code: err_tag,
                 });
                 let _ = job.reply.send(res);
             }
         }
     }
+}
+
+fn execute_forget_job(pool: &StoragePool, job: &ForgetJob) -> Result<ForgetOutcome, RsvuError> {
+    let sid = SourceId::parse(&job.source_id)?;
+    let cross_owned: bool = pool.with_writer(|conn| {
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sessions
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                   AND (repo_id != ?4 OR worktree_id != ?5)
+             ) OR EXISTS(
+                 SELECT 1 FROM messages
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                   AND (repo_id != ?4 OR worktree_id != ?5)
+             )",
+            params![
+                &job.host,
+                sid.as_str(),
+                job.session_id.as_str(),
+                job.repo_id.as_str(),
+                job.worktree_id.as_str()
+            ],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| RsvuError::Storage {
+            category: "forget_scope_check",
+            detail: e.to_string(),
+        })
+    })?;
+    if cross_owned {
+        return Ok(ForgetOutcome::UnauthorizedCrossProject);
+    }
+    let purged = tighten_privacy_forget_session(pool, &job.host, &sid, &job.session_id)?;
+    Ok(ForgetOutcome::Purged(purged))
 }
 
 fn execute_ingest_job(
@@ -265,6 +319,12 @@ fn execute_ingest_job(
     redactor: &Redactor,
     max_batch_bytes: usize,
 ) -> Result<(usize, u64), RsvuError> {
+    if job.host != "codex" {
+        return Err(RsvuError::InvalidDomainValue {
+            field: "host",
+            reason: "Stage 2.1 daemon ingest supports host='codex' only".to_owned(),
+        });
+    }
     if !job.path.is_file() {
         return Ok((0, 0));
     }
@@ -297,7 +357,7 @@ fn execute_ingest_job(
         redactor,
         now_unix,
         &opts,
-        IngestExtractMode::OnlineAppend,
+        job.extract_mode,
         WindowBudget::default(),
     )?;
     Ok((out.messages_upserted, out.committed_offset.as_u64()))

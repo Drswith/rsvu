@@ -2,12 +2,13 @@
 
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use rsvu_core::RsvuError;
+
+use crate::runtime_paths::open_private_file_nofollow;
 
 /// RAII exclusive advisory file lock backed by `flock(2)`.
 ///
@@ -58,22 +59,7 @@ impl AdvisoryLock {
 }
 
 fn open_lock_file(path: &Path) -> Result<File, RsvuError> {
-    if let Some(parent) = path.parent() {
-        crate::runtime_paths::ensure_private_dir_at(parent)?;
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| RsvuError::Storage {
-            category: "lock_open",
-            detail: e.kind().to_string(),
-        })?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Ok(file)
+    open_private_file_nofollow(path, false)
 }
 
 fn write_pid_best_effort(file: &mut File) {
@@ -100,6 +86,21 @@ mod tests {
         drop(first);
         let third = AdvisoryLock::try_acquire_exclusive(&lock_path)?;
         assert!(third.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_lock_and_pid_target_never_followed() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, "keep-intact")?;
+        let rt = tmp.path().join("rt");
+        crate::runtime_paths::ensure_private_dir_at(&rt)?;
+        let lock_link = rt.join("daemon.lock");
+        std::os::unix::fs::symlink(&victim, &lock_link)?;
+        assert!(AdvisoryLock::try_acquire_exclusive(&lock_link).is_err());
+        assert!(crate::runtime_paths::write_private_file_nofollow(&lock_link, b"999\n").is_err());
+        assert_eq!(std::fs::read_to_string(&victim)?, "keep-intact");
         Ok(())
     }
 }

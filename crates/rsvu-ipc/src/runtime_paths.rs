@@ -1,6 +1,8 @@
 //! Private user-only runtime paths (`0700` dir / `0600` socket) independent from legacy `~/.dejavu`.
 
-use std::fs;
+use rustix::fs::{Mode, OFlags, open};
+use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -133,6 +135,60 @@ pub fn ensure_private_dir_at(dir: &Path) -> Result<(), RsvuError> {
         }
     })?;
     Ok(())
+}
+
+/// Opens or creates a regular file at `path` with `O_NOFOLLOW` and strict `0o600` mode.
+///
+/// Rejects symlinks, FIFOs, sockets, and directories so callers never truncate symlink targets.
+pub fn open_private_file_nofollow(path: &Path, truncate: bool) -> Result<File, RsvuError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir_at(parent)?;
+    }
+    let mut flags = OFlags::NOFOLLOW | OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC;
+    if truncate {
+        flags |= OFlags::TRUNC;
+    }
+    let fd = open(path, flags, Mode::RUSR | Mode::WUSR).map_err(|e| RsvuError::Storage {
+        category: "private_open_nofollow",
+        detail: e.to_string(),
+    })?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|e| RsvuError::Storage {
+        category: "private_fstat",
+        detail: e.kind().to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(RsvuError::Storage {
+            category: "private_not_regular_file",
+            detail: format!("refusing non-regular file at {}", path.display()),
+        });
+    }
+    let current_uid = rustix::process::getuid().as_raw();
+    if meta.uid() != current_uid {
+        return Err(RsvuError::Storage {
+            category: "private_file_owner",
+            detail: format!("file uid {} != current uid {}", meta.uid(), current_uid),
+        });
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| RsvuError::Storage {
+            category: "private_fchmod",
+            detail: e.kind().to_string(),
+        })?;
+    Ok(file)
+}
+
+/// Atomically writes/truncates a `0o600` private file using `O_NOFOLLOW`.
+pub fn write_private_file_nofollow(path: &Path, contents: &[u8]) -> Result<(), RsvuError> {
+    let mut file = open_private_file_nofollow(path, true)?;
+    file.write_all(contents).map_err(|e| RsvuError::Storage {
+        category: "private_write",
+        detail: e.kind().to_string(),
+    })?;
+    file.flush().map_err(|e| RsvuError::Storage {
+        category: "private_flush",
+        detail: e.kind().to_string(),
+    })
 }
 
 #[cfg(test)]

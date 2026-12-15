@@ -13,7 +13,9 @@ pub use protocol::{
     IpcRequest, IpcResponse, IpcResponseEnvelope, MAX_IPC_FRAME_BYTES, MIN_COMPAT_PROTOCOL_VERSION,
     RequestContext, SearchScopeMode, read_frame_bounded, write_frame_bounded,
 };
-pub use runtime_paths::{RuntimePaths, ensure_private_dir_at};
+pub use runtime_paths::{
+    RuntimePaths, ensure_private_dir_at, open_private_file_nofollow, write_private_file_nofollow,
+};
 
 /// Validates explicit request context construction.
 ///

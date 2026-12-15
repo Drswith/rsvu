@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use rsvu_core::{RsvuError, resolve_scope};
+use rsvu_core::{RsvuError, TurnSeq, resolve_scope};
 use rsvu_experience::{
-    ProjectExperienceEngine, ProjectQueryRequest, QueryMode, ScopedSearchRequest,
-    search_project_with_conn,
+    IngestExtractMode, ProjectExperienceEngine, ProjectQueryRequest, QueryMode,
+    ScopedSearchRequest, search_project_with_conn,
 };
 use rsvu_ipc::{
     IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseEnvelope, RequestContext,
@@ -18,7 +18,7 @@ use rsvu_storage::StoragePool;
 use crate::config::{DaemonConfig, DaemonMetrics, SanitizedLogRecord, SanitizedLogSink};
 use crate::handler_helpers::{error_tag, handle_hello, map_rsvu_error, run_slow_query_hook};
 use crate::inflight::InFlightEntry;
-use crate::writer_queue::{IngestJob, WriterQueueHandle};
+use crate::writer_queue::{ForgetOutcome, IngestJob, WriterQueueHandle};
 
 #[derive(Clone)]
 pub(crate) struct HandlerState {
@@ -111,8 +111,8 @@ impl HandlerState {
                 ctx,
                 file_path,
                 source_id,
-                ..
-            } => self.handle_ingest_hint(ctx, file_path, source_id),
+                mode,
+            } => self.handle_ingest_hint(ctx, file_path, source_id, mode),
             IpcRequest::ForgetSession { ctx, source_id } => self.handle_forget(ctx, source_id),
             IpcRequest::Cancel { .. } => IpcResponse::CancelAck,
             IpcRequest::DrainAndStop { .. } => IpcResponse::DrainAck,
@@ -169,6 +169,7 @@ impl HandlerState {
             &entry.cancel,
             Duration::from_millis(self.config.read_timeout_ms),
             |handle| entry.attach_interrupt(handle),
+            || entry.detach_interrupt(),
             |conn| {
                 run_slow_query_hook(conn, self.config.test_slow_query_steps, &prompt)?;
                 let req = ProjectQueryRequest {
@@ -238,6 +239,7 @@ impl HandlerState {
             &entry.cancel,
             Duration::from_millis(self.config.read_timeout_ms),
             |handle| entry.attach_interrupt(handle),
+            || entry.detach_interrupt(),
             |conn| {
                 run_slow_query_hook(conn, self.config.test_slow_query_steps, &query)?;
                 if target_cwds.len() == 1 {
@@ -297,6 +299,7 @@ impl HandlerState {
         ctx: RequestContext,
         file_path: std::path::PathBuf,
         source_id: String,
+        mode: String,
     ) -> IpcResponse {
         if let Err(err) = ctx.validate() {
             self.metrics
@@ -304,18 +307,47 @@ impl HandlerState {
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(err);
         }
+        if ctx.host != "codex" {
+            self.metrics
+                .requests_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return IpcResponse::Error(IpcError {
+                code: IpcErrorCode::InvalidRequest,
+                message: "Stage 2.1 daemon ingest supports host='codex' only".to_owned(),
+            });
+        }
         if !file_path.is_absolute() {
+            self.metrics
+                .requests_rejected
+                .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(IpcError {
                 code: IpcErrorCode::InvalidRequest,
                 message: "IngestHint file_path must be absolute".to_owned(),
             });
         }
+        let extract_mode = match mode.as_str() {
+            "online" => IngestExtractMode::OnlineAppend,
+            "offline" => IngestExtractMode::OfflineCatchup { segment_turns: 32 },
+            "rebuild" => IngestExtractMode::PrefixPenetratingRecompute {
+                from_turn: TurnSeq::new(0),
+            },
+            _ => {
+                self.metrics
+                    .requests_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return IpcResponse::Error(IpcError {
+                    code: IpcErrorCode::InvalidRequest,
+                    message: "ingest mode must be 'online', 'offline', or 'rebuild'".to_owned(),
+                });
+            }
+        };
         match self.writer.enqueue_ingest_sync(IngestJob {
             path: file_path,
             host: ctx.host,
             source_id,
             default_workdir: Some(ctx.cwd),
             path_prefix_remap: None,
+            extract_mode,
             reply: None,
         }) {
             Ok((committed_messages, committed_offset)) => IpcResponse::IngestAck {
@@ -333,11 +365,35 @@ impl HandlerState {
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(err);
         }
-        match self
-            .writer
-            .enqueue_forget_sync(ctx.host, source_id, ctx.session_id)
-        {
-            Ok(purged_messages) => IpcResponse::ForgetAck { purged_messages },
+        let scope = match resolve_scope(&ctx.cwd) {
+            Ok(s) => s,
+            Err(err) => {
+                self.metrics
+                    .requests_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return IpcResponse::Error(map_rsvu_error(err));
+            }
+        };
+        match self.writer.enqueue_forget_sync(
+            ctx.host,
+            source_id,
+            ctx.session_id,
+            scope.repo_id,
+            scope.worktree_id,
+        ) {
+            Ok(ForgetOutcome::Purged(purged_messages)) => {
+                IpcResponse::ForgetAck { purged_messages }
+            }
+            Ok(ForgetOutcome::UnauthorizedCrossProject) => {
+                self.metrics
+                    .requests_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                IpcResponse::Error(IpcError {
+                    code: IpcErrorCode::UnauthorizedCrossProject,
+                    message: "cannot forget session owned by a different repository/worktree"
+                        .to_owned(),
+                })
+            }
             Err(err) => IpcResponse::Error(map_rsvu_error(err)),
         }
     }

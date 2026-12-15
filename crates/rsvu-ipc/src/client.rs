@@ -22,6 +22,7 @@ use crate::runtime_paths::RuntimePaths;
 pub struct IpcClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
+    timeout: Duration,
     next_id: AtomicU64,
 }
 
@@ -32,6 +33,10 @@ impl IpcClient {
             category: "ipc_connect",
             detail: e.kind().to_string(),
         })?;
+        Self::from_stream(stream, timeout)
+    }
+
+    fn from_stream(stream: UnixStream, timeout: Duration) -> Result<Self, RsvuError> {
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|e| RsvuError::Storage {
@@ -51,6 +56,7 @@ impl IpcClient {
         Ok(Self {
             reader: BufReader::new(stream),
             writer,
+            timeout,
             next_id: AtomicU64::new(1),
         })
     }
@@ -87,7 +93,8 @@ impl IpcClient {
         Ok(resp)
     }
 
-    /// Sends one request envelope and returns `(response, request_id)`.
+    /// Sends one request envelope and returns `(response, request_id)`, skipping any mismatched
+    /// response envelopes (e.g. concurrent `CancelAck` or stale frames) until matching `req_id`.
     pub fn call_with_id(&mut self, payload: IpcRequest) -> Result<(IpcResponse, u64), RsvuError> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let env = IpcEnvelope {
@@ -95,18 +102,27 @@ impl IpcClient {
             payload,
         };
         write_frame_bounded(&mut self.writer, &env, MAX_IPC_FRAME_BYTES)?;
-        let line = read_frame_bounded(&mut self.reader, MAX_IPC_FRAME_BYTES)?.ok_or_else(|| {
-            RsvuError::Storage {
-                category: "ipc_eof",
-                detail: "daemon closed IPC stream before responding".to_owned(),
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let line =
+                read_frame_bounded(&mut self.reader, MAX_IPC_FRAME_BYTES)?.ok_or_else(|| {
+                    RsvuError::Storage {
+                        category: "ipc_eof",
+                        detail: "daemon closed IPC stream before responding".to_owned(),
+                    }
+                })?;
+            let resp: IpcResponseEnvelope =
+                serde_json::from_str(&line).map_err(|e| RsvuError::Storage {
+                    category: "ipc_decode",
+                    detail: e.to_string(),
+                })?;
+            if resp.request_id == req_id || resp.request_id == 0 {
+                return Ok((resp.payload, req_id));
             }
-        })?;
-        let resp: IpcResponseEnvelope =
-            serde_json::from_str(&line).map_err(|e| RsvuError::Storage {
-                category: "ipc_decode",
-                detail: e.to_string(),
-            })?;
-        Ok((resp.payload, req_id))
+            if Instant::now() >= deadline {
+                return Err(RsvuError::SqliteBusy);
+            }
+        }
     }
 
     /// Sends a `Cancel` frame using a cloned stream handle without waiting for the slow call.
@@ -151,7 +167,7 @@ pub fn connect_or_spawn_daemon<S: AsRef<OsStr>>(
 
     paths.ensure_private_dir()?;
     let deadline = Instant::now() + timeout;
-    let mut spawned = false;
+    let mut startup_guard: Option<AdvisoryLock> = None;
 
     loop {
         if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
@@ -160,11 +176,9 @@ pub fn connect_or_spawn_daemon<S: AsRef<OsStr>>(
             return Ok(client);
         }
 
-        if !spawned
-            && let Some(_startup_guard) =
-                AdvisoryLock::try_acquire_exclusive(&paths.startup_lock_path)?
+        if startup_guard.is_none()
+            && let Some(guard) = AdvisoryLock::try_acquire_exclusive(&paths.startup_lock_path)?
         {
-            // Re-check inside startup lock before spawning.
             if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
                 && client.hello().is_ok()
             {
@@ -180,7 +194,8 @@ pub fn connect_or_spawn_daemon<S: AsRef<OsStr>>(
                     category: "daemon_spawn",
                     detail: e.kind().to_string(),
                 })?;
-            spawned = true;
+            // Hold `startup_guard` until socket is ready (or deadline) so concurrent callers never re-spawn.
+            startup_guard = Some(guard);
         }
 
         if Instant::now() >= deadline {
@@ -193,5 +208,52 @@ pub fn connect_or_spawn_daemon<S: AsRef<OsStr>>(
             });
         }
         std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_with_id_skips_mismatched_response_frames() -> Result<(), Box<dyn std::error::Error>> {
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let mut client = IpcClient::from_stream(client_sock, Duration::from_secs(2))?;
+        let handle = std::thread::spawn(
+            move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                let mut rdr = BufReader::new(server_sock.try_clone()?);
+                let _ = read_frame_bounded(&mut rdr, MAX_IPC_FRAME_BYTES)?;
+                write_frame_bounded(
+                    &mut server_sock,
+                    &IpcResponseEnvelope {
+                        request_id: 999,
+                        payload: IpcResponse::CancelAck,
+                    },
+                    MAX_IPC_FRAME_BYTES,
+                )?;
+                write_frame_bounded(
+                    &mut server_sock,
+                    &IpcResponseEnvelope {
+                        request_id: 1,
+                        payload: IpcResponse::Pong {
+                            server_pid: 42,
+                            events_received: 1,
+                            batches_flushed: 2,
+                            writes_completed: 3,
+                        },
+                    },
+                    MAX_IPC_FRAME_BYTES,
+                )?;
+                Ok(())
+            },
+        );
+        let (resp, req_id) = client.call_with_id(IpcRequest::Ping)?;
+        assert_eq!(req_id, 1);
+        assert!(matches!(resp, IpcResponse::Pong { server_pid: 42, .. }));
+        handle
+            .join()
+            .map_err(|_| "server join")?
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
