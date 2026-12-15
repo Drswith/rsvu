@@ -1,12 +1,13 @@
 //! Event-slice flushing and recursive halving retry under `SQLITE_NOMEM`.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rsvu_core::{ByteOffset, RsvuError, SourceId};
 use rsvu_sqlite_ffi::release_reclaimable_memory;
 use rsvu_storage::{
     IngestCommitReport, PersistedIngestState, SourceBatch, SourceCursor, StoragePool,
-    commit_source_batch,
+    commit_source_batch, purge_source_rows_except,
 };
 
 use crate::codex_stage::EventDelta;
@@ -15,6 +16,108 @@ use crate::codex_state::ActiveStreamState;
 pub(crate) const CODEX_HOST: &str = "codex";
 pub(crate) const CODEX_PARSER_VERSION: u32 = 9;
 pub(crate) const RECONCILING_FINGERPRINT: &str = "__reconciling__";
+
+/// Transactional commit callback allowing upper crates (`rsvu-experience`) to extend each
+/// ingestion/purge transaction atomically with derived candidate/decision updates.
+pub trait IngestCommitHook {
+    /// Commits one staged `SourceBatch` (atomically with any caller-side derived tables).
+    fn commit_batch(
+        &mut self,
+        pool: &StoragePool,
+        host: &str,
+        source_id: &SourceId,
+        batch: &SourceBatch<'_>,
+    ) -> Result<IngestCommitReport, RsvuError>;
+
+    /// Purges stale rows absent from the keep-sets and commits `final_cursor` atomically.
+    #[allow(clippy::too_many_arguments)]
+    fn purge_except(
+        &mut self,
+        pool: &StoragePool,
+        host: &str,
+        source_id: &SourceId,
+        keep_sessions: &HashSet<String>,
+        keep_messages: &HashSet<(String, String)>,
+        keep_actions: &HashSet<(String, String)>,
+        final_cursor: &SourceCursor,
+        now_unix: i64,
+    ) -> Result<(usize, usize), RsvuError>;
+}
+
+pub(crate) struct DefaultCommitHook;
+
+impl IngestCommitHook for DefaultCommitHook {
+    fn commit_batch(
+        &mut self,
+        pool: &StoragePool,
+        host: &str,
+        source_id: &SourceId,
+        batch: &SourceBatch<'_>,
+    ) -> Result<IngestCommitReport, RsvuError> {
+        pool.with_writer(|w| commit_source_batch(w, host, source_id, batch))
+    }
+
+    fn purge_except(
+        &mut self,
+        pool: &StoragePool,
+        host: &str,
+        source_id: &SourceId,
+        keep_sessions: &HashSet<String>,
+        keep_messages: &HashSet<(String, String)>,
+        keep_actions: &HashSet<(String, String)>,
+        final_cursor: &SourceCursor,
+        now_unix: i64,
+    ) -> Result<(usize, usize), RsvuError> {
+        pool.with_writer(|w| {
+            purge_source_rows_except(
+                w,
+                host,
+                source_id,
+                keep_sessions,
+                keep_messages,
+                keep_actions,
+                final_cursor,
+                now_unix,
+            )
+        })
+    }
+}
+
+pub(crate) struct ReconcileTracker {
+    pub sessions: HashSet<String>,
+    pub messages: HashSet<(String, String)>,
+    pub actions: HashSet<(String, String)>,
+}
+
+impl ReconcileTracker {
+    pub fn new() -> Self {
+        Self {
+            sessions: HashSet::new(),
+            messages: HashSet::new(),
+            actions: HashSet::new(),
+        }
+    }
+
+    pub fn record_slice(&mut self, events: &[EventDelta]) {
+        for ev in events {
+            if let Some(s) = &ev.session {
+                self.sessions.insert(s.session_id.as_str().to_owned());
+            }
+            if let Some(m) = &ev.message {
+                self.sessions.insert(m.session_id.as_str().to_owned());
+                self.messages.insert((
+                    m.session_id.as_str().to_owned(),
+                    m.message_id.as_str().to_owned(),
+                ));
+            }
+            if let Some(a) = &ev.action {
+                self.sessions.insert(a.session_id.as_str().to_owned());
+                self.actions
+                    .insert((a.session_id.as_str().to_owned(), a.action_id.clone()));
+            }
+        }
+    }
+}
 
 pub(crate) struct FlushOutcome {
     pub report: IngestCommitReport,
@@ -33,6 +136,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
     intermediate_reconciling_cursor: bool,
     eof_override: Option<(u64, &str)>,
     inject_oom_once: Option<&AtomicBool>,
+    hook: &mut dyn IngestCommitHook,
 ) -> Result<FlushOutcome, RsvuError> {
     let Some(last) = events.last() else {
         return Ok(FlushOutcome {
@@ -53,6 +157,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
         intermediate_reconciling_cursor,
         eof_override,
         inject_oom_once,
+        hook,
     );
 
     match attempt {
@@ -80,6 +185,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                     sub_intermediate,
                     None,
                     None,
+                    hook,
                 )?;
                 let right = flush_events_with_nomem_shrink(
                     pool,
@@ -92,6 +198,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                     sub_intermediate,
                     eof_override,
                     None,
+                    hook,
                 )?;
                 let mut combined = left.report;
                 merge_report(&mut combined, right.report);
@@ -113,6 +220,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                 intermediate_reconciling_cursor,
                 eof_override,
                 None,
+                hook,
             )?;
             *committed_state = next_state;
             Ok(FlushOutcome {
@@ -137,6 +245,7 @@ fn try_commit_event_slice(
     intermediate_reconciling_cursor: bool,
     eof_override: Option<(u64, &str)>,
     inject_oom_once: Option<&AtomicBool>,
+    hook: &mut dyn IngestCommitHook,
 ) -> Result<(IngestCommitReport, ActiveStreamState), RsvuError> {
     let mut sessions = Vec::new();
     let mut messages = Vec::new();
@@ -194,22 +303,20 @@ fn try_commit_event_slice(
         });
     }
 
-    let report = pool.with_writer(|w| {
-        commit_source_batch(
-            w,
-            CODEX_HOST,
-            source_id,
-            &SourceBatch {
-                sessions: &sessions,
-                messages: &messages,
-                actions: &actions,
-                action_exit_updates: &action_exits,
-                new_cursor: &cursor,
-                now_unix,
-                reconcile_full_source,
-            },
-        )
-    })?;
+    let report = hook.commit_batch(
+        pool,
+        CODEX_HOST,
+        source_id,
+        &SourceBatch {
+            sessions: &sessions,
+            messages: &messages,
+            actions: &actions,
+            action_exit_updates: &action_exits,
+            new_cursor: &cursor,
+            now_unix,
+            reconcile_full_source,
+        },
+    )?;
     Ok((report, candidate_state))
 }
 

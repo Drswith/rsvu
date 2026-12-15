@@ -8,15 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, SourceId, resolve_scope};
-use rsvu_storage::{
-    IngestCommitReport, SourceBatch, StoragePool, commit_source_batch, load_source_cursor,
-    purge_source_rows_except,
-};
+use rsvu_storage::{IngestCommitReport, SourceBatch, StoragePool, load_source_cursor};
 
 use crate::codex_batch::{
-    CODEX_HOST, CODEX_PARSER_VERSION as BATCH_PARSER_VERSION, RECONCILING_FINGERPRINT,
-    build_cursor, compute_file_identity, flush_events_with_nomem_shrink, hash_prefix, merge_report,
-    trim_ascii_line,
+    CODEX_HOST, CODEX_PARSER_VERSION as BATCH_PARSER_VERSION, DefaultCommitHook, IngestCommitHook,
+    RECONCILING_FINGERPRINT, ReconcileTracker, build_cursor, compute_file_identity,
+    flush_events_with_nomem_shrink, hash_prefix, merge_report, trim_ascii_line,
 };
 use crate::codex_parser::{hex_digest, parse_codex_line};
 use crate::codex_stage::{EventDelta, StageContext, apply_parsed_event};
@@ -79,42 +76,6 @@ pub struct FileIngestOutcome {
     pub commit: IngestCommitReport,
 }
 
-struct ReconcileTracker {
-    sessions: HashSet<String>,
-    messages: HashSet<(String, String)>,
-    actions: HashSet<(String, String)>,
-}
-
-impl ReconcileTracker {
-    fn new() -> Self {
-        Self {
-            sessions: HashSet::new(),
-            messages: HashSet::new(),
-            actions: HashSet::new(),
-        }
-    }
-
-    fn record_slice(&mut self, events: &[EventDelta]) {
-        for ev in events {
-            if let Some(s) = &ev.session {
-                self.sessions.insert(s.session_id.as_str().to_owned());
-            }
-            if let Some(m) = &ev.message {
-                self.sessions.insert(m.session_id.as_str().to_owned());
-                self.messages.insert((
-                    m.session_id.as_str().to_owned(),
-                    m.message_id.as_str().to_owned(),
-                ));
-            }
-            if let Some(a) = &ev.action {
-                self.sessions.insert(a.session_id.as_str().to_owned());
-                self.actions
-                    .insert((a.session_id.as_str().to_owned(), a.action_id.clone()));
-            }
-        }
-    }
-}
-
 /// Incrementally ingests or reconciles a Codex JSONL file into `pool` with default options.
 pub fn ingest_codex_jsonl_file(
     pool: &StoragePool,
@@ -149,6 +110,33 @@ pub fn ingest_codex_jsonl_file_with_options(
     now_unix: i64,
     opts: &IngestOptions,
 ) -> Result<FileIngestOutcome, RsvuError> {
+    let mut hook = DefaultCommitHook;
+    ingest_codex_jsonl_file_with_hook(
+        pool,
+        jsonl_path,
+        source_id,
+        default_scope,
+        exclusion,
+        redactor,
+        now_unix,
+        opts,
+        &mut hook,
+    )
+}
+
+/// Incrementally ingests or reconciles a Codex JSONL file with an atomic caller commit hook.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_codex_jsonl_file_with_hook(
+    pool: &StoragePool,
+    jsonl_path: &Path,
+    source_id: &SourceId,
+    default_scope: &ResolvedScope,
+    exclusion: &ExclusionPolicy,
+    redactor: &Redactor,
+    now_unix: i64,
+    opts: &IngestOptions,
+    hook: &mut dyn IngestCommitHook,
+) -> Result<FileIngestOutcome, RsvuError> {
     if matches!(
         exclusion.evaluate(jsonl_path, None),
         ExclusionDecision::Excluded { .. }
@@ -165,18 +153,16 @@ pub fn ingest_codex_jsonl_file_with_options(
             )?;
             let empty_sessions = HashSet::new();
             let empty_pairs = HashSet::new();
-            let (deleted, bumped) = pool.with_writer(|w| {
-                purge_source_rows_except(
-                    w,
-                    CODEX_HOST,
-                    source_id,
-                    &empty_sessions,
-                    &empty_pairs,
-                    &empty_pairs,
-                    &cleared_cursor,
-                    now_unix,
-                )
-            })?;
+            let (deleted, bumped) = hook.purge_except(
+                pool,
+                CODEX_HOST,
+                source_id,
+                &empty_sessions,
+                &empty_pairs,
+                &empty_pairs,
+                &cleared_cursor,
+                now_unix,
+            )?;
             return Ok(FileIngestOutcome {
                 excluded: true,
                 reconciled: true,
@@ -281,6 +267,7 @@ pub fn ingest_codex_jsonl_file_with_options(
                     &stage_ctx,
                     opts,
                     false,
+                    hook,
                 );
             }
         }
@@ -303,6 +290,7 @@ pub fn ingest_codex_jsonl_file_with_options(
         &stage_ctx,
         opts,
         prev_cursor.is_some(),
+        hook,
     )
 }
 
@@ -318,6 +306,7 @@ fn ingest_from_offset(
     ctx: &StageContext<'_>,
     opts: &IngestOptions,
     reconcile_full_source: bool,
+    hook: &mut dyn IngestCommitHook,
 ) -> Result<FileIngestOutcome, RsvuError> {
     file.seek(SeekFrom::Start(start_offset))
         .map_err(|e| RsvuError::Storage {
@@ -398,6 +387,7 @@ fn ingest_from_offset(
                 reconcile_full_source,
                 None,
                 oom_hook,
+                hook,
             )?;
             merge_report(&mut total_commit, out.report);
             needs_final_purge |= reconcile_full_source;
@@ -432,6 +422,7 @@ fn ingest_from_offset(
             reconcile_full_source && !single_shot_reconcile,
             Some((cursor_pos, &final_hash_hex)),
             oom_hook,
+            hook,
         )?;
         merge_report(&mut total_commit, out.report);
         needs_final_purge |= out.needs_final_purge;
@@ -442,22 +433,20 @@ fn ingest_from_offset(
             final_hash_hex.clone(),
             &final_snapshot,
         )?;
-        let r = pool.with_writer(|w| {
-            commit_source_batch(
-                w,
-                CODEX_HOST,
-                source_id,
-                &SourceBatch {
-                    sessions: &[],
-                    messages: &[],
-                    actions: &[],
-                    action_exit_updates: &[],
-                    new_cursor: &cur,
-                    now_unix: ctx.now_unix,
-                    reconcile_full_source: single_shot_reconcile,
-                },
-            )
-        })?;
+        let r = hook.commit_batch(
+            pool,
+            CODEX_HOST,
+            source_id,
+            &SourceBatch {
+                sessions: &[],
+                messages: &[],
+                actions: &[],
+                action_exit_updates: &[],
+                new_cursor: &cur,
+                now_unix: ctx.now_unix,
+                reconcile_full_source: single_shot_reconcile,
+            },
+        )?;
         merge_report(&mut total_commit, r);
     }
 
@@ -467,18 +456,16 @@ fn ingest_from_offset(
         }
         let final_cursor =
             build_cursor(file_identity, cursor_pos, final_hash_hex, &final_snapshot)?;
-        let (deleted, bumped) = pool.with_writer(|w| {
-            purge_source_rows_except(
-                w,
-                CODEX_HOST,
-                source_id,
-                &tr.sessions,
-                &tr.messages,
-                &tr.actions,
-                &final_cursor,
-                ctx.now_unix,
-            )
-        })?;
+        let (deleted, bumped) = hook.purge_except(
+            pool,
+            CODEX_HOST,
+            source_id,
+            &tr.sessions,
+            &tr.messages,
+            &tr.actions,
+            &final_cursor,
+            ctx.now_unix,
+        )?;
         total_commit.messages_deleted += deleted;
         total_commit.scopes_version_bumped += bumped;
     }

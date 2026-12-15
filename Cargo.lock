@@ -374,6 +374,7 @@ name = "rsvu-cli"
 version = "0.1.0"
 dependencies = [
  "rsvu-core",
+ "rsvu-experience",
  "rsvu-ingest",
  "rsvu-sqlite-ffi",
  "rsvu-storage",
@@ -391,6 +392,22 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "rsvu-experience"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rsvu-core",
+ "rsvu-ingest",
+ "rsvu-sqlite-ffi",
+ "rsvu-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

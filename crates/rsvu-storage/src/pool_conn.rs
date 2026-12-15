@@ -176,6 +176,36 @@ pub(crate) fn open_reader_connection(
     Ok(conn)
 }
 
+/// Opens a bounded read-only, non-creating SQLite connection for latency-critical hooks.
+///
+/// Fails closed if `db_path` does not exist as a regular file, is empty/uninitialized, or fails
+/// `global_meta.schema_version` validation without creating files or rebuilding FTS indexes.
+pub fn open_readonly_query_connection(
+    db_path: &Path,
+    cache_kib: u32,
+    busy_timeout_ms: u32,
+) -> Result<Connection, RsvuError> {
+    if !db_path.is_file() {
+        return Err(RsvuError::Storage {
+            category: "db_missing",
+            detail: format!("database file does not exist: {}", db_path.display()),
+        });
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).map_err(map_sql_err)?;
+    apply_common_pragmas(&conn, cache_kib, i64::from(busy_timeout_ms))?;
+    conn.pragma_update(None, "query_only", true)
+        .map_err(map_sql_err)?;
+    let meta = read_global_meta(&conn)?;
+    if meta.schema_version != SCHEMA_VERSION {
+        return Err(RsvuError::SelfCheckFailed(format!(
+            "unsupported schema_version {} in database, expected {SCHEMA_VERSION}",
+            meta.schema_version
+        )));
+    }
+    Ok(conn)
+}
+
 fn apply_common_pragmas(
     conn: &Connection,
     cache_kib: u32,

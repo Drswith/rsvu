@@ -109,26 +109,23 @@ pub fn load_source_resume_state(
     }))
 }
 
-/// Atomically commits an incremental append or full-file reconciliation batch in one transaction.
+/// Applies message, FTS5, action, and cursor updates inside a caller-managed `Transaction`.
 ///
-/// Only `(repo_id, worktree_id)` scopes whose persisted messages or actions visibly changed
-/// receive a `worktree_versions.local_version` increment.
-pub fn commit_source_batch(
-    conn: &mut Connection,
+/// When `defer_version_bump` is `true`, the caller commits `worktree_versions` bumps once at the
+/// end of a combined ingest and experience-merge transaction.
+pub fn apply_source_batch_in_tx(
+    tx: &Transaction<'_>,
     host: &str,
     source_id: &SourceId,
     batch: &SourceBatch<'_>,
-) -> Result<IngestCommitReport, RsvuError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_sql_err)?;
-
+    defer_version_bump: bool,
+) -> Result<(IngestCommitReport, BTreeSet<(String, String)>), RsvuError> {
     let mut report = IngestCommitReport::default();
     let mut mutated_scopes: BTreeSet<(String, String)> = BTreeSet::new();
 
     if batch.reconcile_full_source {
         report.messages_deleted = purge_stale_rows_from_staged(
-            &tx,
+            tx,
             host,
             source_id,
             batch.sessions,
@@ -140,7 +137,7 @@ pub fn commit_source_batch(
 
     for sess in batch.sessions {
         upsert_session(
-            &tx,
+            tx,
             host,
             source_id,
             &sess.session_id,
@@ -152,7 +149,7 @@ pub fn commit_source_batch(
     }
 
     for msg in batch.messages {
-        let res = upsert_single_message(&tx, host, source_id, msg)?;
+        let res = upsert_single_message(tx, host, source_id, msg)?;
         if res.changed {
             report.messages_upserted += 1;
             if let Some(old_scope) = res.old_scope {
@@ -168,7 +165,7 @@ pub fn commit_source_batch(
     }
 
     for act in batch.actions {
-        let res = upsert_single_action(&tx, host, source_id, act)?;
+        let res = upsert_single_action(tx, host, source_id, act)?;
         if res.changed {
             report.actions_upserted += 1;
             if let Some(old_scope) = res.old_scope {
@@ -182,17 +179,79 @@ pub fn commit_source_batch(
     }
 
     for upd in batch.action_exit_updates {
-        if let Some((repo_id, wt_id)) = apply_action_exit_update(&tx, host, source_id, upd)? {
+        if let Some((repo_id, wt_id)) = apply_action_exit_update(tx, host, source_id, upd)? {
             report.actions_upserted += 1;
             mutated_scopes.insert((repo_id, wt_id));
         }
     }
 
-    report.scopes_version_bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
-    write_source_progress(&tx, host, source_id, batch.new_cursor, batch.now_unix)?;
+    if !defer_version_bump {
+        report.scopes_version_bumped = bump_mutated_scopes(tx, &mutated_scopes)?;
+    }
+    write_source_progress(tx, host, source_id, batch.new_cursor, batch.now_unix)?;
 
+    Ok((report, mutated_scopes))
+}
+
+/// Atomically commits an incremental append or full-file reconciliation batch in one transaction.
+///
+/// Only `(repo_id, worktree_id)` scopes whose persisted messages or actions visibly changed
+/// receive a `worktree_versions.local_version` increment.
+pub fn commit_source_batch(
+    conn: &mut Connection,
+    host: &str,
+    source_id: &SourceId,
+    batch: &SourceBatch<'_>,
+) -> Result<IngestCommitReport, RsvuError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    let (report, _) = apply_source_batch_in_tx(&tx, host, source_id, batch, false)?;
     tx.commit().map_err(map_sql_err)?;
     Ok(report)
+}
+
+/// Atomically purges stale rows absent from the ID sets and writes `final_cursor` inside a caller
+/// transaction.
+///
+/// When `defer_version_bump` is `true`, the caller commits `worktree_versions` bumps once at the
+/// end of the combined transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_purge_source_rows_in_tx(
+    tx: &Transaction<'_>,
+    host: &str,
+    source_id: &SourceId,
+    keep_sessions: &HashSet<String>,
+    keep_messages: &HashSet<(String, String)>,
+    keep_actions: &HashSet<(String, String)>,
+    final_cursor: &SourceCursor,
+    now_unix: i64,
+    defer_version_bump: bool,
+) -> Result<(usize, BTreeSet<(String, String)>), RsvuError> {
+    let sess_ref: HashSet<(&str, &str)> = keep_sessions.iter().map(|s| (s.as_str(), "")).collect();
+    let msg_ref: HashSet<(&str, &str)> = keep_messages
+        .iter()
+        .map(|(s, m)| (s.as_str(), m.as_str()))
+        .collect();
+    let act_ref: HashSet<(&str, &str)> = keep_actions
+        .iter()
+        .map(|(s, a)| (s.as_str(), a.as_str()))
+        .collect();
+    let mut mutated_scopes = BTreeSet::new();
+    let deleted = purge_stale_rows_by_keys(
+        tx,
+        host,
+        source_id,
+        &sess_ref,
+        &msg_ref,
+        &act_ref,
+        &mut mutated_scopes,
+    )?;
+    if !defer_version_bump {
+        let _ = bump_mutated_scopes(tx, &mutated_scopes)?;
+    }
+    write_source_progress(tx, host, source_id, final_cursor, now_unix)?;
+    Ok((deleted, mutated_scopes))
 }
 
 /// Atomically purges stale rows absent from the ID sets and publishes the final `source_progress` cursor.
@@ -213,27 +272,18 @@ pub fn purge_source_rows_except(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql_err)?;
-    let sess_ref: HashSet<(&str, &str)> = keep_sessions.iter().map(|s| (s.as_str(), "")).collect();
-    let msg_ref: HashSet<(&str, &str)> = keep_messages
-        .iter()
-        .map(|(s, m)| (s.as_str(), m.as_str()))
-        .collect();
-    let act_ref: HashSet<(&str, &str)> = keep_actions
-        .iter()
-        .map(|(s, a)| (s.as_str(), a.as_str()))
-        .collect();
-    let mut mutated_scopes = BTreeSet::new();
-    let deleted = purge_stale_rows_by_keys(
+    let (deleted, mutated_scopes) = apply_purge_source_rows_in_tx(
         &tx,
         host,
         source_id,
-        &sess_ref,
-        &msg_ref,
-        &act_ref,
-        &mut mutated_scopes,
+        keep_sessions,
+        keep_messages,
+        keep_actions,
+        final_cursor,
+        now_unix,
+        false,
     )?;
-    let bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
-    write_source_progress(&tx, host, source_id, final_cursor, now_unix)?;
+    let bumped = mutated_scopes.len();
     tx.commit().map_err(map_sql_err)?;
     Ok((deleted, bumped))
 }
