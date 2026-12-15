@@ -1,8 +1,10 @@
 //! 1-Writer + N-Reader bounded SQLite pool with strict PRAGMA and heap-limit self-checks.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, InterruptHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
 use rsvu_sqlite_ffi::{configure_and_verify_heap_limits, current_heap_limits};
@@ -191,6 +193,62 @@ impl StoragePool {
             return Err(RsvuError::SelfCheckFailed("empty reader slot".to_owned()));
         };
         f(conn_ref)
+    }
+
+    /// Checks out a read-only connection with timeout & cancellation support.
+    ///
+    /// Supplies the connection's SQLite [`InterruptHandle`] to `on_acquire` immediately after
+    /// checkout so callers can interrupt long-running queries on client disconnect or `Cancel`.
+    pub fn with_reader_cancellable<T, F>(
+        &self,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        on_acquire: impl FnOnce(InterruptHandle),
+        f: F,
+    ) -> Result<T, RsvuError>
+    where
+        F: FnOnce(&Connection) -> Result<T, RsvuError>,
+    {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &self.readers;
+        let mut guard = lock.lock().map_err(|_| RsvuError::LockPoisoned)?;
+        let conn = loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(RsvuError::Cancelled);
+            }
+            if let Some(c) = guard.pop() {
+                break c;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RsvuError::SqliteBusy);
+            }
+            let wait_slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10));
+            let (next_guard, _) = cvar
+                .wait_timeout(guard, wait_slice)
+                .map_err(|_| RsvuError::LockPoisoned)?;
+            guard = next_guard;
+        };
+        drop(guard);
+
+        let slot = ReaderSlot {
+            pool: self,
+            conn: Some(conn),
+        };
+        let Some(conn_ref) = slot.conn.as_ref() else {
+            return Err(RsvuError::SelfCheckFailed("empty reader slot".to_owned()));
+        };
+        on_acquire(conn_ref.get_interrupt_handle());
+        if cancel.load(Ordering::Acquire) {
+            return Err(RsvuError::Cancelled);
+        }
+        let out = f(conn_ref);
+        if cancel.load(Ordering::Acquire) {
+            return Err(RsvuError::Cancelled);
+        }
+        out
     }
 
     /// Reads back PRAGMAs, compile options, and global heap limits to verify runtime invariants.

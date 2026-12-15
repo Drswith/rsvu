@@ -1,0 +1,25 @@
+[package]
+name = "rsvu-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Single-instance Unix socket core daemon with macOS FSEvents coalescing and single-writer queue."
+
+[dependencies]
+rsvu-core = { path = "../rsvu-core" }
+rsvu-experience = { path = "../rsvu-experience" }
+rsvu-ingest = { path = "../rsvu-ingest" }
+rsvu-ipc = { path = "../rsvu-ipc" }
+rsvu-storage = { path = "../rsvu-storage" }
+notify.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
