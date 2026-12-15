@@ -15,8 +15,8 @@ const POLL_50MS: Timespec = Timespec {
 
 use rsvu_core::RsvuError;
 use rsvu_ipc::{
-    IPC_PROTOCOL_VERSION, IpcEnvelope, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
-    IpcResponseEnvelope, MAX_IPC_FRAME_BYTES, RequestContext,
+    IpcEnvelope, IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseEnvelope,
+    MAX_IPC_FRAME_BYTES, RequestContext,
 };
 
 use crate::handler::HandlerState;
@@ -155,7 +155,7 @@ fn run_conn_loop(
 
         if let Some(ctx) = upgrade_ctx {
             run_mcp_session_loop(
-                conn_id, ctx, stream, raw_buf, writer, handler, inflight, workers, stop,
+                conn_id, ctx, stream, raw_buf, writer, handler, inflight, workers, accepting, stop,
             );
             return;
         }
@@ -209,8 +209,8 @@ fn dispatch_line(
                     &IpcResponseEnvelope {
                         request_id: env.request_id,
                         payload: IpcResponse::McpSessionAttached {
-                            server_version: env!("CARGO_PKG_VERSION").to_owned(),
-                            protocol_version: IPC_PROTOCOL_VERSION,
+                            server_version: handler.config.server_version.clone(),
+                            protocol_version: handler.config.max_protocol_version,
                         },
                     },
                 )
@@ -246,6 +246,21 @@ fn dispatch_line(
                 DispatchOutcome::Continue
             }
             other => {
+                let is_control_allowed =
+                    matches!(other, IpcRequest::Hello { .. } | IpcRequest::Ping);
+                if !is_control_allowed && !accepting.load(Ordering::Acquire) {
+                    let _ = write_response_locked(
+                        writer,
+                        &IpcResponseEnvelope {
+                            request_id: env.request_id,
+                            payload: IpcResponse::Error(IpcError {
+                                code: IpcErrorCode::Draining,
+                                message: "daemon is draining; try again after restart".to_owned(),
+                            }),
+                        },
+                    );
+                    return DispatchOutcome::Continue;
+                }
                 let entry = inflight.register(conn_id, env.request_id);
                 let h = handler.clone();
                 let inf = inflight.clone();

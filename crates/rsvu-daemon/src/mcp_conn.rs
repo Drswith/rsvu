@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rsvu_ipc::mcp::{
-    JSONRPC_INVALID_REQUEST, JsonRpcFrameKind, JsonRpcId, parse_jsonrpc_frame,
-    synthesize_jsonrpc_error_line, synthesize_protocol_error_line,
+    JSONRPC_DAEMON_DRAINING, JSONRPC_INVALID_REQUEST, JsonRpcFrameKind, JsonRpcId,
+    parse_jsonrpc_frame, synthesize_jsonrpc_error_line, synthesize_protocol_error_line,
 };
 use rsvu_ipc::{MAX_IPC_FRAME_BYTES, RequestContext};
 
@@ -35,6 +35,7 @@ pub(crate) fn run_mcp_session_loop(
     handler: HandlerState,
     inflight: InFlightRegistry,
     workers: WorkerPool,
+    accepting: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let active_ids: Arc<Mutex<HashMap<JsonRpcId, u64>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -52,6 +53,7 @@ pub(crate) fn run_mcp_session_loop(
         &handler,
         &inflight,
         &workers,
+        &accepting,
         &active_ids,
         &mut next_inflight_id,
     );
@@ -107,6 +109,7 @@ pub(crate) fn run_mcp_session_loop(
             &handler,
             &inflight,
             &workers,
+            &accepting,
             &active_ids,
             &mut next_inflight_id,
         );
@@ -129,6 +132,7 @@ fn drain_buffered_lines(
     handler: &HandlerState,
     inflight: &InFlightRegistry,
     workers: &WorkerPool,
+    accepting: &Arc<AtomicBool>,
     active_ids: &Arc<Mutex<HashMap<JsonRpcId, u64>>>,
     next_inflight_id: &mut u64,
 ) {
@@ -161,6 +165,7 @@ fn drain_buffered_lines(
             handler,
             inflight,
             workers,
+            accepting,
             active_ids,
             next_inflight_id,
         );
@@ -177,6 +182,7 @@ fn dispatch_mcp_line(
     handler: &HandlerState,
     inflight: &InFlightRegistry,
     workers: &WorkerPool,
+    accepting: &Arc<AtomicBool>,
     active_ids: &Arc<Mutex<HashMap<JsonRpcId, u64>>>,
     next_inflight_id: &mut u64,
 ) {
@@ -202,6 +208,18 @@ fn dispatch_mcp_line(
             );
         }
         JsonRpcFrameKind::Request { id, method } => {
+            if !accepting.load(Ordering::Acquire) {
+                write_or_abort(
+                    writer,
+                    conn_broken,
+                    &synthesize_jsonrpc_error_line(
+                        &id,
+                        JSONRPC_DAEMON_DRAINING,
+                        "daemon is draining for upgrade",
+                    ),
+                );
+                return;
+            }
             let inflight_id = *next_inflight_id;
             *next_inflight_id = next_inflight_id.saturating_add(1);
 

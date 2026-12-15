@@ -1,7 +1,6 @@
 //! Bounded NDJSON IPC protocol frames and explicit request context contract (`DRS-200`).
 
 use serde::{Deserialize, Serialize};
-use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use rsvu_core::{ProjectVersion, RsvuError, SessionId};
@@ -253,6 +252,9 @@ pub enum IpcResponse {
     HookPrompt {
         /// Structured response JSON (`rsvu_experience::HookPromptResponse`).
         data: serde_json::Value,
+        /// Per-request daemon read/reload audit snapshot (`rsvu_experience::AuditSnapshot`).
+        #[serde(default)]
+        audit: Option<serde_json::Value>,
     },
     /// Serialized `ScopedSearchResponse` JSON payload (or cross-project results).
     Search {
@@ -294,92 +296,19 @@ pub enum IpcResponse {
     Error(IpcError),
 }
 
-/// Reads at most `max_bytes` from `reader` up to `\n`, returning `Ok(None)` on clean EOF.
-///
-/// Rejects oversized lines without buffering unbounded data into RAM.
-pub fn read_frame_bounded<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Option<String>, RsvuError> {
-    let mut buf = Vec::with_capacity(256);
-    loop {
-        let available = match reader.fill_buf() {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                return Err(RsvuError::SqliteBusy);
-            }
-            Err(e) => {
-                return Err(RsvuError::Storage {
-                    category: "ipc_read",
-                    detail: e.kind().to_string(),
-                });
-            }
-        };
-        if available.is_empty() {
-            return if buf.is_empty() {
-                Ok(None)
-            } else {
-                Err(RsvuError::IncompleteLine { bytes: buf.len() })
-            };
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let chunk_len = pos + 1;
-            if buf.len().saturating_add(chunk_len) > max_bytes {
-                reader.consume(chunk_len);
-                return Err(RsvuError::InvalidDomainValue {
-                    field: "ipc_frame",
-                    reason: format!("IPC frame exceeds {max_bytes} byte limit"),
-                });
-            }
-            buf.extend_from_slice(&available[..pos]);
-            reader.consume(chunk_len);
-            let s = String::from_utf8(buf).map_err(|_| RsvuError::InvalidDomainValue {
-                field: "ipc_frame",
-                reason: "IPC frame must be valid UTF-8".to_owned(),
-            })?;
-            return Ok(Some(s));
-        }
-        if buf.len().saturating_add(available.len()) > max_bytes {
-            let avail_len = available.len();
-            reader.consume(avail_len);
-            return Err(RsvuError::InvalidDomainValue {
-                field: "ipc_frame",
-                reason: format!("IPC frame exceeds {max_bytes} byte limit"),
-            });
-        }
-        buf.extend_from_slice(available);
-        let avail_len = available.len();
-        reader.consume(avail_len);
-    }
-}
+pub use crate::frame_io::{
+    read_frame_bounded, read_frame_bounded_until, write_frame_bounded, write_frame_bounded_until,
+};
 
-/// Serializes `value` as one bounded NDJSON line and flushes `writer`.
-pub fn write_frame_bounded<W: Write, T: Serialize>(
-    writer: &mut W,
-    value: &T,
-    max_bytes: usize,
-) -> Result<(), RsvuError> {
-    let mut bytes = serde_json::to_vec(value).map_err(|e| RsvuError::Storage {
-        category: "ipc_encode",
-        detail: e.to_string(),
-    })?;
-    if bytes.len().saturating_add(1) > max_bytes {
-        return Err(RsvuError::InvalidDomainValue {
-            field: "ipc_frame",
-            reason: format!(
-                "serialized IPC frame ({} bytes) exceeds limit ({max_bytes} bytes)",
-                bytes.len() + 1
-            ),
-        });
-    }
-    bytes.push(b'\n');
-    writer.write_all(&bytes).map_err(|e| RsvuError::Storage {
-        category: "ipc_write",
-        detail: e.kind().to_string(),
-    })?;
-    writer.flush().map_err(|e| RsvuError::Storage {
-        category: "ipc_flush",
-        detail: e.kind().to_string(),
-    })
+/// Returns `true` when `err` represents an IPC socket read/write/poll deadline timeout.
+#[must_use]
+pub fn is_ipc_timeout(err: &RsvuError) -> bool {
+    matches!(
+        err,
+        RsvuError::SqliteBusy
+            | RsvuError::Storage {
+                category: "ipc_timeout",
+                ..
+            }
+    )
 }

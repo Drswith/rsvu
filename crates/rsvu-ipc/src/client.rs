@@ -1,50 +1,131 @@
 //! Synchronous Unix domain socket IPC client and single-spawner cold-start coordination.
 
-use std::ffi::OsStr;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
 
-use crate::lock::AdvisoryLock;
+use crate::client_connect::connect_unix_until;
+pub use crate::client_connect::{connect_or_spawn_daemon, connect_or_spawn_daemon_with_hello};
 use crate::protocol::{
     IPC_PROTOCOL_VERSION, IpcEnvelope, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
     IpcResponseEnvelope, MAX_IPC_FRAME_BYTES, MIN_COMPAT_PROTOCOL_VERSION, RequestContext,
-    read_frame_bounded, write_frame_bounded,
+    read_frame_bounded_until, write_frame_bounded, write_frame_bounded_until,
 };
-use crate::runtime_paths::RuntimePaths;
 
 /// Synchronous blocking Unix domain socket client for `rsvu` CLI/Hook/control callers.
 pub struct IpcClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     timeout: Duration,
+    deadline: Option<Instant>,
     next_id: AtomicU64,
 }
 
-impl IpcClient {
-    /// Connects to `socket_path` with bounded read/write socket timeouts.
-    pub fn connect(socket_path: &Path, timeout: Duration) -> Result<Self, RsvuError> {
-        let stream = UnixStream::connect(socket_path).map_err(|e| RsvuError::Storage {
-            category: "ipc_connect",
+fn clamp_socket_timeout(timeout: Duration) -> Duration {
+    timeout.clamp(Duration::from_micros(1), Duration::from_secs(3600))
+}
+
+fn map_sockopt_timeout_res(res: std::io::Result<()>) -> Result<(), RsvuError> {
+    match res {
+        Ok(()) => Ok(()),
+        // On macOS XNU, `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` on a peer-closed `AF_UNIX` stream
+        // returns `EINVAL` even when buffered/queued frames remain readable; let `read`/`write`
+        // consume them or observe clean EOF/EPIPE directly.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(RsvuError::Storage {
+            category: "ipc_timeout",
             detail: e.kind().to_string(),
-        })?;
-        Self::from_stream(stream, timeout)
+        }),
+    }
+}
+
+impl IpcClient {
+    /// Connects to `socket_path` with bounded connect and read/write socket timeouts.
+    pub fn connect(socket_path: &Path, timeout: Duration) -> Result<Self, RsvuError> {
+        let clamped = clamp_socket_timeout(timeout);
+        let stream = connect_unix_until(socket_path, Instant::now() + clamped)?;
+        Self::from_stream(stream, clamped, None)
     }
 
-    fn from_stream(stream: UnixStream, timeout: Duration) -> Result<Self, RsvuError> {
+    /// Connects to `socket_path` enforcing one shared `deadline` across connect, handshake, and RPCs.
+    pub fn connect_until(socket_path: &Path, deadline: Instant) -> Result<Self, RsvuError> {
+        let stream = connect_unix_until(socket_path, deadline)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: "timed_out".to_owned(),
+            });
+        }
+        Self::from_stream(stream, clamp_socket_timeout(rem), Some(deadline))
+    }
+
+    /// Updates both read and write socket timeouts and clears any fixed absolute deadline.
+    pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), RsvuError> {
+        if timeout.is_zero() {
+            return Err(RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: "timed_out".to_owned(),
+            });
+        }
+        let clamped = clamp_socket_timeout(timeout);
+        self.deadline = None;
+        self.timeout = clamped;
+        self.apply_socket_timeouts(clamped)
+    }
+
+    /// Sets or clears a shared absolute deadline across subsequent `write` and multi-chunk `read` loops.
+    pub fn set_io_deadline(&mut self, deadline: Option<Instant>) -> Result<(), RsvuError> {
+        self.deadline = deadline;
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(RsvuError::Storage {
+                    category: "ipc_timeout",
+                    detail: "timed_out".to_owned(),
+                });
+            }
+            self.apply_socket_timeouts(clamp_socket_timeout(rem))?;
+        }
+        Ok(())
+    }
+
+    fn apply_socket_timeouts(&self, timeout: Duration) -> Result<(), RsvuError> {
+        let clamped = clamp_socket_timeout(timeout);
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(clamped))
+            .map_err(|e| RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: e.kind().to_string(),
+            })?;
+        self.writer
+            .set_write_timeout(Some(clamped))
+            .map_err(|e| RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: e.kind().to_string(),
+            })?;
+        Ok(())
+    }
+
+    fn from_stream(
+        stream: UnixStream,
+        timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<Self, RsvuError> {
+        let clamped = clamp_socket_timeout(timeout);
         stream
-            .set_read_timeout(Some(timeout))
+            .set_read_timeout(Some(clamped))
             .map_err(|e| RsvuError::Storage {
                 category: "ipc_timeout",
                 detail: e.kind().to_string(),
             })?;
         stream
-            .set_write_timeout(Some(timeout))
+            .set_write_timeout(Some(clamped))
             .map_err(|e| RsvuError::Storage {
                 category: "ipc_timeout",
                 detail: e.kind().to_string(),
@@ -56,17 +137,32 @@ impl IpcClient {
         Ok(Self {
             reader: BufReader::new(stream),
             writer,
-            timeout,
+            timeout: clamped,
+            deadline,
             next_id: AtomicU64::new(1),
         })
     }
 
     /// Performs the `Hello` protocol handshake and checks protocol compatibility.
     pub fn hello(&mut self) -> Result<(String, u32, u32), RsvuError> {
+        self.hello_with_config(
+            env!("CARGO_PKG_VERSION"),
+            MIN_COMPAT_PROTOCOL_VERSION,
+            IPC_PROTOCOL_VERSION,
+        )
+    }
+
+    /// Performs the `Hello` protocol handshake with explicit version and protocol bounds.
+    pub fn hello_with_config(
+        &mut self,
+        client_version: &str,
+        min_protocol: u32,
+        max_protocol: u32,
+    ) -> Result<(String, u32, u32), RsvuError> {
         match self.call(IpcRequest::Hello {
-            client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            min_protocol: MIN_COMPAT_PROTOCOL_VERSION,
-            max_protocol: IPC_PROTOCOL_VERSION,
+            client_version: client_version.to_owned(),
+            min_protocol,
+            max_protocol,
         })? {
             IpcResponse::HelloAck {
                 server_version,
@@ -77,8 +173,15 @@ impl IpcClient {
                 code: IpcErrorCode::ProtocolMismatch,
                 message,
             }) => Err(RsvuError::ProtocolMismatch {
-                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                client_version: client_version.to_owned(),
                 server_version: message,
+            }),
+            IpcResponse::Error(IpcError {
+                code: IpcErrorCode::Draining,
+                ..
+            }) => Err(RsvuError::Storage {
+                category: "daemon_draining",
+                detail: "daemon_draining".to_owned(),
             }),
             other => Err(RsvuError::Storage {
                 category: "ipc_handshake",
@@ -104,15 +207,35 @@ impl IpcClient {
             request_id: req_id,
             payload,
         };
-        write_frame_bounded(&mut self.writer, &env, MAX_IPC_FRAME_BYTES)?;
-        let deadline = Instant::now() + self.timeout;
+        let deadline = self
+            .deadline
+            .unwrap_or_else(|| Instant::now() + self.timeout);
+        let timeout_writer = self.writer.try_clone().map_err(|e| RsvuError::Storage {
+            category: "ipc_clone",
+            detail: e.kind().to_string(),
+        })?;
+        write_frame_bounded_until(
+            &mut self.writer,
+            &env,
+            MAX_IPC_FRAME_BYTES,
+            deadline,
+            |rem| {
+                map_sockopt_timeout_res(
+                    timeout_writer.set_write_timeout(Some(clamp_socket_timeout(rem))),
+                )
+            },
+        )?;
         loop {
             let line =
-                read_frame_bounded(&mut self.reader, MAX_IPC_FRAME_BYTES)?.ok_or_else(|| {
-                    RsvuError::Storage {
-                        category: "ipc_eof",
-                        detail: "daemon closed IPC stream before responding".to_owned(),
-                    }
+                read_frame_bounded_until(&mut self.reader, MAX_IPC_FRAME_BYTES, deadline, |rem| {
+                    map_sockopt_timeout_res(
+                        self.writer
+                            .set_read_timeout(Some(clamp_socket_timeout(rem))),
+                    )
+                })?
+                .ok_or_else(|| RsvuError::Storage {
+                    category: "ipc_eof",
+                    detail: "daemon closed IPC stream before responding".to_owned(),
                 })?;
             let resp: IpcResponseEnvelope =
                 serde_json::from_str(&line).map_err(|e| RsvuError::Storage {
@@ -123,7 +246,10 @@ impl IpcClient {
                 return Ok((resp.payload, req_id));
             }
             if Instant::now() >= deadline {
-                return Err(RsvuError::SqliteBusy);
+                return Err(RsvuError::Storage {
+                    category: "ipc_timeout",
+                    detail: "timed_out".to_owned(),
+                });
             }
         }
     }
@@ -139,16 +265,29 @@ impl IpcClient {
 
     /// Performs `Hello` + `AttachMcpSession { ctx }` handshake on `self`, returning the raw
     /// underlying `UnixStream` plus any trailing bytes already buffered by [`BufReader`].
-    pub fn into_mcp_stream(
+    pub fn into_mcp_stream(self, ctx: RequestContext) -> Result<(UnixStream, Vec<u8>), RsvuError> {
+        self.into_mcp_stream_with_hello(
+            ctx,
+            env!("CARGO_PKG_VERSION"),
+            MIN_COMPAT_PROTOCOL_VERSION,
+            IPC_PROTOCOL_VERSION,
+        )
+    }
+
+    /// Performs configurable `Hello` + `AttachMcpSession { ctx }` handshake on `self`.
+    pub fn into_mcp_stream_with_hello(
         mut self,
         ctx: RequestContext,
+        client_version: &str,
+        min_protocol: u32,
+        max_protocol: u32,
     ) -> Result<(UnixStream, Vec<u8>), RsvuError> {
         ctx.validate()
             .map_err(|err| RsvuError::InvalidDomainValue {
                 field: "request_context",
                 reason: err.message,
             })?;
-        let _ = self.hello()?;
+        let _ = self.hello_with_config(client_version, min_protocol, max_protocol)?;
         match self.call(IpcRequest::AttachMcpSession { ctx })? {
             IpcResponse::McpSessionAttached { .. } => {}
             IpcResponse::Error(IpcError {
@@ -156,8 +295,17 @@ impl IpcClient {
                 message,
             }) => {
                 return Err(RsvuError::ProtocolMismatch {
-                    client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    client_version: client_version.to_owned(),
                     server_version: message,
+                });
+            }
+            IpcResponse::Error(IpcError {
+                code: IpcErrorCode::Draining,
+                ..
+            }) => {
+                return Err(RsvuError::Storage {
+                    category: "daemon_draining",
+                    detail: "daemon_draining".to_owned(),
                 });
             }
             IpcResponse::Error(err) => {
@@ -217,66 +365,6 @@ impl IpcCancelSender {
     }
 }
 
-/// Connects to an active daemon or coordinates under `startup.lock` so at most one caller
-/// spawns the background daemon process when racing on cold start.
-pub fn connect_or_spawn_daemon<S: AsRef<OsStr>>(
-    paths: &RuntimePaths,
-    daemon_bin: &Path,
-    daemon_args: &[S],
-    timeout: Duration,
-) -> Result<IpcClient, RsvuError> {
-    if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
-        && client.hello().is_ok()
-    {
-        return Ok(client);
-    }
-
-    paths.ensure_private_dir()?;
-    let deadline = Instant::now() + timeout;
-    let mut startup_guard: Option<AdvisoryLock> = None;
-
-    loop {
-        if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
-            && client.hello().is_ok()
-        {
-            return Ok(client);
-        }
-
-        if startup_guard.is_none()
-            && let Some(guard) = AdvisoryLock::try_acquire_exclusive(&paths.startup_lock_path)?
-        {
-            if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
-                && client.hello().is_ok()
-            {
-                return Ok(client);
-            }
-            let _child = Command::new(daemon_bin)
-                .args(daemon_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| RsvuError::Storage {
-                    category: "daemon_spawn",
-                    detail: e.kind().to_string(),
-                })?;
-            // Hold `startup_guard` until socket is ready (or deadline) so concurrent callers never re-spawn.
-            startup_guard = Some(guard);
-        }
-
-        if Instant::now() >= deadline {
-            return Err(RsvuError::Storage {
-                category: "daemon_start_timeout",
-                detail: format!(
-                    "timed out waiting for daemon socket at {}",
-                    paths.socket_path.display()
-                ),
-            });
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,11 +372,11 @@ mod tests {
     #[test]
     fn call_with_id_skips_mismatched_response_frames() -> Result<(), Box<dyn std::error::Error>> {
         let (client_sock, mut server_sock) = UnixStream::pair()?;
-        let mut client = IpcClient::from_stream(client_sock, Duration::from_secs(2))?;
+        let mut client = IpcClient::from_stream(client_sock, Duration::from_secs(2), None)?;
         let handle = std::thread::spawn(
             move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let mut rdr = BufReader::new(server_sock.try_clone()?);
-                let _ = read_frame_bounded(&mut rdr, MAX_IPC_FRAME_BYTES)?;
+                let _ = crate::protocol::read_frame_bounded(&mut rdr, MAX_IPC_FRAME_BYTES)?;
                 write_frame_bounded(
                     &mut server_sock,
                     &IpcResponseEnvelope {

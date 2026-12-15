@@ -42,6 +42,13 @@ struct HookPromptAuditLog {
 pub(crate) fn run_hook_prompt(flags: &[OsString]) -> ExitCode {
     let started = Instant::now();
     let audit_path = parse_path_flag(flags, "--audit-json");
+    let has_ipc_flag = parse_path_flag(flags, "--socket").is_some()
+        || parse_path_flag(flags, "--runtime-dir").is_some();
+    let has_db_flag = parse_path_flag(flags, "--db").is_some();
+    if has_ipc_flag || !has_db_flag {
+        return crate::ipc_cmds::run_hook_prompt_ipc(flags, audit_path, started);
+    }
+
     let write_degraded = |reason: &str| {
         if let Some(ref p) = audit_path {
             let log = HookPromptAuditLog {
@@ -167,7 +174,17 @@ pub(crate) fn run_bench_fts(flags: &[OsString]) -> Result<(), RsvuError> {
 }
 
 pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), RsvuError> {
-    let db_path = parse_path_flag(flags, "--db").ok_or_else(|| RsvuError::InvalidDomainValue {
+    let has_ipc_flag = parse_path_flag(flags, "--socket").is_some()
+        || parse_path_flag(flags, "--runtime-dir").is_some();
+    let maybe_db = parse_path_flag(flags, "--db");
+    if subcmd == "search" && (has_ipc_flag || maybe_db.is_none()) {
+        return crate::ipc_cmds::run_search_ipc(flags);
+    }
+    if subcmd == "query-project" && (has_ipc_flag || maybe_db.is_none()) {
+        return crate::ipc_cmds::run_query_project_ipc(flags);
+    }
+
+    let db_path = maybe_db.ok_or_else(|| RsvuError::InvalidDomainValue {
         field: "--db",
         reason: "missing required --db <PATH> argument".to_owned(),
     })?;

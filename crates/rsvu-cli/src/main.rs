@@ -3,6 +3,7 @@
 
 mod commands;
 mod daemon_cmd;
+mod ipc_cmds;
 mod mcp_cmd;
 mod nomem_probe;
 mod query_cmds;
