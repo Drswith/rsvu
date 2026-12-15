@@ -6,11 +6,14 @@ pub(crate) mod action_eval;
 pub mod analyzer;
 pub(crate) mod anchor_extract;
 pub(crate) mod codex_extract;
+pub mod cursor_extract;
+pub mod evidence;
 pub mod model;
 pub mod privacy;
 pub mod query_cache;
 pub(crate) mod rank_format;
 pub mod search;
+pub(crate) mod search_rank;
 pub mod topic_merge;
 pub(crate) mod topic_store;
 pub(crate) mod window_sql;
@@ -18,6 +21,11 @@ pub mod window_tx;
 
 pub use analyzer::{TurnActionInput, TurnInput, analyze_turn_slice, truncate_tool_output};
 pub use codex_extract::ingest_codex_file_and_extract;
+pub use cursor_extract::{CursorExperienceIngestReport, ingest_cursor_sqlite_and_extract};
+pub use evidence::{
+    EvidenceActionEntry, EvidenceLinkedDecision, EvidenceMessageEntry, EvidenceReadRequest,
+    EvidenceReadResponse, read_evidence_with_conn,
+};
 pub use model::{
     AuditMetrics, AuditSnapshot, CandidatePolarity, CodexExperienceIngestReport, ConfirmationState,
     DEFAULT_RULE_VERSION_NUM, DecisionScope, EvidencePointer, ExtractedCandidate,

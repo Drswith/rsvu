@@ -390,13 +390,15 @@ fn format_hook_context(
         let ea = &conf.side_a.evidence[0];
         let eb = &conf.side_b.evidence[0];
         let block = format!(
-            "- [UNANCHORED CONFLICT - VERIFY SOURCE]\n  * ({}:{} @ts={} #off={}) {}\n  * ({}:{} @ts={} #off={}) {}\n",
+            "- [UNANCHORED CONFLICT - VERIFY SOURCE]\n  * ({}:{}/{} @ts={} #off={}) {}\n  * ({}:{}/{} @ts={} #off={}) {}\n",
             ea.host,
+            ea.source_id.as_str(),
             ea.session_id.as_str(),
             ea.created_at,
             ea.evidence_offset.as_u64(),
             conf.side_a.summary_text,
             eb.host,
+            eb.source_id.as_str(),
             eb.session_id.as_str(),
             eb.created_at,
             eb.evidence_offset.as_u64(),

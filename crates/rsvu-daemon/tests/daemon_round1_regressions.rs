@@ -76,7 +76,7 @@ fn cross_project_forget_host_mode_and_empty_session_validation()
     let bad_host = client.call(IpcRequest::IngestHint {
         ctx: RequestContext {
             cwd: repo_a.clone(),
-            host: "cursor".to_owned(),
+            host: "unsupported-host".to_owned(),
             session_id: SessionId::parse("s-a-owned")?,
         },
         file_path: jsonl_a.clone(),

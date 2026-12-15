@@ -1,6 +1,6 @@
 //! SQLite persistence and digest helpers for cross-window `TopicKey` reconciliation.
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -93,7 +93,7 @@ pub(crate) fn fold_candidate_chain(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_decision_and_evidence(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     local_wt: Option<&WorktreeId>,
     topic_opt: Option<&str>,
@@ -157,7 +157,7 @@ pub(crate) fn write_decision_and_evidence(
 }
 
 pub(crate) fn load_topic_candidates(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     local_wt: Option<&WorktreeId>,
     topic_opt: Option<&str>,
@@ -303,7 +303,7 @@ fn collect_rows(
 }
 
 pub(crate) fn list_repo_decision_worktrees(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
 ) -> Result<BTreeSet<String>, RsvuError> {
     let mut st = tx
@@ -323,7 +323,7 @@ pub(crate) fn list_repo_decision_worktrees(
 }
 
 pub(crate) fn list_topic_candidate_worktrees(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     topic_str: &str,
 ) -> Result<BTreeSet<String>, RsvuError> {
@@ -347,7 +347,7 @@ pub(crate) fn list_topic_candidate_worktrees(
 }
 
 pub(crate) fn snapshot_decisions_digest(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     local_wt: Option<&WorktreeId>,
 ) -> Result<String, RsvuError> {

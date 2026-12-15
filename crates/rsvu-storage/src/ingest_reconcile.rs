@@ -1,6 +1,6 @@
 //! Internal message UPSERT, stale-row cleanup, and evidence invalidation for `ingest_store`.
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeSet, HashSet};
 
 use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId};
@@ -21,12 +21,13 @@ struct ExistingMessageRow {
 
 pub(crate) struct MessageMutation {
     pub changed: bool,
+    pub replaced_existing: bool,
     pub old_scope: Option<(String, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upsert_session(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,
@@ -59,7 +60,7 @@ pub(crate) fn upsert_session(
 }
 
 pub(crate) fn upsert_single_message(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
     msg: &StagedMessage,
@@ -118,6 +119,7 @@ pub(crate) fn upsert_single_message(
         if prev.content_hash == msg.content_hash && same_scope && same_loc {
             return Ok(MessageMutation {
                 changed: false,
+                replaced_existing: true,
                 old_scope: None,
             });
         }
@@ -175,6 +177,7 @@ pub(crate) fn upsert_single_message(
         let old_scope = (!same_scope).then_some((prev.repo_id, prev.worktree_id));
         return Ok(MessageMutation {
             changed: true,
+            replaced_existing: true,
             old_scope,
         });
     }
@@ -212,6 +215,7 @@ pub(crate) fn upsert_single_message(
     .map_err(map_sql_err)?;
     Ok(MessageMutation {
         changed: true,
+        replaced_existing: false,
         old_scope: None,
     })
 }
@@ -370,8 +374,8 @@ pub(crate) fn purge_stale_rows_from_staged(
     )
 }
 
-fn invalidate_message_evidence(
-    tx: &Transaction<'_>,
+pub(crate) fn invalidate_message_evidence(
+    tx: &Connection,
     host: &str,
     source_id: &str,
     session_id: &str,

@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-15T21:51:50Z",
+  "machine": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "arch": "arm64"
+  },
+  "frozen_v1_sha256_unchanged": true,
+  "metrics": {
+    "mcp_search_runs": 30,
+    "mcp_search_p50_ms": 0.488,
+    "mcp_search_p95_ms": 0.66,
+    "mcp_read_evidence_runs": 30,
+    "mcp_read_evidence_p50_ms": 0.372,
+    "mcp_read_evidence_p95_ms": 0.426,
+    "cli_search_runs": 25,
+    "cli_search_p50_ms": 7.969,
+    "cli_search_p95_ms": 8.539,
+    "hook_cursor_wall_ms": 8.012,
+    "hook_cursor_peak_mib": 1.969,
+    "daemon_peak_mib": 5.297,
+    "mcp_forwarder_peak_mib": 2.407,
+    "combined_daemon_plus_mcp_mib": 7.704,
+    "cli_client_peak_mib": 1.954,
+    "hook_to_mcp_evidence_parity": true
+  },
+  "gates": {
+    "mcp_search_p95_lt_80ms": true,
+    "cli_search_p95_lt_80ms": true,
+    "combined_footprint_lt_50_mib": true,
+    "hook_to_mcp_evidence_parity": true,
+    "frozen_integrity_ok": true
+  },
+  "all_gates_passed": true
+}

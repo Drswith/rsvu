@@ -15,8 +15,9 @@ use rsvu_ipc::{
 };
 use rsvu_storage::StoragePool;
 
-use crate::config::{DaemonConfig, DaemonMetrics, SanitizedLogRecord, SanitizedLogSink};
-use crate::handler_helpers::{error_tag, handle_hello, map_rsvu_error, run_slow_query_hook};
+use crate::config::{DaemonConfig, DaemonMetrics, SanitizedLogSink};
+use crate::handler_evidence::ReadEvidenceArgs;
+use crate::handler_helpers::{handle_hello, map_rsvu_error, run_slow_query_hook};
 use crate::inflight::InFlightEntry;
 use crate::writer_queue::{ForgetOutcome, IngestJob, WriterQueueHandle};
 
@@ -120,6 +121,30 @@ impl HandlerState {
                 mode,
             } => self.handle_ingest_hint(ctx, file_path, source_id, mode),
             IpcRequest::ForgetSession { ctx, source_id } => self.handle_forget(ctx, source_id),
+            IpcRequest::ReadEvidence {
+                ctx,
+                host,
+                source_id,
+                session_id,
+                evidence_offset,
+                context_before,
+                context_after,
+                max_chars,
+                allow_cross_project,
+            } => self.handle_read_evidence(
+                ReadEvidenceArgs {
+                    ctx,
+                    host,
+                    source_id,
+                    session_id,
+                    evidence_offset,
+                    context_before,
+                    context_after,
+                    max_chars,
+                    allow_cross_project,
+                },
+                entry,
+            ),
             IpcRequest::Cancel { .. } => IpcResponse::CancelAck,
             IpcRequest::DrainAndStop { .. } => IpcResponse::DrainAck,
             IpcRequest::AttachMcpSession { ctx } => {
@@ -173,11 +198,13 @@ impl HandlerState {
                 return IpcResponse::Error(err);
             }
         };
-        if let Err(err) = resolve_scope(&target_cwds[0]) {
-            self.metrics
-                .requests_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            return IpcResponse::Error(map_rsvu_error(err));
+        for cwd in &target_cwds {
+            if let Err(err) = resolve_scope(cwd) {
+                self.metrics
+                    .requests_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return IpcResponse::Error(map_rsvu_error(err));
+            }
         }
 
         self.metrics.reads_started.fetch_add(1, Ordering::Relaxed);
@@ -188,35 +215,49 @@ impl HandlerState {
             || entry.detach_interrupt(),
             |conn| {
                 run_slow_query_hook(conn, self.config.test_slow_query_steps, &prompt)?;
-                let req = ProjectQueryRequest {
-                    cwd: target_cwds[0].clone(),
-                    host: ctx.host.clone(),
-                    session_id: ctx.session_id.clone(),
-                    prompt,
-                    mode,
-                    max_items: max_items.max(1),
-                    max_context_chars: max_context_chars.max(64),
-                    include_global_rules,
-                };
-                self.engine.query_project_with_conn_audited(conn, &req)
+                if target_cwds.len() == 1 {
+                    let req = ProjectQueryRequest {
+                        cwd: target_cwds[0].clone(),
+                        host: ctx.host.clone(),
+                        session_id: ctx.session_id.clone(),
+                        prompt,
+                        mode,
+                        max_items: max_items.max(1),
+                        max_context_chars: max_context_chars.max(64),
+                        include_global_rules,
+                    };
+                    let (resp, req_audit) =
+                        self.engine.query_project_with_conn_audited(conn, &req)?;
+                    Ok((
+                        serde_json::to_value(&resp).ok(),
+                        serde_json::to_value(&req_audit).ok(),
+                    ))
+                } else {
+                    let mut list = Vec::with_capacity(target_cwds.len());
+                    for cwd in &target_cwds {
+                        let req = ProjectQueryRequest {
+                            cwd: cwd.clone(),
+                            host: ctx.host.clone(),
+                            session_id: ctx.session_id.clone(),
+                            prompt: prompt.clone(),
+                            mode,
+                            max_items: max_items.max(1),
+                            max_context_chars: max_context_chars.max(64),
+                            include_global_rules,
+                        };
+                        let (resp, _) = self.engine.query_project_with_conn_audited(conn, &req)?;
+                        list.push(resp);
+                    }
+                    Ok((serde_json::to_value(list).ok(), None))
+                }
             },
         );
         match read_res {
-            Ok((resp, req_audit)) => {
-                match (
-                    serde_json::to_value(&resp),
-                    serde_json::to_value(&req_audit),
-                ) {
-                    (Ok(data), Ok(audit)) => IpcResponse::HookPrompt {
-                        data,
-                        audit: Some(audit),
-                    },
-                    _ => IpcResponse::Error(IpcError {
-                        code: IpcErrorCode::Internal,
-                        message: "failed to encode hook response".to_owned(),
-                    }),
-                }
-            }
+            Ok((Some(data), audit)) => IpcResponse::HookPrompt { data, audit },
+            Ok((None, _)) => IpcResponse::Error(IpcError {
+                code: IpcErrorCode::Internal,
+                message: "failed to encode hook response".to_owned(),
+            }),
             Err(RsvuError::Cancelled) => {
                 self.metrics.reads_cancelled.fetch_add(1, Ordering::Relaxed);
                 IpcResponse::Error(map_rsvu_error(RsvuError::Cancelled))
@@ -331,13 +372,13 @@ impl HandlerState {
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(err);
         }
-        if ctx.host != "codex" {
+        if ctx.host != "codex" && ctx.host != "cursor" {
             self.metrics
                 .requests_rejected
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(IpcError {
                 code: IpcErrorCode::InvalidRequest,
-                message: "Stage 2.1 daemon ingest supports host='codex' only".to_owned(),
+                message: "daemon ingest supports host='codex' or host='cursor' only".to_owned(),
             });
         }
         if !file_path.is_absolute() {
@@ -449,46 +490,5 @@ impl HandlerState {
                 Ok(target_cwds.clone())
             }
         }
-    }
-
-    fn wrap_and_audit(
-        &self,
-        request_id: u64,
-        started: Instant,
-        payload: IpcResponse,
-    ) -> IpcResponseEnvelope {
-        let env = IpcResponseEnvelope {
-            request_id,
-            payload,
-        };
-        let encoded_len = serde_json::to_vec(&env).map_or(usize::MAX, |v| v.len() + 1);
-        let final_env = if encoded_len > self.config.max_response_bytes {
-            self.metrics
-                .requests_rejected
-                .fetch_add(1, Ordering::Relaxed);
-            IpcResponseEnvelope {
-                request_id,
-                payload: IpcResponse::Error(IpcError {
-                    code: IpcErrorCode::PayloadTooLarge,
-                    message: format!(
-                        "response size ({encoded_len} bytes) exceeds limit ({} bytes)",
-                        self.config.max_response_bytes
-                    ),
-                }),
-            }
-        } else {
-            env
-        };
-        let err_code = match &final_env.payload {
-            IpcResponse::Error(e) => Some(error_tag(e.code)),
-            _ => None,
-        };
-        self.logs.record(SanitizedLogRecord {
-            event: "ipc_request",
-            count: u64::try_from(encoded_len).unwrap_or(u64::MAX),
-            elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            error_code: err_code,
-        });
-        final_env
     }
 }

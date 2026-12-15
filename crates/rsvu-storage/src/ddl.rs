@@ -79,6 +79,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_turn
     ON messages (host, source_id, session_id, turn_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_scope
     ON messages (repo_id, worktree_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_evidence_offset
+    ON messages (host, source_id, session_id, byte_offset);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_messages USING fts5(
     redacted_content,

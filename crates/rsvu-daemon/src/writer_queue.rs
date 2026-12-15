@@ -11,9 +11,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId, resolve_scope};
 use rsvu_experience::{
-    IngestExtractMode, WindowBudget, ingest_codex_file_and_extract, tighten_privacy_forget_session,
+    IngestExtractMode, WindowBudget, ingest_codex_file_and_extract,
+    ingest_cursor_sqlite_and_extract, tighten_privacy_forget_session,
 };
-use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor};
+use rsvu_ingest::{CursorIngestOptions, ExclusionPolicy, IngestOptions, Redactor};
 use rsvu_storage::StoragePool;
 
 use crate::config::{DaemonMetrics, SanitizedLogRecord, SanitizedLogSink};
@@ -319,10 +320,10 @@ fn execute_ingest_job(
     redactor: &Redactor,
     max_batch_bytes: usize,
 ) -> Result<(usize, u64), RsvuError> {
-    if job.host != "codex" {
+    if job.host != "codex" && job.host != "cursor" {
         return Err(RsvuError::InvalidDomainValue {
             field: "host",
-            reason: "Stage 2.1 daemon ingest supports host='codex' only".to_owned(),
+            reason: "daemon ingest supports host='codex' or host='cursor' only".to_owned(),
         });
     }
     if !job.path.is_file() {
@@ -336,11 +337,34 @@ fn execute_ingest_job(
             field: "default_workdir",
             reason: "cannot resolve fallback scope directory for watch job".to_owned(),
         })?;
-    let default_scope = resolve_scope(fallback_dir)?;
     let source_id = SourceId::parse(&job.source_id)?;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    if job.host == "cursor" {
+        let mut cursor_opts = CursorIngestOptions {
+            default_workdir: job.default_workdir.clone(),
+            path_prefix_remap: job.path_prefix_remap.clone(),
+            ..CursorIngestOptions::default()
+        };
+        cursor_opts.open_config.max_batch_bytes = max_batch_bytes;
+        let rep = ingest_cursor_sqlite_and_extract(
+            pool,
+            &job.path,
+            &source_id,
+            exclusion,
+            redactor,
+            now_unix,
+            &cursor_opts,
+            job.extract_mode,
+            WindowBudget::default(),
+        )?;
+        return Ok((
+            rep.messages_upserted.saturating_add(rep.messages_updated),
+            rep.telemetry.batches_committed,
+        ));
+    }
+    let default_scope = resolve_scope(fallback_dir)?;
     let opts = IngestOptions {
         batch_size: 256,
         max_batch_bytes,

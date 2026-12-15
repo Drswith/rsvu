@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub(crate) mod ddl;
+pub mod external_records;
 pub mod external_wal;
 pub mod external_wal_backup;
 pub(crate) mod external_wal_pk;
@@ -18,6 +19,10 @@ pub(crate) mod pool_conn;
 pub mod schema;
 
 pub use budget::{MemoryBudget, SelfCheckReport};
+pub use external_records::{
+    DeletedExternalMessage, ExternalRecordsDelta, delete_external_message_on_conn,
+    upsert_external_records_on_conn,
+};
 pub use external_wal::{
     EXTERNAL_DB_CURSOR_VERSION, ExternalDbCursor, ExternalOpenConfig, ExternalRow,
     ExternalRowChange, ExternalSyncDeferReason, ExternalSyncOutcome, ExternalSyncReport,

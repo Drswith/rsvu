@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "files": {
+    "README.md": "3afa04272d79f8a070a9bf18eb9d67e9efa4015809c3a4991be18ac9e2acfa33",
+    "oracles/cursor_hook_cases.json": "8d2d0abb24bfb5fe02cba7a3b97f0f0dde27cdaaf3e1f96ae06098394a86ffd2",
+    "oracles/mcp_protocol_cases.json": "5318738ebecceac73e2fc2f4b301fc6a44bfcfe9bb9f34701585c6f1627ca729",
+    "sources/cursor_dataset.json": "2d1411dd669387a06e068d6daf616af22884af40ee7e36831afba3cac403ab9b"
+  }
+}
