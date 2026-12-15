@@ -339,6 +339,7 @@ fn response_kind_tag(resp: &IpcResponse) -> &'static str {
         IpcResponse::Pong { .. } => "pong",
         IpcResponse::HookPrompt { .. } => "hook_prompt",
         IpcResponse::Search { .. } => "search",
+        IpcResponse::Evidence { .. } => "evidence",
         IpcResponse::IngestAck { .. } => "ingest_ack",
         IpcResponse::ForgetAck { .. } => "forget_ack",
         IpcResponse::CancelAck => "cancel_ack",

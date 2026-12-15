@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "hook_before_submit_prompt_hit",
+      "event": "beforeSubmitPrompt",
+      "cwd_role": "repo_a_main",
+      "stdin": {
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "comp-a-main",
+        "prompt": "准备改动 packages/pay/idempotency.rs 逻辑"
+      },
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_context_non_empty": true,
+      "expect_coordinate_host": "cursor"
+    },
+    {
+      "id": "hook_before_submit_prompt_empty_hit",
+      "event": "beforeSubmitPrompt",
+      "cwd_role": "repo_a_main",
+      "stdin": {
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "comp-a-main",
+        "prompt": "completely_unrelated_xyz_alpha_omega_123"
+      },
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_context_non_empty": false
+    },
+    {
+      "id": "hook_pre_tool_use_hit",
+      "event": "preToolUse",
+      "cwd_role": "repo_a_main",
+      "stdin": {
+        "hook_event_name": "preToolUse",
+        "conversation_id": "comp-a-main",
+        "tool_name": "edit_file",
+        "tool_input": {
+          "file_path": "packages/pay/idempotency.rs"
+        }
+      },
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_permission": "allow",
+      "expect_context_non_empty": true,
+      "expect_coordinate_host": "cursor"
+    },
+    {
+      "id": "hook_before_shell_execution",
+      "event": "beforeShellExecution",
+      "cwd_role": "repo_a_main",
+      "stdin": {
+        "hook_event_name": "beforeShellExecution",
+        "conversation_id": "comp-a-main",
+        "command": "cargo test -p pay-core --locked"
+      },
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_permission": "allow",
+      "expect_context_non_empty": false
+    },
+    {
+      "id": "hook_post_tool_use_noop",
+      "event": "postToolUse",
+      "cwd_role": "repo_a_main",
+      "stdin": {
+        "hook_event_name": "postToolUse",
+        "conversation_id": "comp-a-main",
+        "tool_name": "edit_file"
+      },
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_context_non_empty": false
+    },
+    {
+      "id": "hook_malformed_json_fail_open",
+      "event": "beforeSubmitPrompt",
+      "cwd_role": "repo_a_main",
+      "raw_stdin": "{not valid json",
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_context_non_empty": false,
+      "expect_degraded_reason": "malformed_or_oversized_stdin"
+    },
+    {
+      "id": "hook_missing_cwd_fail_open",
+      "event": "beforeSubmitPrompt",
+      "cwd_role": "none",
+      "stdin": {
+        "hook_event_name": "beforeSubmitPrompt",
+        "conversation_id": "comp-a-main",
+        "prompt": "packages/pay/idempotency.rs"
+      },
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_context_non_empty": false,
+      "expect_degraded_reason": "missing_cwd"
+    },
+    {
+      "id": "hook_daemon_unavailable_fail_open",
+      "event": "preToolUse",
+      "cwd_role": "repo_a_main",
+      "use_missing_socket": true,
+      "stdin": {
+        "hook_event_name": "preToolUse",
+        "conversation_id": "comp-a-main",
+        "tool_name": "edit_file",
+        "tool_input": {
+          "file_path": "packages/pay/idempotency.rs"
+        }
+      },
+      "expect_exit_zero": true,
+      "expect_continue": true,
+      "expect_permission": "allow",
+      "expect_context_non_empty": false,
+      "expect_degraded_reason": "daemon_unavailable"
+    }
+  ]
+}

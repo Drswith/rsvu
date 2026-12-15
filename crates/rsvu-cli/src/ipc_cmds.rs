@@ -240,7 +240,7 @@ pub(crate) fn run_query_project_ipc(flags: &[OsString]) -> Result<(), RsvuError>
     }
 }
 
-fn connect_and_hello(flags: &[OsString]) -> Result<IpcClient, RsvuError> {
+pub(crate) fn connect_and_hello(flags: &[OsString]) -> Result<IpcClient, RsvuError> {
     let socket_path = resolve_socket_path(flags)?;
     let timeout_ms = parse_usize_flag(flags, "--timeout-ms")
         .unwrap_or(DEFAULT_CLI_IPC_TIMEOUT_MS)
@@ -287,7 +287,7 @@ fn parse_ipc_identity(flags: &[OsString]) -> Result<(RequestContext, bool), Rsvu
     ))
 }
 
-fn resolve_socket_path(flags: &[OsString]) -> Result<PathBuf, RsvuError> {
+pub(crate) fn resolve_socket_path(flags: &[OsString]) -> Result<PathBuf, RsvuError> {
     if let Some(sock) = parse_path_flag(flags, "--socket") {
         return Ok(sock);
     }
@@ -295,13 +295,14 @@ fn resolve_socket_path(flags: &[OsString]) -> Result<PathBuf, RsvuError> {
     Ok(RuntimePaths::resolve(rt_override.as_deref())?.socket_path)
 }
 
-fn map_ipc_error_code_tag(code: IpcErrorCode) -> &'static str {
+pub(crate) fn map_ipc_error_code_tag(code: IpcErrorCode) -> &'static str {
     match code {
         IpcErrorCode::Draining => "daemon_draining",
         IpcErrorCode::Busy | IpcErrorCode::QueueFull => "daemon_busy",
         IpcErrorCode::ProtocolMismatch => "protocol_mismatch",
         IpcErrorCode::MissingContext => "invalid_context",
         IpcErrorCode::UnauthorizedCrossProject => "unauthorized_cross_project",
+        IpcErrorCode::NotFound => "not_found",
         IpcErrorCode::Cancelled => "cancelled",
         IpcErrorCode::PayloadTooLarge | IpcErrorCode::InvalidRequest | IpcErrorCode::Internal => {
             "daemon_error"
@@ -309,7 +310,7 @@ fn map_ipc_error_code_tag(code: IpcErrorCode) -> &'static str {
     }
 }
 
-fn map_connect_or_call_degraded_reason(err: &RsvuError) -> &'static str {
+pub(crate) fn map_connect_or_call_degraded_reason(err: &RsvuError) -> &'static str {
     if is_ipc_timeout(err) {
         return "ipc_timeout";
     }
@@ -323,7 +324,7 @@ fn map_connect_or_call_degraded_reason(err: &RsvuError) -> &'static str {
     }
 }
 
-fn map_ipc_error_to_rsvu(code: IpcErrorCode) -> RsvuError {
+pub(crate) fn map_ipc_error_to_rsvu(code: IpcErrorCode) -> RsvuError {
     match code {
         IpcErrorCode::Draining => RsvuError::Storage {
             category: "daemon_draining",
@@ -338,6 +339,12 @@ fn map_ipc_error_to_rsvu(code: IpcErrorCode) -> RsvuError {
         IpcErrorCode::MissingContext => RsvuError::InvalidDomainValue {
             field: "request_context",
             reason: "invalid request context".to_owned(),
+        },
+        IpcErrorCode::UnauthorizedCrossProject => RsvuError::UnauthorizedCrossProject {
+            detail: "cross-project access rejected by daemon".to_owned(),
+        },
+        IpcErrorCode::NotFound => RsvuError::NotFound {
+            resource: "evidence",
         },
         other => RsvuError::Storage {
             category: "daemon_ipc_error",

@@ -6,6 +6,8 @@ pub mod codex_jsonl;
 pub(crate) mod codex_parser;
 pub(crate) mod codex_stage;
 pub(crate) mod codex_state;
+pub mod cursor_adapter;
+pub mod cursor_parser;
 pub mod exclusion;
 pub mod fts_bench;
 pub mod fts_bench_frozen;
@@ -17,6 +19,15 @@ pub use codex_jsonl::{
     CODEX_PARSER_VERSION, FileIngestOutcome, IngestFaultHook, IngestOptions,
     ingest_codex_jsonl_file, ingest_codex_jsonl_file_with_hook,
     ingest_codex_jsonl_file_with_options,
+};
+pub use cursor_adapter::{
+    CursorIngestOptions, load_composer_bubbles_short_tx, load_cursor_composer_meta_short_tx,
+    stage_cursor_bubble,
+};
+pub use cursor_parser::{
+    CURSOR_HOST, CursorComposerMeta, ParsedCursorAction, ParsedCursorBubble,
+    cursor_evidence_offset, parse_cursor_bubble_json, parse_cursor_bubble_pk,
+    parse_cursor_composer_json, parse_cursor_composer_pk,
 };
 pub use exclusion::{ExclusionDecision, ExclusionPolicy};
 pub use fts_bench::{

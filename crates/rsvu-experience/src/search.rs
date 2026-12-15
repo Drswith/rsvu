@@ -16,6 +16,10 @@ use rsvu_sqlite_ffi::Fts5TokenizeMode;
 use crate::model::{ConfirmationState, EvidencePointer};
 use crate::query_cache::load_scoped_active_decisions;
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
+use crate::search_rank::{
+    CandidateSignalMeta, exact_literal_bonus, extract_exact_literals,
+    lookup_action_matched_messages, recency_decay_bonus, role_weight, subpackage_bonus,
+};
 
 /// Explicit request context for project-scoped `search` (`AGENTS.md` §1.2: never infer `cwd`).
 #[derive(Debug, Clone)]
@@ -81,9 +85,11 @@ pub const fn scoped_fts_search_sql() -> &'static str {
 
 const SCOPED_FTS_SEARCH_SQL: &str =
     "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-        m.created_at, m.redacted_content, bm25(fts_messages) AS bm
+        m.created_at, m.redacted_content, m.role, s.subpath, bm25(fts_messages) AS bm
  FROM fts_messages f
  JOIN messages m ON m.id = f.rowid
+ LEFT JOIN sessions s
+   ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
  WHERE fts_messages MATCH ?1
    AND m.repo_id = ?2
    AND m.worktree_id = ?3
@@ -158,14 +164,16 @@ pub fn search_project_with_conn(
     let scope = resolve_scope(&req.cwd)?;
     let query_lower = req.query.to_lowercase();
     let query_terms = extract_search_tokens(&req.query);
+    let exact_lits = extract_exact_literals(&req.query);
     let dir_scaffolding = extract_dir_scaffolding(&req.cwd, &scope);
 
     let (decisions, _) = load_scoped_active_decisions(conn, &scope, req.include_global_rules)?;
-    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut ranked: Vec<(SearchHit, CandidateSignalMeta)> = Vec::new();
     let mut covered_msgs: HashSet<(String, String, String, String)> = HashSet::new();
 
     for dec in decisions {
         let mut score = score_decision(&query_lower, &req.query, &dir_scaffolding, &scope, &dec);
+        score = score.saturating_add(exact_literal_bonus(&dec.summary_text, &exact_lits));
         if score <= 0 {
             let dec_tokens = extract_search_tokens(&dec.summary_text);
             let fallback_ov = query_terms.intersection(&dec_tokens).count();
@@ -190,14 +198,24 @@ pub fn search_project_with_conn(
             ConfirmationState::Confirmed => "confirmed",
             ConfirmationState::Inferred => "inferred",
         };
-        hits.push(SearchHit {
-            kind: SearchHitKind::Decision,
-            topic_key: dec.topic_key,
-            confirmation_state: conf_str.to_owned(),
-            summary_text: dec.summary_text,
-            relevance_score: score,
-            evidence: dec.evidence,
-        });
+        let ts = dec.evidence.first().map_or(0, |e| e.created_at);
+        ranked.push((
+            SearchHit {
+                kind: SearchHitKind::Decision,
+                topic_key: dec.topic_key,
+                confirmation_state: conf_str.to_owned(),
+                summary_text: dec.summary_text,
+                relevance_score: score,
+                evidence: dec.evidence,
+            },
+            CandidateSignalMeta {
+                role: "user".to_owned(),
+                created_at: ts,
+                subpath: None,
+                worktree_id: None,
+                has_action_match: false,
+            },
+        ));
     }
 
     if let Some(fts_expr) = build_fts_or_query(&req.query) {
@@ -220,6 +238,8 @@ pub fn search_project_with_conn(
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
                         r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<String>>(8)?,
                     ))
                 },
             )
@@ -229,17 +249,18 @@ pub fn search_project_with_conn(
             })?;
 
         for row in rows {
-            let (h, sid_raw, sess_raw, mid_raw, off_raw, ts, body) =
+            let (h, sid_raw, sess_raw, mid_raw, off_raw, ts, body, role, subpath) =
                 row.map_err(|e| RsvuError::Storage {
                     category: "search_fts_row",
                     detail: e.to_string(),
                 })?;
-            if covered_msgs.contains(&(
+            let msg_key = (
                 h.clone(),
                 sid_raw.clone(),
                 sess_raw.clone(),
                 mid_raw.clone(),
-            )) {
+            );
+            if covered_msgs.contains(&msg_key) {
                 continue;
             }
             let (Ok(source_id), Ok(session_id), Ok(message_id), Ok(evidence_offset)) = (
@@ -250,27 +271,66 @@ pub fn search_project_with_conn(
             ) else {
                 continue;
             };
+            covered_msgs.insert(msg_key);
             let msg_terms = extract_search_tokens(&body);
             let overlap = query_terms.intersection(&msg_terms).count();
             let overlap_i32 = i32::try_from(overlap).unwrap_or(10);
-            let score = 10 + overlap_i32 * 16;
-            hits.push(SearchHit {
-                kind: SearchHitKind::Message,
-                topic_key: None,
-                confirmation_state: "history".to_owned(),
-                summary_text: body,
-                relevance_score: score,
-                evidence: vec![EvidencePointer {
-                    host: h,
-                    source_id,
-                    session_id,
-                    message_id,
-                    evidence_offset,
+            let score = 10 + overlap_i32 * 16 + exact_literal_bonus(&body, &exact_lits);
+            ranked.push((
+                SearchHit {
+                    kind: SearchHitKind::Message,
+                    topic_key: None,
+                    confirmation_state: "history".to_owned(),
+                    summary_text: body,
+                    relevance_score: score,
+                    evidence: vec![EvidencePointer {
+                        host: h,
+                        source_id,
+                        session_id,
+                        message_id,
+                        evidence_offset,
+                        created_at: ts,
+                    }],
+                },
+                CandidateSignalMeta {
+                    role,
                     created_at: ts,
-                }],
-            });
+                    subpath,
+                    worktree_id: None,
+                    has_action_match: false,
+                },
+            ));
         }
     }
+
+    ranked.extend(lookup_action_matched_messages(
+        conn,
+        &scope,
+        &exact_lits,
+        &covered_msgs,
+    )?);
+
+    let newest_ts = ranked.iter().map(|(_, m)| m.created_at).max().unwrap_or(0);
+    let mut hits: Vec<SearchHit> = ranked
+        .into_iter()
+        .map(|(mut hit, meta)| {
+            if hit.kind == SearchHitKind::Message {
+                let mut adj = role_weight(&meta.role)
+                    + recency_decay_bonus(meta.created_at, newest_ts)
+                    + subpackage_bonus(scope.subpath.as_deref(), meta.subpath.as_deref());
+                if meta.has_action_match {
+                    adj = adj.saturating_add(16);
+                }
+                hit.relevance_score = hit.relevance_score.saturating_add(adj);
+            } else {
+                hit.relevance_score = hit
+                    .relevance_score
+                    .saturating_add(recency_decay_bonus(meta.created_at, newest_ts) / 2);
+            }
+            let _ = &meta.worktree_id;
+            hit
+        })
+        .collect();
 
     hits.sort_by(|a, b| {
         b.relevance_score

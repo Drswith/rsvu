@@ -146,9 +146,9 @@ pub fn parse_jsonrpc_frame(line: &[u8]) -> ParsedJsonRpcFrame {
     classify_object(obj)
 }
 
-/// Classifies one NDJSON line without returning the parsed `params`.
+/// Classifies one NDJSON line without returning the parsed `params` (zero `Value` tree allocation).
 pub fn classify_jsonrpc_line(line: &[u8]) -> JsonRpcFrameKind {
-    parse_jsonrpc_frame(line).kind
+    super::classify::classify_jsonrpc_line_streaming(line)
 }
 
 fn classify_object(obj: &Map<String, Value>) -> ParsedJsonRpcFrame {

@@ -89,6 +89,8 @@ pub enum IpcErrorCode {
     Busy,
     /// Structurally malformed frame or invalid field value.
     InvalidRequest,
+    /// Requested evidence coordinate or domain resource does not exist.
+    NotFound,
     /// Internal server error (sanitized, free of raw session content).
     Internal,
 }
@@ -199,6 +201,28 @@ pub enum IpcRequest {
         /// Source identifier owning the session.
         source_id: String,
     },
+    /// On-demand deep-read of original redacted message context and actions around an evidence coordinate.
+    ReadEvidence {
+        /// Explicit caller context.
+        ctx: RequestContext,
+        /// Upstream host owning the evidence (`"codex"`, `"cursor"`, ...).
+        host: String,
+        /// Upstream source identifier.
+        source_id: String,
+        /// Conversation session identifier.
+        session_id: SessionId,
+        /// Target evidence offset.
+        evidence_offset: u64,
+        /// Neighboring turns before target turn.
+        context_before: usize,
+        /// Neighboring turns after target turn.
+        context_after: usize,
+        /// Character budget for returned message bodies.
+        max_chars: usize,
+        /// Explicit cross-project authorization override (default `false`).
+        #[serde(default)]
+        allow_cross_project: bool,
+    },
     /// Cancels a currently executing request on the same connection (`target_request_id`).
     Cancel {
         /// Target `request_id` to interrupt.
@@ -263,6 +287,11 @@ pub enum IpcResponse {
         /// Effective project version if single-project.
         #[serde(default)]
         project_version: Option<ProjectVersion>,
+    },
+    /// Serialized `EvidenceReadResponse` JSON payload (`DRS-205`).
+    Evidence {
+        /// Structured deep-read context JSON (`rsvu_experience::EvidenceReadResponse`).
+        data: serde_json::Value,
     },
     /// Accepted async or completed synchronous ingest acknowledgment.
     IngestAck {

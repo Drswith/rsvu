@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "mcp_search_normal_recall",
+      "cwd_role": "repo_a_main",
+      "tool": "rsvu_search",
+      "arguments": {
+        "query": "idempotency_key packages/pay/idempotency.rs",
+        "limit": 5
+      },
+      "expect_jsonrpc_error": false,
+      "expect_tool_error": false,
+      "min_hits": 1,
+      "must_not_contain": [
+        "forbidden_b_repo_isolation_token",
+        "ssh_excluded_canary_phrase",
+        "sk-live-CursorSecret9988776655",
+        "tok_cursor_secret_445566"
+      ]
+    },
+    {
+      "id": "mcp_search_empty_hit",
+      "cwd_role": "repo_a_main",
+      "tool": "rsvu_search",
+      "arguments": {
+        "query": "nonexistent_zxqv_term_9911",
+        "limit": 5
+      },
+      "expect_jsonrpc_error": false,
+      "expect_tool_error": false,
+      "exact_hits": 0
+    },
+    {
+      "id": "mcp_search_invalid_params_limit",
+      "cwd_role": "repo_a_main",
+      "tool": "rsvu_search",
+      "arguments": {
+        "query": "idempotency",
+        "limit": 999
+      },
+      "expect_jsonrpc_error": true,
+      "expected_jsonrpc_code": -32602
+    },
+    {
+      "id": "mcp_search_unauthorized_cross_project",
+      "cwd_role": "repo_a_main",
+      "tool": "rsvu_search",
+      "arguments": {
+        "query": "forbidden_b_repo_isolation_token",
+        "allow_cross_project": false,
+        "target_cwds_roles": ["repo_b_main"]
+      },
+      "expect_jsonrpc_error": false,
+      "expect_tool_error": true,
+      "expected_error_code": "unauthorized_cross_project"
+    },
+    {
+      "id": "mcp_project_context_hook_roundtrip",
+      "cwd_role": "repo_a_main",
+      "tool": "rsvu_project_context",
+      "arguments": {
+        "prompt": "修改 packages/pay/idempotency.rs 支付幂等校验",
+        "mode": "hook",
+        "max_items": 5,
+        "max_context_chars": 2000
+      },
+      "expect_jsonrpc_error": false,
+      "expect_tool_error": false,
+      "min_items": 1,
+      "verify_evidence_deep_read": true
+    },
+    {
+      "id": "mcp_read_evidence_cross_repo_denied",
+      "cwd_role": "repo_a_main",
+      "tool": "rsvu_read_evidence",
+      "target_role": "repo_b_evidence",
+      "arguments": {
+        "allow_cross_project": false
+      },
+      "expect_jsonrpc_error": false,
+      "expect_tool_error": true,
+      "expected_error_code": "unauthorized_cross_project"
+    },
+    {
+      "id": "mcp_read_evidence_missing_not_found",
+      "cwd_role": "repo_a_main",
+      "tool": "rsvu_read_evidence",
+      "arguments": {
+        "host": "cursor",
+        "source_id": "cursor-frozen-v1",
+        "session_id": "comp-a-main",
+        "evidence_offset": 999999991
+      },
+      "expect_jsonrpc_error": false,
+      "expect_tool_error": true,
+      "expected_error_code": "not_found"
+    }
+  ]
+}

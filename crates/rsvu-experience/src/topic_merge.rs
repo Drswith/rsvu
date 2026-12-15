@@ -1,6 +1,6 @@
 //! Cross-window deterministic `TopicKey` supersession and cross-tier resolution.
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rsvu_core::{RepoId, RsvuError, WorktreeId};
@@ -36,7 +36,7 @@ pub(crate) fn map_tx_err(err: rusqlite::Error) -> RsvuError {
 ///
 /// Returns `(shared_changed, mutated_worktrees, anchored_topic_count)`.
 pub(crate) fn reconcile_affected_topics_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     worktree_id: &WorktreeId,
     affected_topics: &BTreeSet<Option<String>>,
@@ -99,7 +99,7 @@ pub(crate) fn reconcile_affected_topics_in_tx(
 }
 
 fn reconcile_confirmed_repo_tier(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     topic_str: &str,
 ) -> Result<Vec<ConfirmedMilestone>, RsvuError> {
@@ -149,7 +149,7 @@ fn reconcile_confirmed_repo_tier(
 }
 
 fn reconcile_inferred_worktree_tier(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     wt_id: &WorktreeId,
     topic_str: &str,
@@ -209,7 +209,7 @@ fn reconcile_inferred_worktree_tier(
 }
 
 fn sync_unanchored_decisions(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     repo_id: &RepoId,
     worktree_id: &WorktreeId,
 ) -> Result<(), RsvuError> {
