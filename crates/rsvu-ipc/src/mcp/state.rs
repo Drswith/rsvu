@@ -1,14 +1,17 @@
 //! Deterministic zero-I/O state machine for full-duplex MCP stdio forwarding (`DRS-201`).
 
+use std::collections::VecDeque;
+
 use super::jsonrpc::{
     Direction, JSONRPC_INVALID_REQUEST, JsonRpcFrameKind, JsonRpcId, classify_jsonrpc_line,
-    synthesize_disconnect_error_line, synthesize_jsonrpc_error_line,
-    synthesize_protocol_error_line,
+    synthesize_disconnect_error_line, synthesize_incompatible_error_line,
+    synthesize_jsonrpc_error_line, synthesize_protocol_error_line,
 };
 use super::queues::{
     BridgeSummary, ForwarderConfig, FramedLine, InFlightTracker, LineFramer, OutboundQueue,
     ResponseDisposition,
 };
+use super::session::{FatalReconnectReason, McpSessionCache};
 
 /// Complete deterministic full-duplex state machine for MCP stdio <-> core forwarding.
 pub struct McpForwarderState {
@@ -21,11 +24,16 @@ pub struct McpForwarderState {
     pub host_out: OutboundQueue,
     /// Direction-isolated in-flight tracker.
     pub tracker: InFlightTracker,
+    /// In-memory MCP `initialize` & capabilities cache for transparent reconnect.
+    pub session_cache: McpSessionCache,
     /// Session counters.
     pub summary: BridgeSummary,
     stdin_eof: bool,
     core_disconnected: bool,
     stdout_closed: bool,
+    reconnect_enabled: bool,
+    fatal_exit: bool,
+    deferred_reconnect_requests: VecDeque<(JsonRpcId, Vec<u8>)>,
 }
 
 impl McpForwarderState {
@@ -38,11 +46,31 @@ impl McpForwarderState {
             core_out: OutboundQueue::default(),
             host_out: OutboundQueue::default(),
             tracker: InFlightTracker::default(),
+            session_cache: McpSessionCache::default(),
             summary: BridgeSummary::default(),
             stdin_eof: false,
             core_disconnected: false,
             stdout_closed: false,
+            reconnect_enabled: false,
+            fatal_exit: false,
+            deferred_reconnect_requests: VecDeque::new(),
         }
+    }
+
+    /// Enables deferring new `Host -> Core` requests after disconnect until `CoreReconnector`
+    /// runs on demand.
+    pub fn enable_reconnect(&mut self) {
+        self.reconnect_enabled = true;
+    }
+
+    /// Returns `true` if one or more new host requests are awaiting core reconnection.
+    pub fn has_deferred_reconnect_requests(&self) -> bool {
+        !self.deferred_reconnect_requests.is_empty()
+    }
+
+    /// Returns `true` if a non-recoverable protocol/capability error ended the session.
+    pub fn is_fatal_exit(&self) -> bool {
+        self.fatal_exit
     }
 
     /// Returns `true` if `stdin` has reached EOF.
@@ -70,6 +98,8 @@ impl McpForwarderState {
     pub fn should_poll_stdin(&self) -> bool {
         !self.stdin_eof
             && !self.stdout_closed
+            && !self.fatal_exit
+            && self.deferred_reconnect_requests.is_empty()
             && !self.core_out.is_pressured(&self.config)
             && !self.host_out.is_pressured(&self.config)
     }
@@ -83,6 +113,12 @@ impl McpForwarderState {
     pub fn is_finished(&self) -> bool {
         if self.stdout_closed {
             return true;
+        }
+        if !self.deferred_reconnect_requests.is_empty() {
+            return false;
+        }
+        if self.fatal_exit {
+            return self.host_out.is_empty();
         }
         if self.core_disconnected {
             return self.stdin_eof && self.host_out.is_empty();
@@ -153,16 +189,59 @@ impl McpForwarderState {
         count
     }
 
+    /// Resumes forwarding after [`super::session::CoreReconnector`] connects and restores MCP
+    /// session state, submitting only the new host request(s) that triggered reconnection.
+    pub fn on_core_reconnected(&mut self) {
+        self.core_disconnected = false;
+        let pending_new: Vec<(JsonRpcId, Vec<u8>)> =
+            self.deferred_reconnect_requests.drain(..).collect();
+        for (_, line) in pending_new {
+            self.handle_host_line(line);
+        }
+    }
+
+    /// Settles deferred request(s) with `-32001` when reconnect fails transiently.
+    pub fn fail_deferred_as_disconnected(&mut self) -> usize {
+        let pending: Vec<(JsonRpcId, Vec<u8>)> =
+            self.deferred_reconnect_requests.drain(..).collect();
+        let n = pending.len();
+        for (id, _) in &pending {
+            self.host_out
+                .push_control(synthesize_disconnect_error_line(id));
+        }
+        self.summary.disconnect_errors_synthesized = self
+            .summary
+            .disconnect_errors_synthesized
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        n
+    }
+
+    /// Settles deferred request(s) with `-32004` (`action: restart_client`) and marks fatal exit.
+    pub fn fail_deferred_as_incompatible(&mut self, reason: FatalReconnectReason) {
+        self.fatal_exit = true;
+        let pending: Vec<(JsonRpcId, Vec<u8>)> =
+            self.deferred_reconnect_requests.drain(..).collect();
+        for (id, _) in &pending {
+            self.host_out
+                .push_control(synthesize_incompatible_error_line(id, reason.as_tag()));
+        }
+    }
+
     fn handle_host_line(&mut self, line: Vec<u8>) {
         if is_blank_line(&line) {
             return;
         }
+        self.session_cache.observe_host_frame(&line);
         match classify_jsonrpc_line(&line) {
             JsonRpcFrameKind::Request { id, .. } => {
                 if self.core_disconnected {
-                    self.host_out
-                        .push_control(synthesize_disconnect_error_line(&id));
-                    self.summary.disconnect_errors_synthesized += 1;
+                    if self.reconnect_enabled {
+                        self.deferred_reconnect_requests.push_back((id, line));
+                    } else {
+                        self.host_out
+                            .push_control(synthesize_disconnect_error_line(&id));
+                        self.summary.disconnect_errors_synthesized += 1;
+                    }
                     return;
                 }
                 if !self
@@ -288,6 +367,7 @@ impl McpForwarderState {
                 }
             }
             JsonRpcFrameKind::Response { id } => {
+                self.session_cache.observe_core_response(&line);
                 match self.tracker.resolve_response(Direction::CoreToHost, &id) {
                     ResponseDisposition::Forward => {
                         let mut framed = strip_cr_owned(line);

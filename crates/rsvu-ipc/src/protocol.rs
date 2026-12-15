@@ -306,8 +306,13 @@ pub fn read_frame_bounded<R: BufRead>(
         let available = match reader.fill_buf() {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                return Err(RsvuError::SqliteBusy);
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(RsvuError::Storage {
+                    category: "ipc_timeout",
+                    detail: "timed_out".to_owned(),
+                });
             }
             Err(e) => {
                 return Err(RsvuError::Storage {
@@ -382,4 +387,17 @@ pub fn write_frame_bounded<W: Write, T: Serialize>(
         category: "ipc_flush",
         detail: e.kind().to_string(),
     })
+}
+
+/// Returns `true` when `err` represents an IPC socket read/write/poll deadline timeout.
+#[must_use]
+pub fn is_ipc_timeout(err: &RsvuError) -> bool {
+    matches!(
+        err,
+        RsvuError::SqliteBusy
+            | RsvuError::Storage {
+                category: "ipc_timeout",
+                ..
+            }
+    )
 }

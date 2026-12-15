@@ -33,19 +33,26 @@ pub(crate) fn handle_mcp_request(
     let mut err_tag: Option<&'static str> = None;
 
     let raw = match method {
-        "initialize" => synthesize_jsonrpc_result_line(
-            id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "rsvu",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        ),
+        "initialize" => {
+            let mcp_ver = handler
+                .config
+                .test_mcp_protocol_version
+                .as_deref()
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            synthesize_jsonrpc_result_line(
+                id,
+                json!({
+                    "protocolVersion": mcp_ver,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "rsvu",
+                        "version": handler.config.server_version
+                    }
+                }),
+            )
+        }
         "ping" => synthesize_jsonrpc_result_line(id, json!({})),
         "tools/list" => synthesize_jsonrpc_result_line(id, tools_list_payload()),
         "tools/call" => {

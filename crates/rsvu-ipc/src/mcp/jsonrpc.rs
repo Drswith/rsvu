@@ -16,6 +16,10 @@ pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 pub const JSONRPC_CORE_DISCONNECTED: i64 = -32001;
 /// Application-defined JSON-RPC error code emitted for cancelled in-flight calls.
 pub const JSONRPC_REQUEST_CANCELLED: i64 = -32800;
+/// Application-defined JSON-RPC error code emitted on incompatible protocol/capability reconnect.
+pub const JSONRPC_PROTOCOL_INCOMPATIBLE: i64 = -32004;
+/// Application-defined JSON-RPC error code emitted while daemon is draining for upgrade.
+pub const JSONRPC_DAEMON_DRAINING: i64 = -32005;
 
 /// Lossless JSON-RPC request identifier preserving string vs signed vs unsigned number types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -258,6 +262,25 @@ pub fn synthesize_jsonrpc_error_line(id: &JsonRpcId, code: i64, message: &str) -
         "error": {
             "code": code,
             "message": message
+        }
+    });
+    encode_ndjson_fallback(&payload)
+}
+
+/// Synthesizes a single NDJSON JSON-RPC error response indicating fatal protocol or
+/// capability incompatibility requiring a client restart.
+pub fn synthesize_incompatible_error_line(id: &JsonRpcId, reason_tag: &str) -> Vec<u8> {
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id.to_value(),
+        "error": {
+            "code": JSONRPC_PROTOCOL_INCOMPATIBLE,
+            "message": "rsvu MCP session cannot resume cleanly; restart client",
+            "data": {
+                "reason": reason_tag,
+                "action": "restart_client",
+                "retryable": false
+            }
         }
     });
     encode_ndjson_fallback(&payload)

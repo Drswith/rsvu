@@ -43,7 +43,13 @@ impl HandlerState {
                 min_protocol,
                 max_protocol,
                 ..
-            } => handle_hello(min_protocol, max_protocol),
+            } => handle_hello(
+                &self.config.server_version,
+                self.config.min_protocol_version,
+                self.config.max_protocol_version,
+                min_protocol,
+                max_protocol,
+            ),
             IpcRequest::Ping => IpcResponse::Pong {
                 server_pid: std::process::id(),
                 events_received: self.metrics.events_received.load(Ordering::Relaxed),
@@ -121,8 +127,8 @@ impl HandlerState {
                     IpcResponse::Error(err)
                 } else {
                     IpcResponse::McpSessionAttached {
-                        server_version: env!("CARGO_PKG_VERSION").to_owned(),
-                        protocol_version: rsvu_ipc::IPC_PROTOCOL_VERSION,
+                        server_version: self.config.server_version.clone(),
+                        protocol_version: self.config.max_protocol_version,
                     }
                 }
             }

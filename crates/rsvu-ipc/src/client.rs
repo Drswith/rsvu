@@ -63,10 +63,24 @@ impl IpcClient {
 
     /// Performs the `Hello` protocol handshake and checks protocol compatibility.
     pub fn hello(&mut self) -> Result<(String, u32, u32), RsvuError> {
+        self.hello_with_config(
+            env!("CARGO_PKG_VERSION"),
+            MIN_COMPAT_PROTOCOL_VERSION,
+            IPC_PROTOCOL_VERSION,
+        )
+    }
+
+    /// Performs the `Hello` protocol handshake with explicit version and protocol bounds.
+    pub fn hello_with_config(
+        &mut self,
+        client_version: &str,
+        min_protocol: u32,
+        max_protocol: u32,
+    ) -> Result<(String, u32, u32), RsvuError> {
         match self.call(IpcRequest::Hello {
-            client_version: env!("CARGO_PKG_VERSION").to_owned(),
-            min_protocol: MIN_COMPAT_PROTOCOL_VERSION,
-            max_protocol: IPC_PROTOCOL_VERSION,
+            client_version: client_version.to_owned(),
+            min_protocol,
+            max_protocol,
         })? {
             IpcResponse::HelloAck {
                 server_version,
@@ -77,8 +91,15 @@ impl IpcClient {
                 code: IpcErrorCode::ProtocolMismatch,
                 message,
             }) => Err(RsvuError::ProtocolMismatch {
-                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                client_version: client_version.to_owned(),
                 server_version: message,
+            }),
+            IpcResponse::Error(IpcError {
+                code: IpcErrorCode::Draining,
+                ..
+            }) => Err(RsvuError::Storage {
+                category: "daemon_draining",
+                detail: "daemon_draining".to_owned(),
             }),
             other => Err(RsvuError::Storage {
                 category: "ipc_handshake",
@@ -123,7 +144,10 @@ impl IpcClient {
                 return Ok((resp.payload, req_id));
             }
             if Instant::now() >= deadline {
-                return Err(RsvuError::SqliteBusy);
+                return Err(RsvuError::Storage {
+                    category: "ipc_timeout",
+                    detail: "timed_out".to_owned(),
+                });
             }
         }
     }
@@ -139,16 +163,29 @@ impl IpcClient {
 
     /// Performs `Hello` + `AttachMcpSession { ctx }` handshake on `self`, returning the raw
     /// underlying `UnixStream` plus any trailing bytes already buffered by [`BufReader`].
-    pub fn into_mcp_stream(
+    pub fn into_mcp_stream(self, ctx: RequestContext) -> Result<(UnixStream, Vec<u8>), RsvuError> {
+        self.into_mcp_stream_with_hello(
+            ctx,
+            env!("CARGO_PKG_VERSION"),
+            MIN_COMPAT_PROTOCOL_VERSION,
+            IPC_PROTOCOL_VERSION,
+        )
+    }
+
+    /// Performs configurable `Hello` + `AttachMcpSession { ctx }` handshake on `self`.
+    pub fn into_mcp_stream_with_hello(
         mut self,
         ctx: RequestContext,
+        client_version: &str,
+        min_protocol: u32,
+        max_protocol: u32,
     ) -> Result<(UnixStream, Vec<u8>), RsvuError> {
         ctx.validate()
             .map_err(|err| RsvuError::InvalidDomainValue {
                 field: "request_context",
                 reason: err.message,
             })?;
-        let _ = self.hello()?;
+        let _ = self.hello_with_config(client_version, min_protocol, max_protocol)?;
         match self.call(IpcRequest::AttachMcpSession { ctx })? {
             IpcResponse::McpSessionAttached { .. } => {}
             IpcResponse::Error(IpcError {
@@ -156,8 +193,17 @@ impl IpcClient {
                 message,
             }) => {
                 return Err(RsvuError::ProtocolMismatch {
-                    client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    client_version: client_version.to_owned(),
                     server_version: message,
+                });
+            }
+            IpcResponse::Error(IpcError {
+                code: IpcErrorCode::Draining,
+                ..
+            }) => {
+                return Err(RsvuError::Storage {
+                    category: "daemon_draining",
+                    detail: "daemon_draining".to_owned(),
                 });
             }
             IpcResponse::Error(err) => {

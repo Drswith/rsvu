@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
-use rsvu_ipc::{DEFAULT_MAX_RESPONSE_BYTES, RuntimePaths};
+use rsvu_ipc::{
+    DEFAULT_MAX_RESPONSE_BYTES, IPC_PROTOCOL_VERSION, MIN_COMPAT_PROTOCOL_VERSION, RuntimePaths,
+};
 
 /// Directory watched by FSEvents and reconciled by the daemon writer queue.
 #[derive(Debug, Clone)]
@@ -48,6 +50,16 @@ pub struct DaemonConfig {
     pub read_timeout_ms: u64,
     /// Optional recursive SQLite query step limit activated only when query matches test hook marker.
     pub test_slow_query_steps: Option<u64>,
+    /// Binary semantic version advertised during `Hello` / `AttachMcpSession`.
+    pub server_version: String,
+    /// Minimum internal IPC protocol version accepted by this daemon.
+    pub min_protocol_version: u32,
+    /// Maximum internal IPC protocol version advertised by this daemon.
+    pub max_protocol_version: u32,
+    /// Optional sleep duration (ms) before dropping `daemon.lock` during shutdown (test hook).
+    pub test_block_drain_ms: Option<u64>,
+    /// Optional MCP `protocolVersion` override returned in `initialize` (test hook).
+    pub test_mcp_protocol_version: Option<String>,
     /// Echo sanitized log records to stderr.
     pub log_to_stderr: bool,
 }
@@ -70,6 +82,11 @@ impl DaemonConfig {
             allow_cross_project_queries: false,
             read_timeout_ms: 5_000,
             test_slow_query_steps: None,
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            min_protocol_version: MIN_COMPAT_PROTOCOL_VERSION,
+            max_protocol_version: IPC_PROTOCOL_VERSION,
+            test_block_drain_ms: None,
+            test_mcp_protocol_version: None,
             log_to_stderr: false,
         }
     }

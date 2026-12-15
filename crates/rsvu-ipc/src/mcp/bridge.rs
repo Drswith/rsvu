@@ -3,11 +3,13 @@
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fd::{AsFd, BorrowedFd};
 use std::io;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
 
 use super::queues::{BridgeSummary, ForwarderConfig};
+use super::session::{CoreReconnector, ReconnectOutcome};
 use super::state::McpForwarderState;
 use super::stderr_diag::{NonBlockingFdGuard, duration_to_timespec, write_diag_nonblocking_safe};
 
@@ -27,10 +29,81 @@ pub fn run_poll_bridge<I: AsFd, O: AsFd, S: AsFd>(
     initial_core_bytes: &[u8],
     config: ForwarderConfig,
 ) -> Result<BridgeSummary, RsvuError> {
-    let stdin_b = stdin_fd.as_fd();
-    let stdout_b = stdout_fd.as_fd();
     let core_b = core_stream.as_fd();
+    let _core_nb = NonBlockingFdGuard::enable(core_b).map_err(|e| RsvuError::Storage {
+        category: "mcp_nonblock_core",
+        detail: e.kind().to_string(),
+    })?;
+    let mut core_handle = CoreHandle::Borrowed {
+        fd: core_b,
+        _guard: _core_nb,
+    };
+    run_poll_loop_core(
+        stdin_fd.as_fd(),
+        stdout_fd.as_fd(),
+        stderr_fd,
+        &mut core_handle,
+        initial_core_bytes,
+        config,
+        None,
+    )
+}
 
+/// Runs the full-duplex `poll(2)` loop with on-demand version-verified reconnection & MCP
+/// session restoration whenever a new host request arrives after a core disconnect.
+pub fn run_poll_bridge_with_reconnect<I: AsFd, O: AsFd>(
+    stdin_fd: &I,
+    stdout_fd: &O,
+    stderr_fd: Option<BorrowedFd<'_>>,
+    core_stream: UnixStream,
+    initial_core_bytes: &[u8],
+    config: ForwarderConfig,
+    reconnector: &mut dyn CoreReconnector,
+) -> Result<BridgeSummary, RsvuError> {
+    core_stream
+        .set_nonblocking(true)
+        .map_err(|e| RsvuError::Storage {
+            category: "mcp_nonblock_core",
+            detail: e.kind().to_string(),
+        })?;
+    let mut core_handle = CoreHandle::Owned(core_stream);
+    run_poll_loop_core(
+        stdin_fd.as_fd(),
+        stdout_fd.as_fd(),
+        stderr_fd,
+        &mut core_handle,
+        initial_core_bytes,
+        config,
+        Some(reconnector),
+    )
+}
+
+enum CoreHandle<'a> {
+    Borrowed {
+        fd: BorrowedFd<'a>,
+        _guard: NonBlockingFdGuard<'a>,
+    },
+    Owned(UnixStream),
+}
+
+impl CoreHandle<'_> {
+    fn as_borrowed(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Borrowed { fd, .. } => *fd,
+            Self::Owned(s) => s.as_fd(),
+        }
+    }
+}
+
+fn run_poll_loop_core(
+    stdin_b: BorrowedFd<'_>,
+    stdout_b: BorrowedFd<'_>,
+    stderr_fd: Option<BorrowedFd<'_>>,
+    core_handle: &mut CoreHandle<'_>,
+    initial_core_bytes: &[u8],
+    config: ForwarderConfig,
+    mut reconnector: Option<&mut dyn CoreReconnector>,
+) -> Result<BridgeSummary, RsvuError> {
     let _stdin_nb = NonBlockingFdGuard::enable(stdin_b).map_err(|e| RsvuError::Storage {
         category: "mcp_nonblock_stdin",
         detail: e.kind().to_string(),
@@ -39,12 +112,11 @@ pub fn run_poll_bridge<I: AsFd, O: AsFd, S: AsFd>(
         category: "mcp_nonblock_stdout",
         detail: e.kind().to_string(),
     })?;
-    let _core_nb = NonBlockingFdGuard::enable(core_b).map_err(|e| RsvuError::Storage {
-        category: "mcp_nonblock_core",
-        detail: e.kind().to_string(),
-    })?;
 
     let mut state = McpForwarderState::new(config);
+    if reconnector.is_some() {
+        state.enable_reconnect();
+    }
     if !initial_core_bytes.is_empty() {
         state.on_core_bytes(initial_core_bytes);
     }
@@ -52,6 +124,40 @@ pub fn run_poll_bridge<I: AsFd, O: AsFd, S: AsFd>(
     let mut drain_deadline: Option<Instant> = None;
 
     while !state.is_finished() {
+        if state.has_deferred_reconnect_requests()
+            && let Some(ref mut recon) = reconnector
+        {
+            match recon.try_reconnect(&state.session_cache) {
+                ReconnectOutcome::Reconnected { stream, trailing } => {
+                    let _ = stream.set_nonblocking(true);
+                    *core_handle = CoreHandle::Owned(stream);
+                    state.on_core_reconnected();
+                    if !trailing.is_empty() {
+                        state.on_core_bytes(&trailing);
+                    }
+                    emit_diag_bytes(stderr_fd, b"rsvu mcp-stdio: event=core_reconnected\n");
+                }
+                ReconnectOutcome::TransientUnavailable => {
+                    let synth = state.fail_deferred_as_disconnected();
+                    emit_disconnect_diag(stderr_fd, synth);
+                }
+                ReconnectOutcome::FatalIncompatible(reason) => {
+                    state.fail_deferred_as_incompatible(reason);
+                    drain_host_out_bounded(&mut state, stdout_b, Duration::from_millis(500));
+                    let msg = format!(
+                        "rsvu mcp-stdio: event=fatal_incompatible reason={} action=restart_client\n",
+                        reason.as_tag()
+                    );
+                    emit_diag_bytes(stderr_fd, msg.as_bytes());
+                    return Err(RsvuError::ProtocolMismatch {
+                        client_version: "current".to_owned(),
+                        server_version: reason.as_tag().to_owned(),
+                    });
+                }
+            }
+        }
+
+        let core_b = core_handle.as_borrowed();
         flush_queues(&mut state, stdout_b, core_b, stderr_fd);
         if state.is_finished() {
             break;
@@ -266,13 +372,40 @@ fn flush_host_out(state: &mut McpForwarderState, stdout_b: BorrowedFd<'_>) {
     }
 }
 
+fn drain_host_out_bounded(
+    state: &mut McpForwarderState,
+    stdout_b: BorrowedFd<'_>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while !state.host_out.is_empty() && !state.is_finished() {
+        flush_host_out(state, stdout_b);
+        if state.host_out.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .min(DRAIN_POLL_SLICE);
+        let ts = duration_to_timespec(rem);
+        let mut pfd = [PollFd::new(&stdout_b, PollFlags::OUT)];
+        match poll(&mut pfd, Some(&ts)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn emit_disconnect_diag(stderr_fd: Option<BorrowedFd<'_>>, synthesized: usize) {
+    let line =
+        format!("rsvu mcp-stdio: event=core_disconnected synthesized_errors={synthesized}\n");
+    emit_diag_bytes(stderr_fd, line.as_bytes());
+}
+
+fn emit_diag_bytes(stderr_fd: Option<BorrowedFd<'_>>, line: &[u8]) {
     let Some(fd) = stderr_fd else {
         return;
     };
-    let line =
-        format!("rsvu mcp-stdio: event=core_disconnected synthesized_errors={synthesized}\n");
-    let _ = write_diag_nonblocking_safe(fd, line.as_bytes(), DIAG_WRITE_TIMEOUT);
+    let _ = write_diag_nonblocking_safe(fd, line, DIAG_WRITE_TIMEOUT);
 }
 
 #[allow(unreachable_patterns)]
