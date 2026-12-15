@@ -14,8 +14,8 @@ pub mod schema;
 
 pub use budget::{MemoryBudget, SelfCheckReport};
 pub use ingest_store::{
-    commit_source_batch, load_source_cursor, load_source_resume_state, purge_source_rows_except,
-    verify_fts_integrity,
+    apply_source_batch_in_tx, commit_source_batch, load_source_cursor, load_source_resume_state,
+    purge_source_rows_except, verify_fts_integrity,
 };
 pub use ingest_types::{
     ActionExitUpdate, IngestCommitReport, PersistedIngestState, PersistedSessionState, SourceBatch,

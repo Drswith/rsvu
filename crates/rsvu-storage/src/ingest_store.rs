@@ -109,26 +109,23 @@ pub fn load_source_resume_state(
     }))
 }
 
-/// Atomically commits an incremental append or full-file reconciliation batch in one transaction.
+/// Applies message, FTS5, action, and cursor updates inside a caller-managed `Transaction`.
 ///
-/// Only `(repo_id, worktree_id)` scopes whose persisted messages or actions visibly changed
-/// receive a `worktree_versions.local_version` increment.
-pub fn commit_source_batch(
-    conn: &mut Connection,
+/// When `defer_version_bump` is `true`, the caller commits `worktree_versions` bumps once at the
+/// end of a combined ingest and experience-merge transaction.
+pub fn apply_source_batch_in_tx(
+    tx: &Transaction<'_>,
     host: &str,
     source_id: &SourceId,
     batch: &SourceBatch<'_>,
-) -> Result<IngestCommitReport, RsvuError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_sql_err)?;
-
+    defer_version_bump: bool,
+) -> Result<(IngestCommitReport, BTreeSet<(String, String)>), RsvuError> {
     let mut report = IngestCommitReport::default();
     let mut mutated_scopes: BTreeSet<(String, String)> = BTreeSet::new();
 
     if batch.reconcile_full_source {
         report.messages_deleted = purge_stale_rows_from_staged(
-            &tx,
+            tx,
             host,
             source_id,
             batch.sessions,
@@ -140,7 +137,7 @@ pub fn commit_source_batch(
 
     for sess in batch.sessions {
         upsert_session(
-            &tx,
+            tx,
             host,
             source_id,
             &sess.session_id,
@@ -152,7 +149,7 @@ pub fn commit_source_batch(
     }
 
     for msg in batch.messages {
-        let res = upsert_single_message(&tx, host, source_id, msg)?;
+        let res = upsert_single_message(tx, host, source_id, msg)?;
         if res.changed {
             report.messages_upserted += 1;
             if let Some(old_scope) = res.old_scope {
@@ -168,7 +165,7 @@ pub fn commit_source_batch(
     }
 
     for act in batch.actions {
-        let res = upsert_single_action(&tx, host, source_id, act)?;
+        let res = upsert_single_action(tx, host, source_id, act)?;
         if res.changed {
             report.actions_upserted += 1;
             if let Some(old_scope) = res.old_scope {
@@ -182,15 +179,34 @@ pub fn commit_source_batch(
     }
 
     for upd in batch.action_exit_updates {
-        if let Some((repo_id, wt_id)) = apply_action_exit_update(&tx, host, source_id, upd)? {
+        if let Some((repo_id, wt_id)) = apply_action_exit_update(tx, host, source_id, upd)? {
             report.actions_upserted += 1;
             mutated_scopes.insert((repo_id, wt_id));
         }
     }
 
-    report.scopes_version_bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
-    write_source_progress(&tx, host, source_id, batch.new_cursor, batch.now_unix)?;
+    if !defer_version_bump {
+        report.scopes_version_bumped = bump_mutated_scopes(tx, &mutated_scopes)?;
+    }
+    write_source_progress(tx, host, source_id, batch.new_cursor, batch.now_unix)?;
 
+    Ok((report, mutated_scopes))
+}
+
+/// Atomically commits an incremental append or full-file reconciliation batch in one transaction.
+///
+/// Only `(repo_id, worktree_id)` scopes whose persisted messages or actions visibly changed
+/// receive a `worktree_versions.local_version` increment.
+pub fn commit_source_batch(
+    conn: &mut Connection,
+    host: &str,
+    source_id: &SourceId,
+    batch: &SourceBatch<'_>,
+) -> Result<IngestCommitReport, RsvuError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    let (report, _) = apply_source_batch_in_tx(&tx, host, source_id, batch, false)?;
     tx.commit().map_err(map_sql_err)?;
     Ok(report)
 }

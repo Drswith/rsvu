@@ -250,3 +250,103 @@ fn relative_cwd_and_non_utf8_hook_args_behave_safely() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+#[test]
+fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missing_db()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+    let repo = tmp.path().join("cli-repo");
+    fs::create_dir_all(repo.join(".git"))?;
+
+    // Missing DB on `hook-prompt` must exit 0 with empty stdout and NEVER create a database file.
+    let missing_db = tmp.path().join("never-create.db");
+    let audit_missing = tmp.path().join("audit-missing.json");
+    let hook_missing = Command::new(bin)
+        .args(["hook-prompt", "--db"])
+        .arg(&missing_db)
+        .arg("--cwd")
+        .arg(&repo)
+        .args(["--prompt", "check rule", "--audit-json"])
+        .arg(&audit_missing)
+        .output()?;
+    assert!(hook_missing.status.success());
+    assert!(hook_missing.stdout.is_empty());
+    assert!(!missing_db.exists());
+    let missing_json: serde_json::Value = serde_json::from_slice(&fs::read(&audit_missing)?)?;
+    assert_eq!(missing_json["degraded_reason"], "db_not_initialized");
+
+    let db_path = tmp.path().join("e2e.db");
+    let jsonl = tmp.path().join("sess.jsonl");
+    let lines = [
+        serde_json::json!({
+            "timestamp": "2026-12-10T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "session_id": "s-cli", "cwd": repo.to_string_lossy() }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-10T10:00:05Z",
+            "role": "user",
+            "id": "m-1",
+            "content": "拍板确认：以后订单资格统一以后端返回为准 packages/order/src/qual.rs"
+        }),
+    ];
+    fs::write(
+        &jsonl,
+        lines
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )?;
+
+    let ingest_out = Command::new(bin)
+        .args(["ingest-codex", "--db"])
+        .arg(&db_path)
+        .arg("--file")
+        .arg(&jsonl)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert!(
+        ingest_out.status.success(),
+        "ingest-codex failed: {}",
+        String::from_utf8_lossy(&ingest_out.stderr)
+    );
+    let ingest_json: serde_json::Value = serde_json::from_slice(&ingest_out.stdout)?;
+    assert_eq!(ingest_json["messages_upserted"], 1);
+    assert_eq!(ingest_json["windows"][0]["candidates_inserted"], 1);
+
+    let q_out = Command::new(bin)
+        .args(["query-project", "--db"])
+        .arg(&db_path)
+        .arg("--cwd")
+        .arg(&repo)
+        .args(["--prompt", "修改订单资格校验 qual.rs", "--mode", "hook"])
+        .output()?;
+    assert!(q_out.status.success());
+    let q_json: serde_json::Value = serde_json::from_slice(&q_out.stdout)?;
+    assert_eq!(q_json["items"].as_array().map(Vec::len), Some(1));
+
+    let audit_ok = tmp.path().join("audit-ok.json");
+    let hook_ok = Command::new(bin)
+        .args(["hook-prompt", "--db"])
+        .arg(&db_path)
+        .arg("--cwd")
+        .arg(&repo)
+        .args([
+            "--prompt",
+            "修改订单资格校验 packages/order/src/qual.rs",
+            "--audit-json",
+        ])
+        .arg(&audit_ok)
+        .output()?;
+    assert!(hook_ok.status.success());
+    let hook_stdout = String::from_utf8(hook_ok.stdout)?;
+    assert!(hook_stdout.contains("CONFIRMED RULE"));
+    assert!(hook_stdout.contains("后端返回为准"));
+    let audit_json: serde_json::Value = serde_json::from_slice(&fs::read(&audit_ok)?)?;
+    assert!(audit_json["degraded_reason"].is_null());
+    Ok(())
+}
