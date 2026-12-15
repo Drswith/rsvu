@@ -81,6 +81,7 @@ pub(crate) const fn error_tag(code: IpcErrorCode) -> &'static str {
         IpcErrorCode::Cancelled => "cancelled",
         IpcErrorCode::Busy => "busy",
         IpcErrorCode::InvalidRequest => "invalid_request",
+        IpcErrorCode::NotFound => "not_found",
         IpcErrorCode::Internal => "internal",
     }
 }
@@ -102,6 +103,14 @@ pub(crate) fn map_rsvu_error(err: RsvuError) -> IpcError {
         RsvuError::InvalidDomainValue { field, .. } => IpcError {
             code: IpcErrorCode::InvalidRequest,
             message: format!("invalid domain field '{field}'"),
+        },
+        RsvuError::UnauthorizedCrossProject { .. } => IpcError {
+            code: IpcErrorCode::UnauthorizedCrossProject,
+            message: "cross-project access denied without explicit authorization".to_owned(),
+        },
+        RsvuError::NotFound { resource } => IpcError {
+            code: IpcErrorCode::NotFound,
+            message: format!("requested {resource} was not found"),
         },
         RsvuError::ProtocolMismatch { .. } => IpcError {
             code: IpcErrorCode::ProtocolMismatch,

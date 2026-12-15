@@ -14,7 +14,8 @@ pub use types::{
     SessionId, SourceId, TopicKey, TurnSeq, WorktreeId,
 };
 
-pub(crate) fn sha256_parts(parts: &[&[u8]]) -> String {
+/// Computes a lowercase hex SHA-256 digest over concatenated byte slices.
+pub fn sha256_parts(parts: &[&[u8]]) -> String {
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut hasher = Sha256::new();
     for part in parts {

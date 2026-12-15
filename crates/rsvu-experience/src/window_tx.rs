@@ -1,6 +1,6 @@
 //! Prefix-freeze sliding-window recomputation and single-transaction atomic commit (`DRS-199`).
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeSet;
 
 use rsvu_core::{
@@ -197,6 +197,33 @@ pub fn recompute_session_experience_in_tx(
     budget: WindowBudget,
     rule_version: RuleVersion,
 ) -> Result<WindowExtractReport, RsvuError> {
+    recompute_session_experience_on_conn(
+        tx,
+        host,
+        source_id,
+        session_id,
+        repo_id,
+        worktree_id,
+        appended_min_seq,
+        mode,
+        budget,
+        rule_version,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recompute_session_experience_on_conn(
+    tx: &Connection,
+    host: &str,
+    source_id: &SourceId,
+    session_id: &SessionId,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
+    appended_min_seq: TurnSeq,
+    mode: IngestExtractMode,
+    budget: WindowBudget,
+    rule_version: RuleVersion,
+) -> Result<WindowExtractReport, RsvuError> {
     let raw_max_opt: Option<i64> = tx
         .query_row(
             "SELECT MAX(seq) FROM (
@@ -290,7 +317,7 @@ pub fn recompute_session_experience_in_tx(
 /// context) and merges affected `TopicKey` decisions inside a single caller transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recompute_session_segment_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,

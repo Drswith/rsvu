@@ -1,6 +1,6 @@
 //! Scoped SQLite readers, orphan reconcilers, and version-bump helpers for sliding-window transactions.
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rsvu_core::{
@@ -13,7 +13,7 @@ use crate::topic_merge::{map_tx_err, reconcile_affected_topics_in_tx};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_window_start_seq(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,
@@ -91,7 +91,7 @@ pub(crate) fn compute_window_start_seq(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_window_turns(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,
@@ -233,7 +233,7 @@ pub(crate) fn load_window_turns(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tail_topics(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,
@@ -275,7 +275,7 @@ pub(crate) fn collect_tail_topics(
 }
 
 pub(crate) fn collect_source_candidate_topics(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
 ) -> Result<Vec<(String, String, Option<String>)>, RsvuError> {
@@ -294,7 +294,7 @@ pub(crate) fn collect_source_candidate_topics(
 }
 
 pub(crate) fn collect_source_sessions(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
 ) -> Result<Vec<(RepoId, WorktreeId, SessionId)>, RsvuError> {
@@ -326,7 +326,7 @@ pub(crate) fn collect_source_sessions(
 }
 
 pub(crate) fn reconcile_orphaned_topics_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     pre_topics: &[(String, String, Option<String>)],
     shared_bumped: &mut BTreeSet<String>,
     local_bumped: &mut BTreeSet<(String, String)>,
@@ -400,7 +400,7 @@ pub(crate) fn record_version_bumps(
 }
 
 pub(crate) fn apply_version_bumps_in_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     shared_bumped: &BTreeSet<String>,
     local_bumped: &BTreeSet<(String, String)>,
 ) -> Result<(), RsvuError> {

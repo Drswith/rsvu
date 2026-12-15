@@ -15,8 +15,13 @@ use rsvu_ipc::{IpcError, IpcErrorCode, IpcResponse, RequestContext, SearchScopeM
 
 use crate::config::SanitizedLogRecord;
 use crate::handler::HandlerState;
+use crate::handler_evidence::ReadEvidenceArgs;
 use crate::handler_helpers::error_tag;
 use crate::inflight::InFlightEntry;
+use crate::mcp_schemas::{
+    parse_optional_bool, parse_optional_usize_range, parse_query_mode, parse_read_evidence_args,
+    parse_scope_mode, tools_list_payload,
+};
 
 const JSONRPC_PAYLOAD_TOO_LARGE: i64 = -32002;
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -161,12 +166,117 @@ fn handle_tools_call(
                         );
                     }
                 };
+            let scope_mode = match parse_scope_mode(&args) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                        Some("invalid_params"),
+                    );
+                }
+            };
             let resp = handler.handle_search(
                 ctx.clone(),
                 query.to_owned(),
                 limit,
                 include_global_rules,
-                SearchScopeMode::CurrentProject,
+                scope_mode,
+                entry,
+            );
+            map_ipc_to_mcp_tool(id, resp)
+        }
+        "rsvu_project_context" => {
+            let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
+                return (
+                    synthesize_jsonrpc_error_line(
+                        id,
+                        JSONRPC_INVALID_PARAMS,
+                        "rsvu_project_context requires string arguments.prompt",
+                    ),
+                    Some("invalid_params"),
+                );
+            };
+            let qm = match parse_query_mode(&args) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                        Some("invalid_params"),
+                    );
+                }
+            };
+            let max_items = match parse_optional_usize_range(&args, "max_items", 1, 20, 5) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                        Some("invalid_params"),
+                    );
+                }
+            };
+            let max_context_chars =
+                match parse_optional_usize_range(&args, "max_context_chars", 64, 16_000, 2000) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return (
+                            synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                            Some("invalid_params"),
+                        );
+                    }
+                };
+            let include_global_rules =
+                match parse_optional_bool(&args, "include_global_rules", true) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return (
+                            synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                            Some("invalid_params"),
+                        );
+                    }
+                };
+            let scope_mode = match parse_scope_mode(&args) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                        Some("invalid_params"),
+                    );
+                }
+            };
+            let resp = handler.handle_query(
+                ctx.clone(),
+                prompt.to_owned(),
+                qm,
+                max_items,
+                max_context_chars,
+                include_global_rules,
+                scope_mode,
+                entry,
+            );
+            map_ipc_to_mcp_tool(id, resp)
+        }
+        "rsvu_read_evidence" => {
+            let parsed = match parse_read_evidence_args(&args) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                        Some("invalid_params"),
+                    );
+                }
+            };
+            let resp = handler.handle_read_evidence(
+                ReadEvidenceArgs {
+                    ctx: ctx.clone(),
+                    host: parsed.host,
+                    source_id: parsed.source_id,
+                    session_id: parsed.session_id,
+                    evidence_offset: parsed.evidence_offset,
+                    context_before: parsed.context_before,
+                    context_after: parsed.context_after,
+                    max_chars: parsed.max_chars,
+                    allow_cross_project: parsed.allow_cross_project,
+                },
                 entry,
             );
             map_ipc_to_mcp_tool(id, resp)
@@ -230,43 +340,11 @@ fn handle_tools_call(
     }
 }
 
-fn parse_optional_usize_range(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-    min: usize,
-    max: usize,
-    default: usize,
-) -> Result<usize, &'static str> {
-    let Some(val) = args.get(key) else {
-        return Ok(default);
-    };
-    let Some(num) = val.as_u64() else {
-        return Err("tool parameter must be a non-negative integer within schema range");
-    };
-    let Ok(parsed) = usize::try_from(num) else {
-        return Err("tool parameter integer out of range");
-    };
-    if parsed < min || parsed > max {
-        return Err("tool parameter integer outside advertised schema bounds");
-    }
-    Ok(parsed)
-}
-
-fn parse_optional_bool(
-    args: &serde_json::Map<String, Value>,
-    key: &str,
-    default: bool,
-) -> Result<bool, &'static str> {
-    let Some(val) = args.get(key) else {
-        return Ok(default);
-    };
-    val.as_bool()
-        .ok_or("tool boolean parameter must be true or false")
-}
-
 fn map_ipc_to_mcp_tool(id: &JsonRpcId, resp: IpcResponse) -> (Vec<u8>, Option<&'static str>) {
     match resp {
-        IpcResponse::Search { data, .. } | IpcResponse::HookPrompt { data, .. } => {
+        IpcResponse::Search { data, .. }
+        | IpcResponse::HookPrompt { data, .. }
+        | IpcResponse::Evidence { data } => {
             let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
             let result = json!({
                 "content": [{ "type": "text", "text": text }],
@@ -286,6 +364,10 @@ fn map_ipc_to_mcp_tool(id: &JsonRpcId, resp: IpcResponse) -> (Vec<u8>, Option<&'
             let tag = error_tag(err.code);
             let result = json!({
                 "content": [{ "type": "text", "text": err.message }],
+                "structuredContent": {
+                    "error_code": tag,
+                    "message": err.message
+                },
                 "isError": true
             });
             (synthesize_jsonrpc_result_line(id, result), Some(tag))
@@ -299,38 +381,4 @@ fn map_ipc_to_mcp_tool(id: &JsonRpcId, resp: IpcResponse) -> (Vec<u8>, Option<&'
             Some("internal"),
         ),
     }
-}
-
-fn tools_list_payload() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "rsvu_search",
-                "description": "Search project-scoped rsvu engineering experience and historical decisions.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
-                        "include_global_rules": { "type": "boolean" }
-                    },
-                    "required": ["query"]
-                }
-            },
-            {
-                "name": "rsvu_hook_prompt",
-                "description": "Evaluate project-scoped prompt recall rules within bounded context length.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "prompt": { "type": "string" },
-                        "max_items": { "type": "integer", "minimum": 1, "maximum": 20 },
-                        "max_context_chars": { "type": "integer", "minimum": 64, "maximum": 16000 },
-                        "include_global_rules": { "type": "boolean" }
-                    },
-                    "required": ["prompt"]
-                }
-            }
-        ]
-    })
 }

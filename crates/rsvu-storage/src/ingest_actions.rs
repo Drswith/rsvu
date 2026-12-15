@@ -1,6 +1,6 @@
 //! Action UPSERT and cross-batch exit-code backfill helpers for `ingest_store`.
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use rsvu_core::{RsvuError, SourceId};
 
@@ -25,7 +25,7 @@ pub(crate) struct ActionMutation {
 }
 
 pub(crate) fn upsert_single_action(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     host: &str,
     source_id: &SourceId,
     act: &StagedAction,

@@ -11,6 +11,7 @@ use rsvu_experience::{AuditSnapshot, ProjectExperienceEngine, ProjectQueryReques
 use rsvu_ingest::evaluate_frozen_v1_corpus;
 use rsvu_storage::{SelfCheckReport, open_readonly_query_connection};
 
+use crate::cursor_cmds::{run_ingest_cursor, run_read_evidence_db, run_read_evidence_ipc};
 use crate::nomem_probe::verify_real_c_allocator_nomem_rollback;
 use crate::query_cmds::{
     has_flag, open_default_pool, parse_path_flag, parse_str_flag, parse_usize_flag,
@@ -183,6 +184,9 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
     if subcmd == "query-project" && (has_ipc_flag || maybe_db.is_none()) {
         return crate::ipc_cmds::run_query_project_ipc(flags);
     }
+    if subcmd == "read-evidence" && (has_ipc_flag || maybe_db.is_none()) {
+        return run_read_evidence_ipc(flags);
+    }
 
     let db_path = maybe_db.ok_or_else(|| RsvuError::InvalidDomainValue {
         field: "--db",
@@ -214,8 +218,10 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
             })
         }
         "ingest-codex" => run_ingest_codex(&db_path, flags),
+        "ingest-cursor" => run_ingest_cursor(&db_path, flags),
         "query-project" => run_query_project(&db_path, flags),
         "search" => run_search(&db_path, flags),
+        "read-evidence" => run_read_evidence_db(&db_path, flags),
         "forget-session" => run_forget_session(&db_path, flags),
         other => Err(RsvuError::InvalidDomainValue {
             field: "subcommand",

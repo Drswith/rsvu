@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod cursor_cmds;
+mod cursor_hook;
 mod daemon_cmd;
 mod ipc_cmds;
 mod mcp_cmd;
@@ -18,7 +20,7 @@ fn main() -> ExitCode {
     let Some(first) = args.first() else {
         let _ = writeln!(
             io::stderr(),
-            "usage: rsvu <init-db|self-check|bench-fts|ingest-codex|query-project|search|forget-session|hook-prompt|daemon|mcp-stdio> [options]"
+            "usage: rsvu <init-db|self-check|bench-fts|ingest-codex|ingest-cursor|query-project|search|read-evidence|forget-session|hook-prompt|hook-cursor|daemon|mcp-stdio> [options]"
         );
         return ExitCode::from(2);
     };
@@ -34,6 +36,10 @@ fn main() -> ExitCode {
 
     if subcmd == "hook-prompt" {
         return commands::run_hook_prompt(&args[1..]);
+    }
+
+    if subcmd == "hook-cursor" {
+        return cursor_hook::run_hook_cursor(&args[1..]);
     }
 
     if subcmd == "daemon" {

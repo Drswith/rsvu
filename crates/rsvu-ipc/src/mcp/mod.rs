@@ -1,6 +1,7 @@
 //! Zero-Tokio `poll(2)` MCP stdio forwarding state machine, session cache, and bridge loop.
 
 pub mod bridge;
+mod classify;
 pub mod jsonrpc;
 pub mod queues;
 pub mod session;

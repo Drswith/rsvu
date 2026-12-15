@@ -79,6 +79,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_turn
     ON messages (host, source_id, session_id, turn_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_scope
     ON messages (repo_id, worktree_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_evidence_offset
+    ON messages (host, source_id, session_id, byte_offset);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_messages USING fts5(
     redacted_content,
@@ -184,6 +186,13 @@ CREATE TABLE IF NOT EXISTS external_pk_state (
 
 CREATE INDEX IF NOT EXISTS idx_external_pk_gen
     ON external_pk_state (host, source_id, sync_gen, pk_kind, pk_int, pk_text);
+
+CREATE TABLE IF NOT EXISTS cursor_pending_composers (
+    host        TEXT NOT NULL,
+    source_id   TEXT NOT NULL,
+    composer_id TEXT NOT NULL,
+    PRIMARY KEY (host, source_id, composer_id)
+);
 ";
 
 pub(crate) const SEED_GLOBAL_META_SQL: &str = "

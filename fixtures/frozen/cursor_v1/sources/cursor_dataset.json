@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "source_id": "cursor-frozen-v1",
+  "phase1_composers": [
+    {
+      "key": "composerData:comp-a-main",
+      "value": {
+        "workspacePath": "__REPO_A_MAIN__/packages/pay",
+        "createdAt": 1765500000000,
+        "fullConversationHeadersOnly": [
+          { "bubbleId": "b-a1" },
+          { "bubbleId": "b-a2" },
+          { "bubbleId": "b-del" }
+        ]
+      }
+    },
+    {
+      "key": "composerData:comp-a-feat",
+      "value": {
+        "workspaceUri": "file://__REPO_A_FEAT__",
+        "createdAt": 1765500100000,
+        "fullConversationHeadersOnly": [
+          { "bubbleId": "b-af1" }
+        ]
+      }
+    },
+    {
+      "key": "composerData:comp-b-main",
+      "value": {
+        "workspacePath": "__REPO_B_MAIN__",
+        "createdAt": 1765500200000,
+        "fullConversationHeadersOnly": [
+          { "bubbleId": "b-b1" }
+        ]
+      }
+    },
+    {
+      "key": "composerData:comp-a-ssh",
+      "value": {
+        "workspacePath": "__REPO_A_SSH__",
+        "createdAt": 1765500300000,
+        "fullConversationHeadersOnly": [
+          { "bubbleId": "b-ssh1" }
+        ]
+      }
+    }
+  ],
+  "phase1_bubbles": [
+    {
+      "key": "bubbleId:comp-a-main:b-a1",
+      "value": {
+        "type": 1,
+        "text": "拍板确认：Cursor 结账接口必须校验 idempotency_key，编辑 packages/pay/idempotency.rs 并禁止使用 sk-live-CursorSecret9988776655",
+        "createdAt": 1765500010000,
+        "toolFormerData": {
+          "toolCallId": "tc-edit-1",
+          "name": "edit_file",
+          "params": { "target_file": "__REPO_A_MAIN__/packages/pay/idempotency.rs" },
+          "status": "completed"
+        }
+      }
+    },
+    {
+      "key": "bubbleId:comp-a-main:b-a2",
+      "value": {
+        "type": 2,
+        "text": "已跑测试并确认 packages/pay/idempotency.rs 通过；token Authorization: Bearer tok_cursor_secret_445566 不应保留",
+        "createdAt": 1765500020000,
+        "toolResults": [
+          {
+            "toolCallId": "tc-cmd-1",
+            "name": "run_terminal_cmd",
+            "rawArgs": "{\"command\":\"cargo test -p pay-core --locked\"}",
+            "exitCode": 0
+          }
+        ]
+      }
+    },
+    {
+      "key": "bubbleId:comp-a-main:b-del",
+      "value": {
+        "type": 1,
+        "text": "临时草稿 obsolete_cursor_draft_marker_v1 待删除",
+        "createdAt": 1765500030000
+      }
+    },
+    {
+      "key": "bubbleId:comp-a-feat:b-af1",
+      "value": {
+        "type": 1,
+        "text": "当前 feature 分支建议先保留 wt_feature_local_hint_token 调试开关，但尚未拍板",
+        "createdAt": 1765500110000
+      }
+    },
+    {
+      "key": "bubbleId:comp-b-main:b-b1",
+      "value": {
+        "type": 1,
+        "text": "拍板确认：B 仓库专有策略 forbidden_b_repo_isolation_token 使用单独连接池",
+        "createdAt": 1765500210000
+      }
+    },
+    {
+      "key": "bubbleId:comp-a-ssh:b-ssh1",
+      "value": {
+        "type": 1,
+        "text": "绝密私钥 ssh_excluded_canary_phrase 不能被入库",
+        "createdAt": 1765500310000
+      }
+    }
+  ],
+  "phase2_updates": [
+    {
+      "key": "bubbleId:comp-a-main:b-a2",
+      "value": {
+        "type": 2,
+        "text": "已更新验证记录 reconciled_update_marker_v2：packages/pay/idempotency.rs 通过全部校验",
+        "createdAt": 1765500025000,
+        "toolResults": [
+          {
+            "toolCallId": "tc-cmd-1",
+            "name": "run_terminal_cmd",
+            "rawArgs": "{\"command\":\"cargo test -p pay-core --locked\"}",
+            "exitCode": 0
+          }
+        ]
+      }
+    }
+  ],
+  "phase2_appends": [
+    {
+      "key": "bubbleId:comp-a-main:b-a4",
+      "value": {
+        "type": 1,
+        "text": "增量补充：新增 CursorLedgerGuard 幂等守卫并核对 packages/pay/ledger.rs",
+        "createdAt": 1765500040000
+      }
+    }
+  ],
+  "phase2_deletes": [
+    "bubbleId:comp-a-main:b-del"
+  ]
+}

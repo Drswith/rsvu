@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use rsvu_core::RsvuError;
 use serde_json::Value;
 
-use super::jsonrpc::{JsonRpcFrameKind, JsonRpcId, parse_jsonrpc_frame};
+use super::jsonrpc::{JsonRpcFrameKind, JsonRpcId, classify_jsonrpc_line, parse_jsonrpc_frame};
 use crate::client::IpcClient;
 use crate::protocol::{MAX_IPC_FRAME_BYTES, RequestContext};
 use crate::runtime_paths::RuntimePaths;
@@ -274,11 +274,13 @@ pub struct McpSessionCache {
 impl McpSessionCache {
     /// Inspects one valid `Host -> Core` NDJSON line for `initialize` / `notifications/initialized`.
     pub fn observe_host_frame(&mut self, line: &[u8]) {
-        let parsed = parse_jsonrpc_frame(line);
-        match parsed.kind {
-            JsonRpcFrameKind::Request { id, method } if method == "initialize" => {
-                self.pending_init_id = Some(id);
-                self.initialize_params = parsed.params.or_else(|| Some(serde_json::json!({})));
+        match classify_jsonrpc_line(line) {
+            JsonRpcFrameKind::Request { method, .. } if method == "initialize" => {
+                let parsed = parse_jsonrpc_frame(line);
+                if let JsonRpcFrameKind::Request { id, .. } = parsed.kind {
+                    self.pending_init_id = Some(id);
+                    self.initialize_params = parsed.params.or_else(|| Some(serde_json::json!({})));
+                }
             }
             JsonRpcFrameKind::Notification { method } if method == "notifications/initialized" => {
                 self.initialized_seen = true;

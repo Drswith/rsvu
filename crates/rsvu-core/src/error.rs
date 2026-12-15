@@ -90,6 +90,20 @@ pub enum RsvuError {
     #[error("operation cancelled")]
     Cancelled,
 
+    /// Cross-project recall or evidence read rejected without explicit authorization.
+    #[error("unauthorized cross-project access: {detail}")]
+    UnauthorizedCrossProject {
+        /// Sanitized authorization failure reason.
+        detail: String,
+    },
+
+    /// Requested domain resource or evidence record was not found.
+    #[error("requested {resource} was not found")]
+    NotFound {
+        /// Domain resource category (`"evidence"`, ...).
+        resource: &'static str,
+    },
+
     /// Internal synchronization lock was poisoned.
     #[error("internal synchronization lock poisoned")]
     LockPoisoned,
