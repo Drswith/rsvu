@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-15T20:57:44Z",
+  "machine": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "arch": "arm64"
+  },
+  "frozen_corpus_sha256": {
+    "pre": "053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd",
+    "post": "053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd",
+    "unchanged": true
+  },
+  "steady_17way_footprint": {
+    "instances": 17,
+    "daemon_instances": 1,
+    "idle_ticks": 12,
+    "steady_window_sec": 60,
+    "daemon_mib_p50": 5.625,
+    "daemon_mib_max": 5.625,
+    "forwarder_single_mib_max": 1.954,
+    "forwarder_single_bytes_max": 2048432,
+    "forwarders_sum_mib_max": 32.71,
+    "combined_footprint_mib_max": 38.335,
+    "combined_footprint_bytes_max": 40197464,
+    "daemon_idle_cpu_pct_mean": 0.0,
+    "forwarders_idle_cpu_pct_sum_mean": 0.0
+  },
+  "latency_under_17way_residency": {
+    "hook_hot_ipc": {
+      "runs": 20,
+      "wall_ms_p50": 8.212,
+      "wall_ms_p95": 8.951,
+      "wall_ms_max": 9.117,
+      "peak_footprint_mib_max": 1.969
+    },
+    "hook_cold_ipc": {
+      "runs": 20,
+      "wall_ms_p50": 9.055,
+      "wall_ms_p95": 9.576,
+      "wall_ms_max": 10.291,
+      "peak_footprint_mib_max": 1.985
+    },
+    "search_ipc": {
+      "runs": 20,
+      "wall_ms_p50": 8.991,
+      "wall_ms_p95": 9.591,
+      "wall_ms_max": 9.731,
+      "peak_footprint_mib_max": 2.047
+    }
+  },
+  "cross_project_isolation": {
+    "project_a_online_ingests": 20,
+    "project_b_queries": 20,
+    "project_b_cache_hits": 20,
+    "project_b_nonzero_reloads": 0,
+    "project_b_nonzero_scans": 0
+  },
+  "failopen_check": {
+    "degraded_reason": "daemon_unavailable",
+    "empty_stdout": true,
+    "wall_ms": 6.652,
+    "in_proc_us": 192
+  },
+  "gates": {
+    "minimum_sample_counts_met": true,
+    "single_daemon_under_17way": true,
+    "forwarder_single_footprint_le_2_mib": true,
+    "combined_footprint_lt_100_mib": true,
+    "hot_hook_p95_lt_30ms": true,
+    "cold_hook_p95_lt_150ms": true,
+    "search_p95_lt_80ms": true,
+    "project_b_zero_reloads_after_20x_project_a_writes": true,
+    "failopen_fast_degrade": true,
+    "release_test_matrix_passed": true,
+    "frozen_sha_unchanged": true
+  },
+  "all_gates_passed": true
+}
