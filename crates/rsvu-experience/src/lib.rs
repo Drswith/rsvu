@@ -10,6 +10,7 @@ pub mod model;
 pub mod privacy;
 pub mod query_cache;
 pub(crate) mod rank_format;
+pub mod search;
 pub mod topic_merge;
 pub(crate) mod topic_store;
 pub(crate) mod window_sql;
@@ -25,6 +26,10 @@ pub use model::{
 };
 pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
+pub use search::{
+    ScopedSearchRequest, ScopedSearchResponse, SearchHit, SearchHitKind, scoped_fts_search_sql,
+    search_project_with_conn,
+};
 pub use window_tx::{
     EXTRACTOR_RULE_VERSION, commit_ingest_and_experience_atomic, recompute_session_experience_in_tx,
 };

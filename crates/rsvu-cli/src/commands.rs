@@ -1,28 +1,21 @@
-//! Subcommand implementations for `rsvu` CLI, `hook-prompt`, and project query audit.
+//! Subcommand implementations for `rsvu` CLI (`init-db`, `self-check`, `bench-fts`, `hook-prompt`).
 
 use serde::Serialize;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rsvu_core::{
-    ProjectVersion, ResolvedScope, RsvuError, SessionId, SourceId, TurnSeq, resolve_scope,
-};
-use rsvu_experience::{
-    AuditSnapshot, IngestExtractMode, ProjectExperienceEngine, ProjectQueryRequest, QueryMode,
-    WindowBudget, ingest_codex_file_and_extract,
-};
-use rsvu_ingest::{
-    ExclusionPolicy, IngestOptions, Redactor, evaluate_frozen_v1_corpus, fts5_code_zh_callback,
-};
-use rsvu_storage::{
-    CustomTokenizer, MemoryBudget, SelfCheckReport, StoragePool, TokenizerKind,
-    open_readonly_query_connection,
-};
+use rsvu_core::{ProjectVersion, ResolvedScope, RsvuError, SessionId, resolve_scope};
+use rsvu_experience::{AuditSnapshot, ProjectExperienceEngine, ProjectQueryRequest, QueryMode};
+use rsvu_ingest::evaluate_frozen_v1_corpus;
+use rsvu_storage::{SelfCheckReport, open_readonly_query_connection};
 
 use crate::nomem_probe::verify_real_c_allocator_nomem_rollback;
+use crate::query_cmds::{
+    has_flag, open_default_pool, parse_path_flag, parse_str_flag, parse_usize_flag,
+    run_forget_session, run_ingest_codex, run_query_project, run_search, write_json_stdout,
+};
 
 #[derive(Debug, Serialize)]
 struct SelfCheckOutput {
@@ -205,188 +198,11 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
         }
         "ingest-codex" => run_ingest_codex(&db_path, flags),
         "query-project" => run_query_project(&db_path, flags),
+        "search" => run_search(&db_path, flags),
+        "forget-session" => run_forget_session(&db_path, flags),
         other => Err(RsvuError::InvalidDomainValue {
             field: "subcommand",
             reason: format!("unknown subcommand '{other}'"),
         }),
     }
-}
-
-fn run_ingest_codex(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
-    let jsonl_path =
-        parse_path_flag(flags, "--file").ok_or_else(|| RsvuError::InvalidDomainValue {
-            field: "--file",
-            reason: "missing required --file <JSONL> argument".to_owned(),
-        })?;
-    let cwd = parse_path_flag(flags, "--cwd").ok_or_else(|| RsvuError::InvalidDomainValue {
-        field: "--cwd",
-        reason: "missing required --cwd <DIR> argument".to_owned(),
-    })?;
-    let default_scope = resolve_scope(&cwd)?;
-    let abs_cwd = if cwd.is_absolute() {
-        cwd
-    } else {
-        return Err(RsvuError::InvalidDomainValue {
-            field: "--cwd",
-            reason: "--cwd must be an absolute path".to_owned(),
-        });
-    };
-
-    let source_raw = parse_str_flag(flags, "--source-id").unwrap_or_else(|| {
-        jsonl_path.file_name().map_or_else(
-            || "codex.jsonl".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        )
-    });
-    let source_id = SourceId::parse(&source_raw)?;
-
-    let mode = match parse_str_flag(flags, "--mode").as_deref() {
-        None | Some("online") => IngestExtractMode::OnlineAppend,
-        Some("offline") => IngestExtractMode::OfflineCatchup { segment_turns: 32 },
-        Some("rebuild") => IngestExtractMode::PrefixPenetratingRecompute {
-            from_turn: TurnSeq::new(0),
-        },
-        Some(other) => {
-            return Err(RsvuError::InvalidDomainValue {
-                field: "--mode",
-                reason: format!("unknown mode '{other}', expected online|offline|rebuild"),
-            });
-        }
-    };
-
-    let mut budget = WindowBudget::default();
-    if let Some(turns) = parse_usize_flag(flags, "--recent-turns") {
-        budget.recent_turns = u32::try_from(turns).map_err(|_| RsvuError::InvalidDomainValue {
-            field: "--recent-turns",
-            reason: "out of range".to_owned(),
-        })?;
-    }
-
-    let pool = open_default_pool(db_path)?;
-    let exclusion = ExclusionPolicy::with_standard_defaults();
-    let redactor = Redactor::new_default()?;
-    let now_unix = i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    )
-    .unwrap_or(0);
-    let opts = IngestOptions {
-        default_workdir: Some(abs_cwd),
-        ..IngestOptions::default()
-    };
-
-    let report = ingest_codex_file_and_extract(
-        &pool,
-        &jsonl_path,
-        &source_id,
-        &default_scope,
-        &exclusion,
-        &redactor,
-        now_unix,
-        &opts,
-        mode,
-        budget,
-    )?;
-    write_json_stdout(&report)
-}
-
-fn run_query_project(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
-    if !db_path.is_file() {
-        return Err(RsvuError::Storage {
-            category: "db_missing",
-            detail: format!("database does not exist at {}", db_path.display()),
-        });
-    }
-    let cwd = parse_path_flag(flags, "--cwd").ok_or_else(|| RsvuError::InvalidDomainValue {
-        field: "--cwd",
-        reason: "missing required --cwd <DIR> argument".to_owned(),
-    })?;
-    let host = parse_str_flag(flags, "--host")
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| RsvuError::InvalidDomainValue {
-            field: "--host",
-            reason: "missing required --host <HOST> argument".to_owned(),
-        })?;
-    let sess_raw =
-        parse_str_flag(flags, "--session").ok_or_else(|| RsvuError::InvalidDomainValue {
-            field: "--session",
-            reason: "missing required --session <ID> argument".to_owned(),
-        })?;
-    let session_id = SessionId::parse(&sess_raw)?;
-    let prompt = parse_str_flag(flags, "--prompt").unwrap_or_default();
-    let mode = match parse_str_flag(flags, "--mode").as_deref() {
-        None | Some("active") => QueryMode::ActiveQuery,
-        Some("hook") => QueryMode::HookPrompt,
-        Some(other) => {
-            return Err(RsvuError::InvalidDomainValue {
-                field: "--mode",
-                reason: format!("unknown mode '{other}', expected hook|active"),
-            });
-        }
-    };
-    let max_items = parse_usize_flag(flags, "--max-items").unwrap_or(5);
-    let max_context_chars = parse_usize_flag(flags, "--max-chars").unwrap_or(1200);
-    let include_global_rules = has_flag(flags, "--include-global");
-
-    let conn = open_readonly_query_connection(db_path, 4096, 500)?;
-    let engine = ProjectExperienceEngine::new();
-    let resp = engine.query_project_with_conn(
-        &conn,
-        &ProjectQueryRequest {
-            cwd,
-            host,
-            session_id,
-            prompt,
-            mode,
-            max_items,
-            max_context_chars,
-            include_global_rules,
-        },
-    )?;
-    write_json_stdout(&resp)
-}
-
-fn open_default_pool(db_path: &Path) -> Result<StoragePool, RsvuError> {
-    StoragePool::open_with_tokenizer(
-        db_path,
-        MemoryBudget::default(),
-        TokenizerKind::RsvuCodeZhV1,
-        Some(CustomTokenizer {
-            name: "rsvu_code_zh",
-            callback: fts5_code_zh_callback,
-        }),
-    )
-}
-
-fn parse_path_flag(args: &[OsString], flag: &str) -> Option<PathBuf> {
-    args.windows(2)
-        .find(|pair| pair[0].to_str() == Some(flag))
-        .map(|pair| PathBuf::from(&pair[1]))
-}
-
-fn parse_str_flag(args: &[OsString], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0].to_str() == Some(flag))
-        .and_then(|pair| pair[1].to_str().map(str::to_owned))
-}
-
-fn parse_usize_flag(args: &[OsString], flag: &str) -> Option<usize> {
-    parse_str_flag(args, flag).and_then(|s| s.parse::<usize>().ok())
-}
-
-fn has_flag(args: &[OsString], flag: &str) -> bool {
-    args.iter().any(|a| a.to_str() == Some(flag))
-}
-
-fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), RsvuError> {
-    let encoded = serde_json::to_string_pretty(value).map_err(|e| RsvuError::Storage {
-        category: "json_encode",
-        detail: e.to_string(),
-    })?;
-    let mut out = io::stdout().lock();
-    writeln!(out, "{encoded}").map_err(|e| RsvuError::Storage {
-        category: "stdout_write",
-        detail: e.kind().to_string(),
-    })
 }

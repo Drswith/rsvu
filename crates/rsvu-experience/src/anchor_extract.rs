@@ -10,7 +10,7 @@ pub fn extract_deterministic_topic_key(
     text: &str,
     actions: &[TurnActionInput],
 ) -> Option<TopicKey> {
-    for raw_tok in text.split(|c: char| {
+    let delimiters = |c: char| {
         c.is_whitespace()
             || matches!(
                 c,
@@ -28,15 +28,34 @@ pub fn extract_deterministic_topic_key(
                     | '、'
                     | '：'
             )
-    }) {
+    };
+    let clean_tok = |raw: &'static str| raw;
+    let _ = clean_tok;
+    for raw_tok in text.split(delimiters) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
             .trim_end_matches([',', '.', ';', ':', '：']);
         if let Some(k) = parse_prefixed_anchor(tok) {
             return Some(k);
         }
+    }
+    for raw_tok in text.split(delimiters) {
+        let tok = raw_tok
+            .trim_start_matches([',', ';'])
+            .trim_end_matches([',', '.', ';', ':', '：']);
         if looks_like_rel_file_path(tok)
             && let Ok(k) = TopicKey::new(AnchorKind::RelPath, tok)
+        {
+            return Some(k);
+        }
+        if looks_like_error_code(tok)
+            && let Ok(k) = TopicKey::new(AnchorKind::ErrorCode, tok)
+        {
+            return Some(k);
+        }
+        if tok.matches('_').count() >= 2
+            && is_code_symbol_identifier(tok)
+            && let Ok(k) = TopicKey::new(AnchorKind::Symbol, tok)
         {
             return Some(k);
         }
@@ -92,14 +111,28 @@ pub(crate) fn resolve_anaphor_topic_key(
     current_seq: rsvu_core::TurnSeq,
     current_text: &str,
     max_span: u32,
+    allow_qa_link: bool,
 ) -> Option<TopicKey> {
     let cur_lower = current_text.to_lowercase();
-    if !ANAPHOR_CUES.iter().any(|c| cur_lower.contains(c)) {
+    let has_anaphor = ANAPHOR_CUES.iter().any(|c| cur_lower.contains(c));
+    if !has_anaphor && !allow_qa_link {
         return None;
     }
+    let eff_span = if has_anaphor {
+        max_span
+    } else {
+        max_span.min(2)
+    };
     for prev in preceding_turns.iter().rev() {
-        if current_seq.as_u32().saturating_sub(prev.turn_seq.as_u32()) > max_span {
+        if current_seq.as_u32().saturating_sub(prev.turn_seq.as_u32()) > eff_span {
             break;
+        }
+        if !has_anaphor
+            && !(prev.role == "assistant"
+                || prev.redacted_content.trim_end().ends_with('？')
+                || prev.redacted_content.trim_end().ends_with('?'))
+        {
+            continue;
         }
         let Some(tk) = extract_deterministic_topic_key(&prev.redacted_content, &prev.actions)
         else {
@@ -108,6 +141,38 @@ pub(crate) fn resolve_anaphor_topic_key(
         let prev_lower = prev.redacted_content.to_lowercase();
         if shares_technical_cue(&cur_lower, &prev_lower) {
             return Some(tk);
+        }
+    }
+    None
+}
+
+/// Returns the first CamelCase symbol mentioned in an immediately related Q&A predecessor turn.
+pub(crate) fn find_related_qa_symbol(
+    preceding_turns: &[crate::analyzer::TurnInput],
+    current_seq: rsvu_core::TurnSeq,
+    current_text: &str,
+    max_span: u32,
+) -> Option<String> {
+    let cur_lower = current_text.to_lowercase();
+    for prev in preceding_turns.iter().rev() {
+        if current_seq.as_u32().saturating_sub(prev.turn_seq.as_u32()) > max_span.min(2) {
+            break;
+        }
+        let prev_lower = prev.redacted_content.to_lowercase();
+        if !shares_technical_cue(&cur_lower, &prev_lower) {
+            continue;
+        }
+        for tok in prev
+            .redacted_content
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        {
+            if tok.len() >= 8
+                && tok.chars().any(|c| c.is_ascii_lowercase())
+                && tok.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2
+                && !current_text.contains(tok)
+            {
+                return Some(tok.to_owned());
+            }
         }
     }
     None
@@ -128,7 +193,18 @@ fn shares_technical_cue(a_lower: &str, b_lower: &str) -> bool {
         let bigram: String = pair.iter().collect();
         if !matches!(
             bigram.as_str(),
-            "方案" | "暂时" | "采用" | "放弃" | "使用" | "问题" | "同步" | "写入" | "改用"
+            "方案"
+                | "暂时"
+                | "采用"
+                | "放弃"
+                | "使用"
+                | "问题"
+                | "同步"
+                | "写入"
+                | "改用"
+                | "确认"
+                | "怎么"
+                | "如何"
         ) && b_lower.contains(&bigram)
         {
             return true;
@@ -153,7 +229,14 @@ pub(crate) fn parse_prefixed_anchor(tok: &str) -> Option<TopicKey> {
     if let Some(rest) = tok.strip_prefix("cmd:") {
         return TopicKey::new(AnchorKind::Command, rest).ok();
     }
+    if let Some(rest) = tok.strip_prefix("err:") {
+        return TopicKey::new(AnchorKind::ErrorCode, rest).ok();
+    }
     None
+}
+
+fn looks_like_error_code(tok: &str) -> bool {
+    (tok.starts_with("E_") || tok.starts_with("SQLITE_")) && is_config_identifier(tok)
 }
 
 fn looks_like_rel_file_path(tok: &str) -> bool {

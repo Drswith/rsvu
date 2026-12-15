@@ -167,6 +167,9 @@ CREATE TABLE IF NOT EXISTS decision_evidence (
     PRIMARY KEY (decision_id, host, source_id, session_id, message_id, evidence_offset),
     FOREIGN KEY (decision_id) REFERENCES decisions(decision_id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_decision_evidence_msg
+    ON decision_evidence (host, source_id, session_id, message_id, decision_id);
 ";
 
 pub(crate) const SEED_GLOBAL_META_SQL: &str = "
