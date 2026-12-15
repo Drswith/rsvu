@@ -3,6 +3,7 @@
 
 mod commands;
 mod daemon_cmd;
+mod mcp_cmd;
 mod nomem_probe;
 mod query_cmds;
 
@@ -27,11 +28,7 @@ fn main() -> ExitCode {
     };
 
     if subcmd == "mcp-stdio" {
-        let _ = writeln!(
-            io::stderr(),
-            "rsvu mcp-stdio: Stage 2 thin forwarder stub (zero async runtime)"
-        );
-        return ExitCode::from(1);
+        return mcp_cmd::run_mcp_stdio(&args[1..]);
     }
 
     if subcmd == "hook-prompt" {

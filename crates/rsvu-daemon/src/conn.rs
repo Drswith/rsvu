@@ -15,13 +15,19 @@ const POLL_50MS: Timespec = Timespec {
 
 use rsvu_core::RsvuError;
 use rsvu_ipc::{
-    IpcEnvelope, IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseEnvelope,
-    MAX_IPC_FRAME_BYTES,
+    IPC_PROTOCOL_VERSION, IpcEnvelope, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
+    IpcResponseEnvelope, MAX_IPC_FRAME_BYTES, RequestContext,
 };
 
 use crate::handler::HandlerState;
 use crate::inflight::InFlightRegistry;
+use crate::mcp_conn::run_mcp_session_loop;
 use crate::worker_pool::WorkerPool;
+
+enum DispatchOutcome {
+    Continue,
+    UpgradeMcp(RequestContext),
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_connection_monitor(
@@ -112,6 +118,7 @@ fn run_conn_loop(
             }
         }
 
+        let mut upgrade_ctx: Option<RequestContext> = None;
         while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
@@ -131,7 +138,7 @@ fn run_conn_loop(
                 );
                 continue;
             }
-            dispatch_line(
+            if let DispatchOutcome::UpgradeMcp(ctx) = dispatch_line(
                 conn_id,
                 &line,
                 &writer,
@@ -140,7 +147,17 @@ fn run_conn_loop(
                 &workers,
                 &accepting,
                 &drain_deadline,
+            ) {
+                upgrade_ctx = Some(ctx);
+                break;
+            }
+        }
+
+        if let Some(ctx) = upgrade_ctx {
+            run_mcp_session_loop(
+                conn_id, ctx, stream, raw_buf, writer, handler, inflight, workers, stop,
             );
+            return;
         }
 
         if eof || revents.contains(PollFlags::HUP) {
@@ -160,9 +177,49 @@ fn dispatch_line(
     workers: &WorkerPool,
     accepting: &Arc<AtomicBool>,
     drain_deadline: &Arc<Mutex<Option<Instant>>>,
-) {
+) -> DispatchOutcome {
     match serde_json::from_str::<IpcEnvelope>(line) {
         Ok(env) => match env.payload {
+            IpcRequest::AttachMcpSession { ctx } => {
+                if !accepting.load(Ordering::Acquire) {
+                    let _ = write_response_locked(
+                        writer,
+                        &IpcResponseEnvelope {
+                            request_id: env.request_id,
+                            payload: IpcResponse::Error(IpcError {
+                                code: IpcErrorCode::Draining,
+                                message: "daemon is draining; cannot attach MCP session".to_owned(),
+                            }),
+                        },
+                    );
+                    return DispatchOutcome::Continue;
+                }
+                if let Err(err) = ctx.validate() {
+                    let _ = write_response_locked(
+                        writer,
+                        &IpcResponseEnvelope {
+                            request_id: env.request_id,
+                            payload: IpcResponse::Error(err),
+                        },
+                    );
+                    return DispatchOutcome::Continue;
+                }
+                if write_response_locked(
+                    writer,
+                    &IpcResponseEnvelope {
+                        request_id: env.request_id,
+                        payload: IpcResponse::McpSessionAttached {
+                            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+                            protocol_version: IPC_PROTOCOL_VERSION,
+                        },
+                    },
+                )
+                .is_ok()
+                {
+                    return DispatchOutcome::UpgradeMcp(ctx);
+                }
+                DispatchOutcome::Continue
+            }
             IpcRequest::Cancel { target_request_id } => {
                 let _ = inflight.cancel_request(conn_id, target_request_id);
                 let _ = write_response_locked(
@@ -172,6 +229,7 @@ fn dispatch_line(
                         payload: IpcResponse::CancelAck,
                     },
                 );
+                DispatchOutcome::Continue
             }
             IpcRequest::DrainAndStop { timeout_ms } => {
                 accepting.store(false, Ordering::Release);
@@ -185,6 +243,7 @@ fn dispatch_line(
                         payload: IpcResponse::DrainAck,
                     },
                 );
+                DispatchOutcome::Continue
             }
             other => {
                 let entry = inflight.register(conn_id, env.request_id);
@@ -209,6 +268,7 @@ fn dispatch_line(
                         },
                     );
                 }
+                DispatchOutcome::Continue
             }
         },
         Err(_) => {
@@ -222,6 +282,7 @@ fn dispatch_line(
                     }),
                 },
             );
+            DispatchOutcome::Continue
         }
     }
 }
@@ -235,6 +296,13 @@ fn write_response_locked(
         detail: e.to_string(),
     })?;
     encoded.push(b'\n');
+    write_raw_line_locked(writer, &encoded)
+}
+
+pub(crate) fn write_raw_line_locked(
+    writer: &Arc<Mutex<UnixStream>>,
+    encoded: &[u8],
+) -> Result<(), RsvuError> {
     let Ok(mut stream) = writer.lock() else {
         return Err(RsvuError::LockPoisoned);
     };

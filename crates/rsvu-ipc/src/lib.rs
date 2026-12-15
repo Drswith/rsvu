@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod lock;
+pub mod mcp;
 pub mod protocol;
 pub mod runtime_paths;
 
@@ -23,6 +24,7 @@ pub use runtime_paths::{
 ///
 /// ```
 /// use rsvu_core::SessionId;
+/// use rsvu_ipc::mcp::{ForwarderConfig, JsonRpcId, McpForwarderState};
 /// use rsvu_ipc::RequestContext;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -32,6 +34,11 @@ pub use runtime_paths::{
 ///     session_id: SessionId::parse("doc-sess-1")?,
 /// };
 /// ctx.validate()?;
+///
+/// let mut state = McpForwarderState::new(ForwarderConfig::default());
+/// state.on_host_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+/// assert_eq!(state.tracker.pending_host_to_core(), 1);
+/// assert!(!state.is_host_id_cancelled(&JsonRpcId::Int(1)));
 /// # Ok(())
 /// # }
 /// ```
