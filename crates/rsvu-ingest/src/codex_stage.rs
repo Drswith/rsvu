@@ -18,13 +18,51 @@ use crate::codex_state::{
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
 pub(crate) struct EventDelta {
-    pub session: Option<StagedSession>,
-    pub message: Option<StagedMessage>,
-    pub action: Option<StagedAction>,
-    pub action_exit: Option<ActionExitUpdate>,
-    pub state_delta: Option<EventStateDelta>,
+    pub sessions: Vec<StagedSession>,
+    pub messages: Vec<StagedMessage>,
+    pub actions: Vec<StagedAction>,
+    pub action_exits: Vec<ActionExitUpdate>,
+    pub state_deltas: Vec<EventStateDelta>,
     pub end_offset: u64,
     pub end_hash_hex: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_parsed_line_events(
+    events: Vec<ParsedCodexEvent>,
+    line_offset: u64,
+    line_len: u64,
+    end_offset: u64,
+    end_hash_hex: String,
+    ctx: &StageContext<'_>,
+    state: &mut ActiveStreamState,
+) -> Result<EventDelta, RsvuError> {
+    let mut combined = EventDelta {
+        sessions: Vec::new(),
+        messages: Vec::new(),
+        actions: Vec::new(),
+        action_exits: Vec::new(),
+        state_deltas: Vec::new(),
+        end_offset,
+        end_hash_hex: end_hash_hex.clone(),
+    };
+    for ev in events {
+        let mut part = apply_parsed_event(
+            ev,
+            line_offset,
+            line_len,
+            end_offset,
+            end_hash_hex.clone(),
+            ctx,
+            state,
+        )?;
+        combined.sessions.append(&mut part.sessions);
+        combined.messages.append(&mut part.messages);
+        combined.actions.append(&mut part.actions);
+        combined.action_exits.append(&mut part.action_exits);
+        combined.state_deltas.append(&mut part.state_deltas);
+    }
+    Ok(combined)
 }
 
 pub(crate) struct StageContext<'a> {
@@ -48,11 +86,11 @@ pub(crate) fn apply_parsed_event(
     state: &mut ActiveStreamState,
 ) -> Result<EventDelta, RsvuError> {
     let mut delta = EventDelta {
-        session: None,
-        message: None,
-        action: None,
-        action_exit: None,
-        state_delta: None,
+        sessions: Vec::new(),
+        messages: Vec::new(),
+        actions: Vec::new(),
+        action_exits: Vec::new(),
+        state_deltas: Vec::new(),
         end_offset,
         end_hash_hex,
     };
@@ -115,7 +153,7 @@ pub(crate) fn apply_parsed_event(
             }
             state.save_active_session();
 
-            delta.session = Some(StagedSession {
+            delta.sessions.push(StagedSession {
                 session_id: state.session_id.clone(),
                 repo_id: state.scope.repo_id.clone(),
                 worktree_id: state.scope.worktree_id.clone(),
@@ -190,7 +228,7 @@ pub(crate) fn apply_parsed_event(
                 let action_id = act.id.unwrap_or_else(|| format!("act-{line_offset}"));
                 let clean_rel_path = act.rel_path.map(|p| ctx.redactor.redact(&p).0.into_owned());
                 let clean_cmd = act.command.map(|c| ctx.redactor.redact(&c).0.into_owned());
-                delta.action = Some(StagedAction {
+                delta.actions.push(StagedAction {
                     session_id: sid.clone(),
                     action_id,
                     repo_id: guard.scope.repo_id.clone(),
@@ -206,7 +244,7 @@ pub(crate) fn apply_parsed_event(
                 });
             }
 
-            delta.message = Some(StagedMessage {
+            delta.messages.push(StagedMessage {
                 session_id: sid,
                 message_id: mid,
                 repo_id: guard.scope.repo_id,
@@ -259,7 +297,7 @@ pub(crate) fn apply_parsed_event(
             }
             let clean_rel_path = rel_path.map(|p| ctx.redactor.redact(&p).0.into_owned());
             let command_name = cmd_raw.map(|c| ctx.redactor.redact(&c).0.into_owned());
-            delta.action = Some(StagedAction {
+            delta.actions.push(StagedAction {
                 session_id: state.session_id.clone(),
                 action_id: call_id,
                 repo_id: guard.scope.repo_id,
@@ -310,14 +348,14 @@ pub(crate) fn apply_parsed_event(
             let content_hash = hash_message_fields("tool", turn.as_u32(), &redacted_content);
 
             if let Some(code) = exit_code {
-                delta.action_exit = Some(ActionExitUpdate {
+                delta.action_exits.push(ActionExitUpdate {
                     session_id: state.session_id.clone(),
                     action_id: call_id,
                     exit_code: code,
                 });
             }
 
-            delta.message = Some(StagedMessage {
+            delta.messages.push(StagedMessage {
                 session_id: state.session_id.clone(),
                 message_id: mid,
                 repo_id: guard.scope.repo_id,
@@ -349,7 +387,7 @@ fn set_state_delta(
     state: &ActiveStreamState,
     added_excluded_call_key: Option<String>,
 ) {
-    delta.state_delta = Some(EventStateDelta {
+    delta.state_deltas.push(EventStateDelta {
         active_session_id: state.session_id.clone(),
         active_context: state.active_context(),
         added_excluded_call_key,

@@ -398,7 +398,7 @@ fn extract_content_text(val: &Value) -> String {
     }
 }
 
-fn extract_exit_code(output: &str) -> Option<i32> {
+pub(crate) fn extract_exit_code(output: &str) -> Option<i32> {
     let prefix = "Process exited with code ";
     let line = output.lines().next()?;
     let rest = line.strip_prefix(prefix)?;
@@ -409,7 +409,7 @@ fn extract_exit_code(output: &str) -> Option<i32> {
     num_str.parse::<i32>().ok()
 }
 
-fn parse_timestamp_value(v: &Value) -> Option<i64> {
+pub(crate) fn parse_timestamp_value(v: &Value) -> Option<i64> {
     if let Some(sec) = v.as_i64() {
         return Some(sec);
     }

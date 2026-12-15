@@ -193,6 +193,21 @@ CREATE TABLE IF NOT EXISTS cursor_pending_composers (
     composer_id TEXT NOT NULL,
     PRIMARY KEY (host, source_id, composer_id)
 );
+
+CREATE TABLE IF NOT EXISTS opencode_session_scopes (
+    host              TEXT NOT NULL,
+    source_id         TEXT NOT NULL,
+    session_id        TEXT NOT NULL,
+    scope_fingerprint TEXT NOT NULL,
+    PRIMARY KEY (host, source_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS opencode_pending_sessions (
+    host        TEXT NOT NULL,
+    source_id   TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    PRIMARY KEY (host, source_id, session_id)
+);
 ";
 
 pub(crate) const SEED_GLOBAL_META_SQL: &str = "

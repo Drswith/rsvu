@@ -11,10 +11,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId, resolve_scope};
 use rsvu_experience::{
-    IngestExtractMode, WindowBudget, ingest_codex_file_and_extract,
-    ingest_cursor_sqlite_and_extract, tighten_privacy_forget_session,
+    IngestExtractMode, WindowBudget, ingest_claude_code_file_and_extract,
+    ingest_codex_file_and_extract, ingest_cursor_sqlite_and_extract,
+    ingest_opencode_jsonl_file_and_extract, ingest_opencode_sqlite_and_extract,
+    tighten_privacy_forget_session,
 };
-use rsvu_ingest::{CursorIngestOptions, ExclusionPolicy, IngestOptions, Redactor};
+use rsvu_ingest::{
+    CursorIngestOptions, ExclusionPolicy, IngestOptions, OpencodeIngestOptions, Redactor,
+};
 use rsvu_storage::StoragePool;
 
 use crate::config::{DaemonMetrics, SanitizedLogRecord, SanitizedLogSink};
@@ -320,10 +324,15 @@ fn execute_ingest_job(
     redactor: &Redactor,
     max_batch_bytes: usize,
 ) -> Result<(usize, u64), RsvuError> {
-    if job.host != "codex" && job.host != "cursor" {
+    if !matches!(
+        job.host.as_str(),
+        "codex" | "cursor" | "claude-code" | "opencode"
+    ) {
         return Err(RsvuError::InvalidDomainValue {
             field: "host",
-            reason: "daemon ingest supports host='codex' or host='cursor' only".to_owned(),
+            reason:
+                "daemon ingest supports host='codex', 'cursor', 'claude-code', or 'opencode' only"
+                    .to_owned(),
         });
     }
     if !job.path.is_file() {
@@ -364,6 +373,29 @@ fn execute_ingest_job(
             rep.telemetry.batches_committed,
         ));
     }
+    if job.host == "opencode" && is_sqlite_file(&job.path) {
+        let mut oc_opts = OpencodeIngestOptions {
+            default_workdir: job.default_workdir.clone(),
+            path_prefix_remap: job.path_prefix_remap.clone(),
+            ..OpencodeIngestOptions::default()
+        };
+        oc_opts.open_config.max_batch_bytes = max_batch_bytes;
+        let rep = ingest_opencode_sqlite_and_extract(
+            pool,
+            &job.path,
+            &source_id,
+            exclusion,
+            redactor,
+            now_unix,
+            &oc_opts,
+            job.extract_mode,
+            WindowBudget::default(),
+        )?;
+        return Ok((
+            rep.messages_upserted.saturating_add(rep.messages_updated),
+            rep.telemetry.batches_committed,
+        ));
+    }
     let default_scope = resolve_scope(fallback_dir)?;
     let opts = IngestOptions {
         batch_size: 256,
@@ -372,17 +404,59 @@ fn execute_ingest_job(
         path_prefix_remap: job.path_prefix_remap.clone(),
         ..IngestOptions::default()
     };
-    let out = ingest_codex_file_and_extract(
-        pool,
-        &job.path,
-        &source_id,
-        &default_scope,
-        exclusion,
-        redactor,
-        now_unix,
-        &opts,
-        job.extract_mode,
-        WindowBudget::default(),
-    )?;
+    let out = match job.host.as_str() {
+        "claude-code" => ingest_claude_code_file_and_extract(
+            pool,
+            &job.path,
+            &source_id,
+            &default_scope,
+            exclusion,
+            redactor,
+            now_unix,
+            &opts,
+            job.extract_mode,
+            WindowBudget::default(),
+        )?,
+        "opencode" => ingest_opencode_jsonl_file_and_extract(
+            pool,
+            &job.path,
+            &source_id,
+            &default_scope,
+            exclusion,
+            redactor,
+            now_unix,
+            &opts,
+            job.extract_mode,
+            WindowBudget::default(),
+        )?,
+        _ => ingest_codex_file_and_extract(
+            pool,
+            &job.path,
+            &source_id,
+            &default_scope,
+            exclusion,
+            redactor,
+            now_unix,
+            &opts,
+            job.extract_mode,
+            WindowBudget::default(),
+        )?,
+    };
     Ok((out.messages_upserted, out.committed_offset.as_u64()))
+}
+
+fn is_sqlite_file(path: &PathBuf) -> bool {
+    use std::io::Read;
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| matches!(e, "db" | "sqlite" | "sqlite3" | "vscdb"))
+    {
+        return true;
+    }
+    let mut buf = [0_u8; 16];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok()
+        && &buf == b"SQLite format 3\0"
 }

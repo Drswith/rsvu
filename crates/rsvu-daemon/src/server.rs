@@ -66,9 +66,12 @@ impl DaemonServer {
     /// single-writer queue, and macOS FSEvents watcher.
     pub fn bind_and_start(config: DaemonConfig) -> Result<Self, DaemonStartError> {
         for ws in &config.watch_sources {
-            if ws.host != "codex" {
+            if !matches!(
+                ws.host.as_str(),
+                "codex" | "cursor" | "claude-code" | "opencode"
+            ) {
                 return Err(DaemonStartError::Failed(format!(
-                    "unsupported watch host '{}': Stage 2.1 daemon ingest supports host='codex' only",
+                    "unsupported watch host '{}': daemon ingest supports host='codex', 'cursor', 'claude-code', or 'opencode'",
                     ws.host
                 )));
             }

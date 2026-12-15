@@ -11,6 +11,7 @@ use rsvu_experience::{AuditSnapshot, ProjectExperienceEngine, ProjectQueryReques
 use rsvu_ingest::evaluate_frozen_v1_corpus;
 use rsvu_storage::{SelfCheckReport, open_readonly_query_connection};
 
+use crate::claude_opencode_cmds::{run_ingest_claude, run_ingest_opencode};
 use crate::cursor_cmds::{run_ingest_cursor, run_read_evidence_db, run_read_evidence_ipc};
 use crate::nomem_probe::verify_real_c_allocator_nomem_rollback;
 use crate::query_cmds::{
@@ -219,6 +220,8 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
         }
         "ingest-codex" => run_ingest_codex(&db_path, flags),
         "ingest-cursor" => run_ingest_cursor(&db_path, flags),
+        "ingest-claude" => run_ingest_claude(&db_path, flags),
+        "ingest-opencode" => run_ingest_opencode(&db_path, flags),
         "query-project" => run_query_project(&db_path, flags),
         "search" => run_search(&db_path, flags),
         "read-evidence" => run_read_evidence_db(&db_path, flags),

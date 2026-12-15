@@ -1,13 +1,17 @@
 //! Single-binary entrypoint for `rsvu` with early thin-forwarder dispatch.
 #![forbid(unsafe_code)]
 
+mod claude_hook;
+mod claude_opencode_cmds;
 mod commands;
 mod cursor_cmds;
 mod cursor_hook;
 mod daemon_cmd;
+mod hook_shared;
 mod ipc_cmds;
 mod mcp_cmd;
 mod nomem_probe;
+mod opencode_hook;
 mod query_cmds;
 
 use std::env;
@@ -20,7 +24,7 @@ fn main() -> ExitCode {
     let Some(first) = args.first() else {
         let _ = writeln!(
             io::stderr(),
-            "usage: rsvu <init-db|self-check|bench-fts|ingest-codex|ingest-cursor|query-project|search|read-evidence|forget-session|hook-prompt|hook-cursor|daemon|mcp-stdio> [options]"
+            "usage: rsvu <init-db|self-check|bench-fts|ingest-codex|ingest-cursor|ingest-claude|ingest-opencode|query-project|search|read-evidence|forget-session|hook-prompt|hook-cursor|hook-claude|hook-opencode|daemon|mcp-stdio> [options]"
         );
         return ExitCode::from(2);
     };
@@ -40,6 +44,14 @@ fn main() -> ExitCode {
 
     if subcmd == "hook-cursor" {
         return cursor_hook::run_hook_cursor(&args[1..]);
+    }
+
+    if subcmd == "hook-claude" {
+        return claude_hook::run_hook_claude(&args[1..]);
+    }
+
+    if subcmd == "hook-opencode" {
+        return opencode_hook::run_hook_opencode(&args[1..]);
     }
 
     if subcmd == "daemon" {

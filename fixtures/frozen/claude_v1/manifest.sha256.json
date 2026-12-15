@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "files": {
+    "README.md": "a7b7f7370976f7f124631c6d1c52590822f2325e1b389ffbb759bc2e11933f7d",
+    "oracles/claude_hook_cases.json": "ade825d65f5d2f1d4356ac1614631b8dc6a1f298ab1f4351318e9428ab05eb05",
+    "sources/claude_wt_feature.jsonl": "078f1ff4fa246381d22f05d539cf2213795bfff69ba13d12e624e5b874d59860",
+    "sources/claude_wt_main.jsonl": "209f922a5afc6746ccb70cfbac958506858029b89b7108ad76783fc843ebb2f6"
+  }
+}

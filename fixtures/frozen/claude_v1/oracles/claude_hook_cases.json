@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "claude_prompt_hit",
+      "event": "UserPromptSubmit",
+      "prompt": "rate_limiter_v3",
+      "expect_exit": 0,
+      "expect_has_additional_context": true
+    },
+    {
+      "id": "claude_pre_tool_hit",
+      "event": "PreToolUse",
+      "tool_name": "Edit",
+      "file_path": "packages/gateway/limiter.rs",
+      "command": "rate_limiter_v3",
+      "expect_exit": 0,
+      "expect_has_additional_context": true
+    },
+    {
+      "id": "claude_post_tool_noop",
+      "event": "PostToolUse",
+      "expect_exit": 0,
+      "expect_has_additional_context": false
+    },
+    {
+      "id": "claude_missing_session_fail_open",
+      "event": "UserPromptSubmit",
+      "prompt": "rate_limiter_v3",
+      "omit_session": true,
+      "expect_exit": 0,
+      "expect_has_additional_context": false,
+      "expect_degraded_reason": "missing_or_invalid_session_id"
+    },
+    {
+      "id": "claude_daemon_unavailable_fail_open",
+      "event": "UserPromptSubmit",
+      "prompt": "rate_limiter_v3",
+      "force_missing_socket": true,
+      "expect_exit": 0,
+      "expect_has_additional_context": false,
+      "expect_degraded_reason": "daemon_unavailable"
+    }
+  ]
+}
