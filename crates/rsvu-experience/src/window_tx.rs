@@ -58,8 +58,25 @@ pub(crate) fn apply_ingest_and_experience_in_tx(
         );
     }
     for upd in batch.action_exit_updates {
-        if let Some((r, w, sid)) = session_order.iter().find(|(_, _, s)| s == &upd.session_id) {
-            push_touched_session(&mut touched_sessions, r, w, sid, TurnSeq::new(0));
+        let found: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT repo_id, worktree_id, turn_seq FROM actions
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND action_id = ?4",
+                params![
+                    host,
+                    source_id.as_str(),
+                    upd.session_id.as_str(),
+                    &upd.action_id
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(map_tx_err)?;
+        if let Some((r_str, w_str, raw_seq)) = found {
+            let r = RepoId::parse(&r_str)?;
+            let w = WorktreeId::parse(&w_str)?;
+            let seq = TurnSeq::from_sqlite_i64(raw_seq)?;
+            push_touched_session(&mut touched_sessions, &r, &w, &upd.session_id, seq);
         }
     }
 
@@ -135,7 +152,7 @@ pub fn commit_ingest_and_experience_atomic(
 ) -> Result<(IngestCommitReport, Vec<WindowExtractReport>), RsvuError> {
     let rule_version = RuleVersion::new(EXTRACTOR_RULE_VERSION)?;
 
-    pool.with_writer(|conn| {
+    let (ingest_report, mut reps) = pool.with_writer(|conn| {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_tx_err)?;
@@ -150,7 +167,20 @@ pub fn commit_ingest_and_experience_atomic(
         )?;
         tx.commit().map_err(map_tx_err)?;
         Ok(res)
-    })
+    })?;
+    if matches!(mode, IngestExtractMode::OfflineCatchup { .. }) {
+        let mut drained = crate::codex_extract::drain_deferred_sessions_segmented(
+            pool,
+            host,
+            source_id,
+            mode,
+            budget,
+            rule_version,
+            true,
+        )?;
+        reps.append(&mut drained);
+    }
+    Ok((ingest_report, reps))
 }
 
 /// Executes prefix-freeze tail recomputation and cross-window `TopicKey` merge for one scoped session.
@@ -239,6 +269,42 @@ pub fn recompute_session_experience_in_tx(
         }
     }
 
+    let clear_pending = matches!(mode, IngestExtractMode::PrefixPenetratingRecompute { .. })
+        || (matches!(mode, IngestExtractMode::OnlineAppend) && window_start.as_u32() == 0);
+    recompute_session_segment_in_tx(
+        tx,
+        host,
+        source_id,
+        session_id,
+        repo_id,
+        worktree_id,
+        window_start,
+        None,
+        clear_pending,
+        budget,
+        rule_version,
+    )
+}
+
+/// Recomputes experience candidates in `[window_start, window_end]` (with +/- `max_candidate_span_turns`
+/// context) and merges affected `TopicKey` decisions inside a single caller transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recompute_session_segment_in_tx(
+    tx: &Transaction<'_>,
+    host: &str,
+    source_id: &SourceId,
+    session_id: &SessionId,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
+    window_start: TurnSeq,
+    window_end_inclusive: Option<TurnSeq>,
+    clear_pending: bool,
+    budget: WindowBudget,
+    rule_version: RuleVersion,
+) -> Result<WindowExtractReport, RsvuError> {
+    let end_i64 = window_end_inclusive
+        .map(TurnSeq::to_sqlite_i64)
+        .unwrap_or(i64::MAX);
     let mut affected_topics = collect_tail_topics(
         tx,
         host,
@@ -247,24 +313,29 @@ pub fn recompute_session_experience_in_tx(
         repo_id,
         worktree_id,
         window_start,
+        window_end_inclusive,
     )?;
     let candidates_deleted = tx
         .execute(
             "DELETE FROM experience_candidates
              WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-               AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6",
+               AND repo_id = ?4 AND worktree_id = ?5
+               AND turn_seq >= ?6 AND turn_seq <= ?7",
             params![
                 host,
                 source_id.as_str(),
                 session_id.as_str(),
                 repo_id.as_str(),
                 worktree_id.as_str(),
-                window_start.to_sqlite_i64()
+                window_start.to_sqlite_i64(),
+                end_i64
             ],
         )
         .map_err(map_tx_err)?;
 
     let load_from = window_start.window_start(budget.max_candidate_span_turns);
+    let load_to = window_end_inclusive
+        .map(|e| TurnSeq::new(e.as_u32().saturating_add(budget.max_candidate_span_turns)));
     let turns = load_window_turns(
         tx,
         host,
@@ -273,8 +344,12 @@ pub fn recompute_session_experience_in_tx(
         repo_id,
         worktree_id,
         load_from,
+        load_to,
     )?;
-    let extracted = analyze_turn_slice(&turns, window_start, rule_version, budget);
+    let extracted: Vec<_> = analyze_turn_slice(&turns, window_start, rule_version, budget)
+        .into_iter()
+        .filter(|c| window_end_inclusive.is_none_or(|e| c.turn_seq <= e))
+        .collect();
 
     for cand in &extracted {
         affected_topics.insert(cand.topic_key.as_ref().map(|k| k.as_str().to_owned()));
@@ -312,7 +387,7 @@ pub fn recompute_session_experience_in_tx(
         .map_err(map_tx_err)?;
     }
 
-    if !matches!(mode, IngestExtractMode::OnlineAppend) || window_start.as_u32() == 0 {
+    if clear_pending {
         tx.execute(
             "UPDATE sessions SET pending_recompute = 0
              WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",

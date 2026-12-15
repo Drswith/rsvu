@@ -35,7 +35,7 @@ pub(crate) fn compute_window_start_seq(
         .map_err(map_tx_err)?
         .unwrap_or(0);
 
-    if pending == 1 && !matches!(mode, IngestExtractMode::OnlineAppend) {
+    if pending == 1 && matches!(mode, IngestExtractMode::PrefixPenetratingRecompute { .. }) {
         return Ok(TurnSeq::new(0));
     }
 
@@ -89,6 +89,7 @@ pub(crate) fn compute_window_start_seq(
     Ok(start)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_window_turns(
     tx: &Transaction<'_>,
     host: &str,
@@ -97,7 +98,11 @@ pub(crate) fn load_window_turns(
     repo_id: &RepoId,
     worktree_id: &WorktreeId,
     window_start: TurnSeq,
+    load_to_inclusive: Option<TurnSeq>,
 ) -> Result<Vec<TurnInput>, RsvuError> {
+    let max_seq_i64 = load_to_inclusive
+        .map(TurnSeq::to_sqlite_i64)
+        .unwrap_or(i64::MAX);
     let mut actions_by_seq: BTreeMap<u32, Vec<TurnActionInput>> = BTreeMap::new();
     {
         let mut act_stmt = tx
@@ -106,7 +111,8 @@ pub(crate) fn load_window_turns(
                         exit_code, reverted, evidence_offset, created_at
                  FROM actions
                  WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-                   AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6
+                   AND repo_id = ?4 AND worktree_id = ?5
+                   AND turn_seq >= ?6 AND turn_seq <= ?7
                  ORDER BY turn_seq ASC, id ASC",
             )
             .map_err(map_tx_err)?;
@@ -118,7 +124,8 @@ pub(crate) fn load_window_turns(
                     session_id.as_str(),
                     repo_id.as_str(),
                     worktree_id.as_str(),
-                    window_start.to_sqlite_i64()
+                    window_start.to_sqlite_i64(),
+                    max_seq_i64
                 ],
                 |r| {
                     Ok((
@@ -160,7 +167,8 @@ pub(crate) fn load_window_turns(
             "SELECT message_id, turn_seq, role, redacted_content, byte_offset, created_at
              FROM messages
              WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-               AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6
+               AND repo_id = ?4 AND worktree_id = ?5
+               AND turn_seq >= ?6 AND turn_seq <= ?7
              ORDER BY turn_seq ASC, byte_offset ASC",
         )
         .map_err(map_tx_err)?;
@@ -172,7 +180,8 @@ pub(crate) fn load_window_turns(
                 session_id.as_str(),
                 repo_id.as_str(),
                 worktree_id.as_str(),
-                window_start.to_sqlite_i64()
+                window_start.to_sqlite_i64(),
+                max_seq_i64
             ],
             |r| {
                 Ok((
@@ -222,6 +231,7 @@ pub(crate) fn load_window_turns(
     Ok(turns)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tail_topics(
     tx: &Transaction<'_>,
     host: &str,
@@ -230,12 +240,17 @@ pub(crate) fn collect_tail_topics(
     repo_id: &RepoId,
     worktree_id: &WorktreeId,
     window_start: TurnSeq,
+    window_end_inclusive: Option<TurnSeq>,
 ) -> Result<BTreeSet<Option<String>>, RsvuError> {
+    let max_seq_i64 = window_end_inclusive
+        .map(TurnSeq::to_sqlite_i64)
+        .unwrap_or(i64::MAX);
     let mut pre_stmt = tx
         .prepare(
             "SELECT topic_key FROM experience_candidates
              WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-               AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6",
+               AND repo_id = ?4 AND worktree_id = ?5
+               AND turn_seq >= ?6 AND turn_seq <= ?7",
         )
         .map_err(map_tx_err)?;
     let rows = pre_stmt
@@ -246,7 +261,8 @@ pub(crate) fn collect_tail_topics(
                 session_id.as_str(),
                 repo_id.as_str(),
                 worktree_id.as_str(),
-                window_start.to_sqlite_i64()
+                window_start.to_sqlite_i64(),
+                max_seq_i64
             ],
             |r| r.get::<_, Option<String>>(0),
         )

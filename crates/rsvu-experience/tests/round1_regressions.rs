@@ -2,6 +2,7 @@
 //! 2x/5x unrelated scaling, cross-project session switch, UTF-8 byte budget, repeated confirmations,
 //! scoped privacy purge, and atomic real Codex JSONL catch-up & incremental append).
 
+use rusqlite::{StatementStatus, params};
 use std::fs;
 use std::path::Path;
 
@@ -106,14 +107,53 @@ fn scoped_query_plan_never_scans_decisions_and_2x_5x_noise_keeps_scan_constant()
         })?;
         let joined = plans.join("\n");
         assert!(
-            joined.contains("SEARCH decisions USING INDEX"),
-            "missing index search in EQP ({inc_glob}):\n{joined}"
+            joined.contains("USING INDEX idx_decisions_repo_confirmed"),
+            "repo branch must use idx_decisions_repo_confirmed ({inc_glob}):\n{joined}"
         );
+        assert!(
+            joined.contains("USING INDEX idx_decisions_worktree_active"),
+            "worktree branch must use idx_decisions_worktree_active ({inc_glob}):\n{joined}"
+        );
+        if inc_glob {
+            assert!(
+                joined.contains("USING INDEX idx_decisions_global_only_active"),
+                "global branch must use partial idx_decisions_global_only_active:\n{joined}"
+            );
+        } else {
+            assert!(
+                !joined.contains("idx_decisions_global"),
+                "local query must never touch global index:\n{joined}"
+            );
+        }
         assert!(
             !joined.contains("SCAN decisions"),
             "unexpected full table scan in EQP ({inc_glob}):\n{joined}"
         );
     }
+
+    let measure_b_vm_steps = || -> Result<(i32, i32, usize), RsvuError> {
+        pool.with_reader(|r| {
+            let mut st = r
+                .prepare(scoped_active_decisions_sql(false))
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            let count = {
+                let rows = st
+                    .query_map(
+                        params![scope_b.repo_id.as_str(), scope_b.worktree_id.as_str()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?
+                    .len()
+            };
+            Ok((
+                st.get_status(StatementStatus::VmStep),
+                st.get_status(StatementStatus::FullscanStep),
+                count,
+            ))
+        })
+    };
 
     // Seed Project B with 2 active rules.
     let _ = commit_ingest_and_experience_atomic(
@@ -190,38 +230,52 @@ fn scoped_query_plan_never_scans_decisions_and_2x_5x_noise_keeps_scan_constant()
 
     let base_scan = measure_b_reload_scan(1)?;
     assert_eq!(base_scan, 2);
+    let (base_vm, base_fullscan, base_rows) = measure_b_vm_steps()?;
+    assert_eq!(base_rows, 2);
+    assert_eq!(base_fullscan, 0);
 
-    // Add 2x and 5x unrelated decisions in Project C; Project B's scan count MUST stay 2!
-    for round in [20_u32, 50_u32] {
-        let msgs: Vec<StagedMessage> = (1..=round)
-            .map(|i| {
+    // Add 100 -> 200 -> 500 unrelated confirmed repo decisions in Project C;
+    // Project B's scan count AND SQLite VmStep instruction count MUST stay O(1)!
+    let mut seq_cursor = 1_u32;
+    for (tick, batch_len) in (2_u32..).zip([100_u32, 100_u32, 300_u32]) {
+        let msgs: Vec<StagedMessage> = (0..batch_len)
+            .map(|offset| {
+                let i = seq_cursor + offset;
                 mk_msg(
                     &scope_c,
                     "sc",
                     i,
-                    u64::from(round) * 1000 + u64::from(i),
-                    &format!("以后 C 规则统一使用 rule:c-{round}-{i}"),
+                    10_000 + u64::from(i),
+                    &format!("以后 C 规则统一使用 rule:c-{i}"),
                     200 + i64::from(i),
                 )
             })
             .collect::<Result<_, _>>()?;
+        seq_cursor += batch_len;
         let _ = commit_ingest_and_experience_atomic(
             &pool,
             "codex",
-            &SourceId::parse(&format!("c-{round}.jsonl"))?,
+            &SourceId::parse(&format!("c-{seq_cursor}.jsonl"))?,
             &SourceBatch {
                 sessions: &[mk_sess(&scope_c, "sc", 200)?],
                 messages: &msgs,
                 actions: &[],
                 action_exit_updates: &[],
-                new_cursor: &mk_cursor(u64::from(round) * 1000, &format!("c-{round}")),
+                new_cursor: &mk_cursor(10_000 + u64::from(seq_cursor), &format!("c-{seq_cursor}")),
                 now_unix: 300,
                 reconcile_full_source: false,
             },
             IngestExtractMode::OnlineAppend,
             WindowBudget::default(),
         )?;
-        assert_eq!(measure_b_reload_scan(round)?, base_scan);
+        assert_eq!(measure_b_reload_scan(tick)?, base_scan);
+        let (vm_steps, fullscan, rows) = measure_b_vm_steps()?;
+        assert_eq!(rows, 2);
+        assert_eq!(fullscan, 0);
+        assert!(
+            vm_steps <= base_vm + 16,
+            "SQLite VmStep grew with unrelated Project C history: base={base_vm}, at {seq_cursor}={vm_steps}"
+        );
     }
     Ok(())
 }
