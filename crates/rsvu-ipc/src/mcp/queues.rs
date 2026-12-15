@@ -93,7 +93,7 @@ impl LineFramer {
                     idx += rel_nl + 1;
                     out.push(FramedLine::Oversized);
                 } else {
-                    let mut line = Vec::with_capacity(self.buf.len() + seg.len());
+                    let mut line = Vec::with_capacity(self.buf.len() + seg.len() + 1);
                     line.extend_from_slice(&self.buf);
                     line.extend_from_slice(seg);
                     self.buf.clear();

@@ -64,13 +64,17 @@ pub(crate) fn run_hook_cursor(flags: &[OsString]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let sess_raw = payload
+    let Some(sess_raw) = payload
         .get("conversation_id")
         .or_else(|| payload.get("session_id"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| parse_str_flag(flags, "--session"))
-        .unwrap_or_else(|| "cursor-hook-default".to_owned());
+    else {
+        write_hook_json(kind, None);
+        write_degraded_audit(&audit_path, started, "missing_session_id");
+        return ExitCode::SUCCESS;
+    };
     let Ok(session_id) = SessionId::parse(&sess_raw) else {
         write_hook_json(kind, None);
         write_degraded_audit(&audit_path, started, "invalid_session_id");

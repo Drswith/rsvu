@@ -331,7 +331,7 @@ fn load_bounded_window_messages(
              ORDER BY turn_seq ASC, byte_offset ASC",
         )
         .map_err(map_ev_err)?;
-    let rows = st
+    let mut entries = st
         .query_map(
             params![
                 &req.host,
@@ -343,57 +343,53 @@ fn load_bounded_window_messages(
                 max_turn
             ],
             |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
+                let mid: String = r.get(0)?;
+                let seq_raw: i64 = r.get(1)?;
+                let off: i64 = r.get(4)?;
+                let is_target = mid == target.message_id || off == offset_i64;
+                Ok(EvidenceMessageEntry {
+                    message_id: mid,
+                    turn_seq: u32::try_from(seq_raw.max(0)).unwrap_or(0),
+                    role: r.get(2)?,
+                    created_at: r.get(3)?,
+                    evidence_offset: u64::try_from(off.max(0)).unwrap_or(0),
+                    is_target,
+                    redacted_content: r.get(5)?,
+                })
             },
         )
         .map_err(map_ev_err)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_ev_err)?;
+    if target_only {
+        entries.retain(|m| m.is_target);
+    }
 
     let mut out = Vec::new();
     let mut used_chars = 0_usize;
     let mut truncated = false;
-    for (mid, seq_raw, role, ts, off, body) in rows {
-        let is_target = mid == target.message_id || off == offset_i64;
-        if target_only && !is_target {
-            continue;
+    if let Some(t_idx) = entries.iter().position(|m| m.is_target) {
+        let mut t_entry = entries.remove(t_idx);
+        let t_len = t_entry.redacted_content.chars().count();
+        if t_len > char_budget {
+            t_entry.redacted_content = t_entry.redacted_content.chars().take(char_budget).collect();
+            used_chars = char_budget;
+            truncated = true;
+        } else {
+            used_chars = t_len;
         }
-        let len = body.chars().count();
+        out.push(t_entry);
+    }
+    for entry in entries {
+        let len = entry.redacted_content.chars().count();
         if used_chars.saturating_add(len) > char_budget {
             truncated = true;
-            if is_target {
-                let clipped: String = body.chars().take(char_budget).collect();
-                used_chars = char_budget;
-                out.push(EvidenceMessageEntry {
-                    message_id: mid,
-                    turn_seq: u32::try_from(seq_raw.max(0)).unwrap_or(0),
-                    role,
-                    created_at: ts,
-                    evidence_offset: u64::try_from(off.max(0)).unwrap_or(0),
-                    is_target,
-                    redacted_content: clipped,
-                });
-            }
             continue;
         }
         used_chars = used_chars.saturating_add(len);
-        out.push(EvidenceMessageEntry {
-            message_id: mid,
-            turn_seq: u32::try_from(seq_raw.max(0)).unwrap_or(0),
-            role,
-            created_at: ts,
-            evidence_offset: u64::try_from(off.max(0)).unwrap_or(0),
-            is_target,
-            redacted_content: body,
-        });
+        out.push(entry);
     }
+    out.sort_by_key(|m| (m.turn_seq, m.evidence_offset));
     Ok((out, truncated))
 }
 

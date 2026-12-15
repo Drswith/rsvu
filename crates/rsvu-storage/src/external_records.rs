@@ -1,6 +1,6 @@
 //! Connection-level message/action upsert and deletion helpers for external SQLite sync callbacks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -85,6 +85,52 @@ pub fn upsert_external_records_on_conn(
         }
         if let Some(old) = act_res.old_scope {
             delta.old_scopes.insert(old);
+        }
+    }
+
+    let mut incoming_by_loc: BTreeMap<(String, i64), HashSet<String>> = BTreeMap::new();
+    for act in actions {
+        let off = act.evidence_offset.to_sqlite_i64()?;
+        incoming_by_loc
+            .entry((act.session_id.as_str().to_owned(), off))
+            .or_default()
+            .insert(act.action_id.clone());
+    }
+    for msg in messages {
+        let off = msg.byte_offset.to_sqlite_i64()?;
+        let keep = incoming_by_loc
+            .get(&(msg.session_id.as_str().to_owned(), off))
+            .cloned()
+            .unwrap_or_default();
+        let mut st = conn
+            .prepare_cached(
+                "SELECT id, action_id, repo_id, worktree_id FROM actions
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND evidence_offset = ?4",
+            )
+            .map_err(map_sql_err)?;
+        let stale: Vec<(i64, String, String, String)> = st
+            .query_map(
+                params![host, source_id.as_str(), msg.session_id.as_str(), off],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(map_sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sql_err)?;
+        drop(st);
+        for (aid_pk, aid, rp, wt) in stale {
+            if !keep.contains(&aid) {
+                conn.execute("DELETE FROM actions WHERE id = ?1", params![aid_pk])
+                    .map_err(map_sql_err)?;
+                delta.old_scopes.insert((rp, wt));
+                push_touched(
+                    &mut delta.touched_sessions,
+                    &msg.repo_id,
+                    &msg.worktree_id,
+                    &msg.session_id,
+                    msg.turn_seq,
+                    true,
+                );
+            }
         }
     }
 

@@ -8,8 +8,8 @@ use rusqlite::{Connection, params};
 
 use rsvu_core::{RsvuError, TurnSeq, resolve_scope};
 use rsvu_storage::{
-    BackupFallbackPolicy, ExternalOpenConfig, ExternalTableSpec, StagedAction, StagedMessage,
-    StoragePool, open_external_readonly,
+    BackupFallbackPolicy, ExternalOpenConfig, ExternalRow, ExternalTableSpec, SqlKeyValue,
+    StagedAction, StagedMessage, StoragePool, open_external_readonly,
 };
 
 use crate::codex_parser::{build_compact_summary, hash_message_fields, remap_cwd_path};
@@ -237,6 +237,85 @@ fn derive_worktree_root(effective_workdir: &Path, subpath: Option<&str>) -> Path
         }
     }
     root
+}
+
+/// Loads all `bubbleId:<composer_id>:*` rows for one mutated composer via bounded short read-only
+/// transactions so workspace reassignment or deletion can reconcile already-indexed bubbles.
+pub fn load_composer_bubbles_short_tx(
+    pool: &StoragePool,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    composer_id: &str,
+) -> Result<Vec<ExternalRow>, RsvuError> {
+    let prefix = format!("bubbleId:{composer_id}:");
+    let upper = format!("bubbleId:{composer_id};");
+    let mut out = Vec::new();
+    let res = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
+        let Ok((conn, _journal_mode)) =
+            open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib)
+        else {
+            return Ok(());
+        };
+        if !has_cursor_disk_kv_table(&conn) {
+            return Ok(());
+        }
+        let page_limit = i64::try_from(cfg.max_batch_rows.clamp(16, 256)).unwrap_or(128);
+        let mut after_key = String::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let page = read_kv_range_page(&conn, &prefix, &upper, &after_key, page_limit);
+            let Ok(rows) = page else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for (k, v) in rows {
+                after_key = k.clone();
+                out.push(ExternalRow {
+                    change_seq: SqlKeyValue::None,
+                    pk: SqlKeyValue::Text(k),
+                    fields: vec![v],
+                    content_sha256: String::new(),
+                });
+            }
+        }
+        Ok(())
+    });
+    match res {
+        Ok(()) | Err(RsvuError::SqliteBusy) => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_kv_range_page(
+    conn: &Connection,
+    lower_inclusive: &str,
+    upper_exclusive: &str,
+    after_key: &str,
+    limit: i64,
+) -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
+    let mut out = Vec::new();
+    let sql = if after_key.is_empty() {
+        "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
+         WHERE key >= ?1 AND key < ?2
+         ORDER BY key ASC LIMIT ?3"
+    } else {
+        "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
+         WHERE key > ?1 AND key < ?2
+         ORDER BY key ASC LIMIT ?3"
+    };
+    let mut st = conn.prepare(sql)?;
+    let bound_low = if after_key.is_empty() {
+        lower_inclusive
+    } else {
+        after_key
+    };
+    let mut rows = st.query(params![bound_low, upper_exclusive, limit])?;
+    while let Some(r) = rows.next()? {
+        out.push((r.get(0)?, r.get(1)?));
+    }
+    Ok(out)
 }
 
 fn has_cursor_disk_kv_table(conn: &Connection) -> bool {

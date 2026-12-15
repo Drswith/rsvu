@@ -231,10 +231,21 @@ impl McpForwarderState {
         if is_blank_line(&line) {
             return;
         }
-        if !self.core_disconnected {
+        let kind = classify_jsonrpc_line(&line);
+        if !self.core_disconnected
+            && matches!(
+                &kind,
+                JsonRpcFrameKind::Request { method, .. } if method == "initialize"
+            )
+            || (!self.core_disconnected
+                && matches!(
+                    &kind,
+                    JsonRpcFrameKind::Notification { method } if method == "notifications/initialized"
+                ))
+        {
             self.session_cache.observe_host_frame(&line);
         }
-        match classify_jsonrpc_line(&line) {
+        match kind {
             JsonRpcFrameKind::Request { id, .. } => {
                 if self.core_disconnected {
                     if self.reconnect_enabled {

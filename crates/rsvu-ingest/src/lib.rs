@@ -21,7 +21,8 @@ pub use codex_jsonl::{
     ingest_codex_jsonl_file_with_options,
 };
 pub use cursor_adapter::{
-    CursorIngestOptions, load_cursor_composer_meta_short_tx, stage_cursor_bubble,
+    CursorIngestOptions, load_composer_bubbles_short_tx, load_cursor_composer_meta_short_tx,
+    stage_cursor_bubble,
 };
 pub use cursor_parser::{
     CURSOR_HOST, CursorComposerMeta, ParsedCursorAction, ParsedCursorBubble,

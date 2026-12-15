@@ -22,6 +22,7 @@ TIME_REAL_RE = re.compile(
     r"([0-9]+(?:\.[0-9]+)?)\s+real\s+([0-9]+(?:\.[0-9]+)?)\s+user\s+([0-9]+(?:\.[0-9]+)?)\s+sys"
 )
 TIME_FP_RE = re.compile(r"([0-9]+)\s+peak memory footprint")
+FORWARDER_BUDGET_BYTES = 2 * 1024 * 1024
 
 
 def pct(sorted_vals: list[float], p: float) -> float:
@@ -43,6 +44,25 @@ def verify_frozen(repo_root: Path, script_rel: str) -> str:
         raise RuntimeError(f"Frozen verification failed ({script_rel}):\n{res.stdout}\n{res.stderr}")
     m = re.search(r"tree_root_sha256=([0-9a-f]{64})", res.stdout)
     return m.group(1) if m else "OK"
+
+
+def sample_footprint(daemon_pid: int, mcp_pid: int, out_json: Path) -> tuple[int, int]:
+    res = subprocess.run(
+        ["/usr/bin/footprint", "-j", str(out_json), "-p", str(daemon_pid), "-p", str(mcp_pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"footprint failed rc={res.returncode}: {res.stderr}")
+    data = json.loads(out_json.read_text())
+    by_pid: dict[int, int] = {}
+    for proc in data.get("processes", []):
+        pid = int(proc.get("pid", 0))
+        by_pid[pid] = int(proc.get("footprint", 0))
+    if daemon_pid not in by_pid or mcp_pid not in by_pid:
+        raise RuntimeError(f"Missing footprint entries: got={sorted(by_pid)}")
+    return by_pid[daemon_pid], by_pid[mcp_pid]
 
 
 def run_timed(cmd: list[str], *, stdin_text: str | None = None, timeout: float = 30.0) -> tuple[int, str, float, float]:
@@ -144,10 +164,9 @@ def main() -> int:
         repo_a, rsvu_db, rt_dir = materialize_cursor_env(tmp, repo_root, rsvu_bin)
         sock_path = rt_dir / "rsvu.sock"
         daemon_proc = subprocess.Popen(
-            ["/usr/bin/time", "-l", str(rsvu_bin), "daemon", "--db", str(rsvu_db), "--runtime-dir", str(rt_dir)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            [str(rsvu_bin), "daemon", "--db", str(rsvu_db), "--runtime-dir", str(rt_dir)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         deadline = time.perf_counter() + 10.0
         while not sock_path.exists() and time.perf_counter() < deadline:
@@ -156,16 +175,18 @@ def main() -> int:
             raise RuntimeError("daemon socket did not appear in time")
 
         mcp_proc = subprocess.Popen(
-            ["/usr/bin/time", "-l", str(rsvu_bin), "mcp-stdio", "--cwd", str(repo_a), "--host", "cursor", "--session", "bench-mcp", "--socket", str(sock_path)],
+            [str(rsvu_bin), "mcp-stdio", "--cwd", str(repo_a), "--host", "cursor", "--session", "bench-mcp", "--socket", str(sock_path)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
         )
         assert mcp_proc.stdin and mcp_proc.stdout
         mcp_proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n")
         mcp_proc.stdin.flush()
         _ = mcp_proc.stdout.readline()
+
+        d_max, m_max = sample_footprint(daemon_proc.pid, mcp_proc.pid, tmp / "fp_init.json")
 
         mcp_search_ms: list[float] = []
         mcp_evidence_ms: list[float] = []
@@ -194,6 +215,9 @@ def main() -> int:
                     "evidence_offset": ev["evidence_offset"],
                 }
 
+        d2, m2 = sample_footprint(daemon_proc.pid, mcp_proc.pid, tmp / "fp_search.json")
+        d_max, m_max = max(d_max, d2), max(m_max, m2)
+
         assert ev_args is not None
         for idx in range(30):
             rid = idx + 100
@@ -209,6 +233,9 @@ def main() -> int:
             assert deep["result"]["isError"] is False
             mcp_evidence_ms.append(round((time.perf_counter() - t0) * 1000.0, 3))
 
+        d3, m3 = sample_footprint(daemon_proc.pid, mcp_proc.pid, tmp / "fp_ev.json")
+        d_max, m_max = max(d_max, d3), max(m_max, m3)
+
         for _ in range(25):
             rc, _out, ms, pk = run_timed([
                 str(rsvu_bin), "search", "--socket", str(sock_path), "--cwd", str(repo_a),
@@ -219,7 +246,6 @@ def main() -> int:
             cli_search_ms.append(ms)
             cli_peak_mib = max(cli_peak_mib, pk)
 
-        # Hook -> MCP deep-read parity check
         hook_payload = json.dumps({
             "hook_event_name": "beforeSubmitPrompt",
             "cwd": str(repo_a),
@@ -249,18 +275,12 @@ def main() -> int:
 
         mcp_proc.stdin.close()
         mcp_proc.wait(timeout=5)
-        mcp_err = mcp_proc.stderr.read() if mcp_proc.stderr else ""
-        m_mcp_fp = TIME_FP_RE.search(mcp_err)
-        mcp_peak_mib = round(float(m_mcp_fp.group(1)) / (1024.0 * 1024.0), 3) if m_mcp_fp else 0.0
-
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(2.0)
             s.connect(str(sock_path))
             s.sendall((json.dumps({"request_id": 1, "payload": {"op": "drain_and_stop", "timeout_ms": 2000}}) + "\n").encode())
             _ = s.recv(4096)
-        _, daemon_err = daemon_proc.communicate(timeout=10)
-        m_d_fp = TIME_FP_RE.search(daemon_err)
-        daemon_peak_mib = round(float(m_d_fp.group(1)) / (1024.0 * 1024.0), 3) if m_d_fp else 0.0
+        daemon_proc.wait(timeout=10)
 
         post_v1 = verify_frozen(repo_root, "scripts/frozen/verify_frozen_v1.sh")
         _ = verify_frozen(repo_root, "scripts/frozen/verify_frozen_cursor_v1.sh")
@@ -268,7 +288,9 @@ def main() -> int:
         mcp_search_sorted = sorted(mcp_search_ms)
         mcp_ev_sorted = sorted(mcp_evidence_ms)
         cli_search_sorted = sorted(cli_search_ms)
-        combined_peak_mib = round(daemon_peak_mib + mcp_peak_mib, 3)
+        daemon_peak_mib = round(d_max / (1024.0 * 1024.0), 3)
+        mcp_peak_mib = round(m_max / (1024.0 * 1024.0), 3)
+        combined_peak_mib = round((d_max + m_max) / (1024.0 * 1024.0), 3)
 
         summary = {
             "schema_version": 1,
@@ -287,7 +309,9 @@ def main() -> int:
                 "cli_search_p95_ms": pct(cli_search_sorted, 95.0),
                 "hook_cursor_wall_ms": hook_ms,
                 "hook_cursor_peak_mib": hook_peak_mib,
+                "daemon_peak_bytes": d_max,
                 "daemon_peak_mib": daemon_peak_mib,
+                "mcp_forwarder_peak_bytes": m_max,
                 "mcp_forwarder_peak_mib": mcp_peak_mib,
                 "combined_daemon_plus_mcp_mib": combined_peak_mib,
                 "cli_client_peak_mib": cli_peak_mib,
@@ -296,7 +320,8 @@ def main() -> int:
             "gates": {
                 "mcp_search_p95_lt_80ms": pct(mcp_search_sorted, 95.0) < 80.0,
                 "cli_search_p95_lt_80ms": pct(cli_search_sorted, 95.0) < 80.0,
-                "combined_footprint_lt_50_mib": combined_peak_mib < 50.0,
+                "mcp_forwarder_footprint_le_2_mib": m_max <= FORWARDER_BUDGET_BYTES,
+                "combined_footprint_lt_50_mib": (d_max + m_max) < 50 * 1024 * 1024,
                 "hook_to_mcp_evidence_parity": parity_ok,
                 "frozen_integrity_ok": pre_v1 == post_v1,
             },
@@ -315,13 +340,13 @@ def main() -> int:
             f"P95 `{summary['metrics']['mcp_read_evidence_p95_ms']} ms`\n"
             f"- CLI `rsvu search` E2E (N={len(cli_search_sorted)}): P50 `{summary['metrics']['cli_search_p50_ms']} ms`, "
             f"P95 `{summary['metrics']['cli_search_p95_ms']} ms` (< 80 ms)\n"
-            f"- Peak Memory Footprint: daemon `{daemon_peak_mib} MiB` + mcp-stdio `{mcp_peak_mib} MiB` = "
+            f"- `footprint -j` Peak Physical Footprint: daemon `{daemon_peak_mib} MiB` ({d_max} B) + mcp-stdio `{mcp_peak_mib} MiB` ({m_max} B <= 2 MiB) = "
             f"`{combined_peak_mib} MiB` (< 50 MiB), CLI client `{cli_peak_mib} MiB`\n"
             f"- `hook-cursor` (`beforeSubmitPrompt`) -> MCP `rsvu_read_evidence` Parity: `{parity_ok}` (`{hook_ms} ms`)\n"
             f"- All Gates Passed: `{summary['all_gates_passed']}`\n"
         )
         (out_dir / "drs205_cursor_mcp_report.md").write_text(report_md)
-        print(f"DRS-205 Cursor/MCP benchmark PASS -> {out_dir / 'drs205_cursor_mcp_report.md'}")
+        print(f"DRS-205 Cursor/MCP benchmark PASS={summary['all_gates_passed']} -> {out_dir / 'drs205_cursor_mcp_report.md'}")
         return 0 if summary["all_gates_passed"] else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

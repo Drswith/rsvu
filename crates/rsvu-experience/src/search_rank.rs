@@ -199,11 +199,19 @@ pub(crate) fn lookup_action_matched_messages(
              JOIN messages m
                ON m.host = a.host AND m.source_id = a.source_id
               AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
+              AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
              LEFT JOIN sessions s
                ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
              WHERE a.repo_id = ?1 AND a.worktree_id = ?2
                AND ((?3 != '' AND (a.rel_path = ?3 OR a.rel_path LIKE '%' || ?3))
                  OR (?4 != '' AND a.command_name LIKE ?4))
+               AND NOT EXISTS (
+                   SELECT 1 FROM decision_evidence de2
+                   JOIN decisions d2 ON d2.decision_id = de2.decision_id
+                   WHERE de2.host = m.host AND de2.source_id = m.source_id
+                     AND de2.session_id = m.session_id AND de2.message_id = m.message_id
+                     AND d2.status != 'active'
+               )
              ORDER BY m.created_at DESC
              LIMIT 16",
         )

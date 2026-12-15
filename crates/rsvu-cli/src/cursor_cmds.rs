@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rsvu_core::{ByteOffset, RsvuError, SessionId, SourceId, TurnSeq, resolve_scope};
+use rsvu_core::{ByteOffset, RsvuError, SessionId, SourceId, TurnSeq, resolve_scope, sha256_parts};
 use rsvu_experience::{
     EvidenceReadRequest, IngestExtractMode, WindowBudget, ingest_cursor_sqlite_and_extract,
     read_evidence_with_conn,
@@ -38,13 +38,21 @@ pub(crate) fn run_ingest_cursor(db_path: &Path, flags: &[OsString]) -> Result<()
         }
         None => None,
     };
-    let source_raw = parse_str_flag(flags, "--source-id").unwrap_or_else(|| {
-        cursor_db.file_name().map_or_else(
-            || "cursor-state.vscdb".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        )
-    });
-    let source_id = SourceId::parse(&source_raw)?;
+    let source_id = match parse_str_flag(flags, "--source-id") {
+        Some(raw) => SourceId::parse(&raw)?,
+        None => {
+            let abs = if cursor_db.is_absolute() {
+                cursor_db.clone()
+            } else {
+                parse_path_flag(flags, "--cwd")
+                    .map(|c| c.join(&cursor_db))
+                    .unwrap_or_else(|| cursor_db.clone())
+            };
+            let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+            let digest = sha256_parts(&[canon.as_os_str().as_encoded_bytes()]);
+            SourceId::parse(&format!("cursor-{}", &digest[..16]))?
+        }
+    };
     let mode = match parse_str_flag(flags, "--mode").as_deref() {
         None | Some("online") => IngestExtractMode::OnlineAppend,
         Some("offline") => IngestExtractMode::OfflineCatchup { segment_turns: 32 },
