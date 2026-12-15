@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "measured_at": "2026-12-15T18:06:38Z",
+  "host_env": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "model_calls_count": 0
+  },
+  "corpus_verification": {
+    "pre_sha256_ok": true,
+    "post_sha256_ok": true,
+    "public_tree_root_sha256": "053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd"
+  },
+  "alternating_1x": {
+    "S1_search": {
+      "rsvu": {
+        "runs": 20,
+        "wall_ms_p50": 7.963,
+        "wall_ms_p95": 9.253,
+        "wall_ms_max": 9.592,
+        "peak_footprint_mib_max": 2.532,
+        "peak_footprint_mib_p95": 2.516,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0
+      },
+      "deja_v0_25_5": {
+        "runs": 20,
+        "wall_ms_p50": 20.0,
+        "wall_ms_p95": 20.0,
+        "wall_ms_max": 20.0,
+        "peak_footprint_mib_max": 17.563,
+        "peak_footprint_mib_p95": 17.11,
+        "cpu_user_ms_p50": 20.0,
+        "cpu_sys_ms_p50": 0.0
+      }
+    },
+    "S2_hook_cold": {
+      "rsvu": {
+        "runs": 20,
+        "wall_ms_p50": 8.002,
+        "wall_ms_p95": 8.675,
+        "wall_ms_max": 9.222,
+        "peak_footprint_mib_max": 2.172,
+        "peak_footprint_mib_p95": 2.172,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0,
+        "rows_scanned_max": 18
+      },
+      "deja_v0_25_5": {
+        "runs": 20,
+        "wall_ms_p50": 50.0,
+        "wall_ms_p95": 60.0,
+        "wall_ms_max": 60.0,
+        "peak_footprint_mib_max": 21.782,
+        "peak_footprint_mib_p95": 21.719,
+        "cpu_user_ms_p50": 30.0,
+        "cpu_sys_ms_p50": 20.0
+      }
+    },
+    "S2_hook_warm_cli": {
+      "rsvu": {
+        "runs": 20,
+        "wall_ms_p50": 7.621,
+        "wall_ms_p95": 8.614,
+        "wall_ms_max": 8.626,
+        "peak_footprint_mib_max": 2.157,
+        "peak_footprint_mib_p95": 2.157,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0
+      },
+      "deja_v0_25_5": {
+        "runs": 20,
+        "wall_ms_p50": 50.0,
+        "wall_ms_p95": 60.0,
+        "wall_ms_max": 60.0,
+        "peak_footprint_mib_max": 21.501,
+        "peak_footprint_mib_p95": 21.032,
+        "cpu_user_ms_p50": 30.0,
+        "cpu_sys_ms_p50": 20.0
+      }
+    },
+    "S4_incr_append": {
+      "rsvu": {
+        "runs": 20,
+        "wall_ms_p50": 30.0,
+        "wall_ms_p95": 30.0,
+        "wall_ms_max": 30.0,
+        "peak_footprint_mib_max": 20.594,
+        "peak_footprint_mib_p95": 20.422,
+        "cpu_user_ms_p50": 20.0,
+        "cpu_sys_ms_p50": 0.0,
+        "disk_write_kib_p50": 0.0,
+        "disk_write_kib_p95": 0.0
+      },
+      "deja_v0_25_5": {
+        "runs": 20,
+        "wall_ms_p50": 230.0,
+        "wall_ms_p95": 240.0,
+        "wall_ms_max": 250.0,
+        "peak_footprint_mib_max": 64.282,
+        "peak_footprint_mib_p95": 63.173,
+        "cpu_user_ms_p50": 230.0,
+        "cpu_sys_ms_p50": 40.0,
+        "disk_write_kib_p50": 0.08,
+        "disk_write_kib_p95": 0.271
+      }
+    }
+  },
+  "scaling_rsvu": {
+    "1x": {
+      "S1_search": {
+        "runs": 20,
+        "wall_ms_p50": 7.963,
+        "wall_ms_p95": 9.253,
+        "wall_ms_max": 9.592,
+        "peak_footprint_mib_max": 2.532,
+        "peak_footprint_mib_p95": 2.516,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0
+      },
+      "S2_hook_cold": {
+        "runs": 20,
+        "wall_ms_p50": 8.002,
+        "wall_ms_p95": 8.675,
+        "wall_ms_max": 9.222,
+        "peak_footprint_mib_max": 2.172,
+        "peak_footprint_mib_p95": 2.172,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0,
+        "rows_scanned_max": 18
+      },
+      "S4_incr_append": {
+        "runs": 20,
+        "wall_ms_p50": 30.0,
+        "wall_ms_p95": 30.0,
+        "wall_ms_max": 30.0,
+        "peak_footprint_mib_max": 20.594,
+        "peak_footprint_mib_p95": 20.422,
+        "cpu_user_ms_p50": 20.0,
+        "cpu_sys_ms_p50": 0.0,
+        "disk_write_kib_p50": 0.0,
+        "disk_write_kib_p95": 0.0
+      }
+    },
+    "2x": {
+      "S1_search": {
+        "runs": 20,
+        "wall_ms_p50": 7.884,
+        "wall_ms_p95": 8.49,
+        "wall_ms_max": 8.842,
+        "peak_footprint_mib_max": 2.703,
+        "peak_footprint_mib_p95": 2.703,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0
+      },
+      "S2_hook_cold": {
+        "runs": 20,
+        "wall_ms_p50": 6.874,
+        "wall_ms_p95": 8.29,
+        "wall_ms_max": 8.329,
+        "peak_footprint_mib_max": 2.172,
+        "peak_footprint_mib_p95": 2.172,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0,
+        "rows_scanned_max": 18
+      },
+      "S4_incr_append": {
+        "runs": 20,
+        "wall_ms_p50": 30.0,
+        "wall_ms_p95": 30.0,
+        "wall_ms_max": 30.0,
+        "peak_footprint_mib_max": 7.61,
+        "peak_footprint_mib_p95": 5.953,
+        "cpu_user_ms_p50": 20.0,
+        "cpu_sys_ms_p50": 0.0,
+        "disk_write_kib_p50": 0.0,
+        "disk_write_kib_p95": 0.0
+      }
+    },
+    "5x": {
+      "S1_search": {
+        "runs": 20,
+        "wall_ms_p50": 8.065,
+        "wall_ms_p95": 8.573,
+        "wall_ms_max": 8.698,
+        "peak_footprint_mib_max": 2.719,
+        "peak_footprint_mib_p95": 2.719,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0
+      },
+      "S2_hook_cold": {
+        "runs": 20,
+        "wall_ms_p50": 7.449,
+        "wall_ms_p95": 8.374,
+        "wall_ms_max": 10.273,
+        "peak_footprint_mib_max": 2.203,
+        "peak_footprint_mib_p95": 2.172,
+        "cpu_user_ms_p50": 0.0,
+        "cpu_sys_ms_p50": 0.0,
+        "rows_scanned_max": 18
+      },
+      "S4_incr_append": {
+        "runs": 20,
+        "wall_ms_p50": 30.0,
+        "wall_ms_p95": 30.0,
+        "wall_ms_max": 30.0,
+        "peak_footprint_mib_max": 5.313,
+        "peak_footprint_mib_p95": 5.141,
+        "cpu_user_ms_p50": 20.0,
+        "cpu_sys_ms_p50": 0.0,
+        "disk_write_kib_p50": 0.0,
+        "disk_write_kib_p95": 0.0
+      }
+    }
+  },
+  "oracle_quality": {
+    "positive_total": 43,
+    "positive_all_hits": 43,
+    "confirmed_total": 39,
+    "confirmed_hits": 39,
+    "confirmed_hit5_pct": 100.0,
+    "untraceable_evidence": 0,
+    "negative_total": 110,
+    "negative_stratum_a_fp": 0,
+    "negative_stratum_a_total": 65,
+    "negative_stratum_a_pct": 0.0,
+    "negative_stratum_b_fp": 0,
+    "negative_stratum_b_total": 45,
+    "negative_stratum_b_pct": 0.0,
+    "negative_total_fp_pct": 0.0,
+    "negative_strong_directive_fp": 0,
+    "negative_errors": 0,
+    "privacy_forgetting_cases": 12
+  }
+}

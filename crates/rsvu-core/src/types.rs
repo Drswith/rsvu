@@ -234,6 +234,8 @@ pub enum AnchorKind {
     Symbol,
     /// CLI command name.
     Command,
+    /// Explicit error code identifier (`err:E_...`, `err:SQLITE_NOMEM`).
+    ErrorCode,
 }
 
 impl AnchorKind {
@@ -244,6 +246,7 @@ impl AnchorKind {
             Self::ConfigKey => "cfg",
             Self::Symbol => "sym",
             Self::Command => "cmd",
+            Self::ErrorCode => "err",
         }
     }
 }
@@ -285,7 +288,7 @@ impl TopicKey {
 
     /// Reconstructs a previously persisted `TopicKey` from SQLite storage.
     pub fn from_persisted(raw: &str) -> Result<Self, RsvuError> {
-        let valid_prefix = ["rule:", "path:", "cfg:", "sym:", "cmd:"]
+        let valid_prefix = ["rule:", "path:", "cfg:", "sym:", "cmd:", "err:"]
             .iter()
             .any(|p| raw.starts_with(p) && raw.len() > p.len());
         if !valid_prefix {

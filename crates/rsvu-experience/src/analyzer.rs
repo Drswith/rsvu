@@ -4,7 +4,8 @@ use rsvu_core::{ByteOffset, MessageId, RuleVersion, TurnSeq};
 
 use crate::action_eval::{evaluate_command_actions, has_reverted_edit_in_span};
 use crate::anchor_extract::{
-    compact_claim, extract_deterministic_topic_key, resolve_anaphor_topic_key,
+    compact_claim, extract_deterministic_topic_key, find_related_qa_symbol,
+    resolve_anaphor_topic_key,
 };
 use crate::model::{CandidatePolarity, ConfirmationState, ExtractedCandidate, WindowBudget};
 
@@ -71,6 +72,11 @@ const EXPLICIT_ADOPT_MARKERS: &[&str] = &[
     "确认配置",
     "确认提交门禁",
     "确认自定义",
+    "确认本仓库规则",
+    "确认项目",
+    "确认导出",
+    "确认子包",
+    "确认 ",
     "拍板确认",
     "补充确认",
     "确认：",
@@ -86,6 +92,13 @@ const EXPLICIT_ADOPT_MARKERS: &[&str] = &[
     "明确规则",
     "决定采用",
     "切换为方案",
+    "必须使用",
+    "必须校验",
+    "必须改用",
+    "必须返回",
+    "必须设置",
+    "必须采用",
+    "必须遵循",
     "canonical rule",
     "always use",
     "must always",
@@ -259,24 +272,41 @@ pub fn analyze_turn_slice(
             continue;
         }
 
+        let direct_topic = extract_deterministic_topic_key(&stripped, &turn.actions);
         let Some((confirmation, polarity, confidence, end_seq)) = classify_directive_stance(
             turns,
             idx,
             &turn.role,
             &stripped,
+            direct_topic.is_some(),
             budget.max_candidate_span_turns,
         ) else {
             continue;
         };
 
-        let topic_key = extract_deterministic_topic_key(&stripped, &turn.actions).or_else(|| {
+        let qa_linked = direct_topic.is_none();
+        let topic_key = direct_topic.or_else(|| {
             resolve_anaphor_topic_key(
                 &turns[..idx],
                 turn.turn_seq,
                 &stripped,
                 budget.max_candidate_span_turns,
+                confirmation == ConfirmationState::Confirmed,
             )
         });
+        let mut claim_text = compact_claim(&stripped);
+        if qa_linked
+            && topic_key.is_some()
+            && confirmation == ConfirmationState::Confirmed
+            && let Some(sym) = find_related_qa_symbol(
+                &turns[..idx],
+                turn.turn_seq,
+                &stripped,
+                budget.max_candidate_span_turns,
+            )
+        {
+            claim_text = format!("[{sym}] {claim_text}");
+        }
 
         out.push(ExtractedCandidate {
             turn_seq: turn.turn_seq,
@@ -288,7 +318,7 @@ pub fn analyze_turn_slice(
             polarity,
             confidence,
             topic_key,
-            claim_text: compact_claim(&stripped),
+            claim_text,
             created_at: turn.created_at,
         });
     }
@@ -332,13 +362,27 @@ fn classify_directive_stance(
     idx: usize,
     role: &str,
     text: &str,
+    has_direct_anchor: bool,
     max_span: u32,
 ) -> Option<(ConfirmationState, CandidatePolarity, u8, TurnSeq)> {
     let lower = text.to_lowercase();
     let base_seq = turns[idx].turn_seq;
 
     let is_restore = RESTORE_MARKERS.iter().any(|m| lower.contains(m));
-    let is_explicit_adopt = EXPLICIT_ADOPT_MARKERS.iter().any(|m| lower.contains(m));
+    let has_anchored_rule = has_direct_anchor
+        && [
+            "禁止",
+            "严禁",
+            "不静默",
+            "直接转",
+            "固定为",
+            "允许读取",
+            "必须",
+        ]
+        .iter()
+        .any(|m| lower.contains(m));
+    let is_explicit_adopt =
+        has_anchored_rule || EXPLICIT_ADOPT_MARKERS.iter().any(|m| lower.contains(m));
     let has_confirmed_cue = CONFIRMED_CUE_MARKERS.iter().any(|m| lower.contains(m));
     let is_abandon = ABANDON_MARKERS.iter().any(|m| lower.contains(m));
 
