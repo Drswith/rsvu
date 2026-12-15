@@ -26,3 +26,7 @@ rustc-ice-*.txt
 # macOS Finder metadata (must never enter frozen fixture directories)
 .DS_Store
 **/.DS_Store
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]

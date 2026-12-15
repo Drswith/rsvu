@@ -2735,16 +2735,30 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def is_recognized_frozen_corpus(target: Path) -> bool:
+def is_recognized_frozen_corpus(target: Path, verifier_script: Path) -> bool:
+    import subprocess
+
     manifest_file = target / "manifest.sha256.json"
     sums_file = target / "SHA256SUMS"
     if not manifest_file.is_file() or not sums_file.is_file():
         return False
+    # Refuse any symlink anywhere inside target before replacement
+    for p in target.rglob("*"):
+        if p.is_symlink():
+            return False
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    return data.get("corpus_id") == "rsvu-frozen-public-v1"
+    if data.get("corpus_id") != "rsvu-frozen-public-v1":
+        return False
+    # Verify complete integrity (hashes, exact file set, zero extra files) before allowing replacement
+    res = subprocess.run(
+        ["python3", str(verifier_script), "--root", str(target)],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
 
 
 def generate_into(stage_root: Path) -> tuple[dict[str, int], dict[str, int], str]:
@@ -2780,6 +2794,7 @@ def main() -> None:
     if args.out is None:
         out_root = Path(tempfile.mkdtemp(prefix="rsvu_frozen_v1_"))
         corpus_stats, oracle_summary, tree_root_sha256 = generate_into(out_root)
+        os.chmod(out_root, 0o755)
         subprocess.run(["python3", str(verifier_script), "--root", str(out_root)], check=True)
     else:
         raw_out = Path(os.path.expanduser(str(args.out)))
@@ -2802,36 +2817,41 @@ def main() -> None:
                 raise SystemExit(
                     f"Destination {out_root} exists and is non-empty; pass --force to replace it."
                 )
-            if not is_recognized_frozen_corpus(out_root):
+            if not is_recognized_frozen_corpus(out_root, verifier_script):
                 raise SystemExit(
-                    f"Refusing --force on unrecognized non-empty directory: {out_root} "
-                    "(missing valid rsvu-frozen-public-v1 manifest.sha256.json and SHA256SUMS)"
+                    f"Refusing --force on unverified/unrecognized directory: {out_root} "
+                    "(must pass full rsvu-frozen-public-v1 integrity check with zero extra files or symlinks)"
                 )
 
         out_root.parent.mkdir(parents=True, exist_ok=True)
         stage_root = Path(tempfile.mkdtemp(prefix=".rsvu_pub_stage_", dir=out_root.parent))
-        backup_root: Path | None = None
+        backup_holder: Path | None = None
+        backup_old: Path | None = None
+        swapped = False
         try:
             corpus_stats, oracle_summary, tree_root_sha256 = generate_into(stage_root)
             os.chmod(stage_root, 0o755)
             subprocess.run(["python3", str(verifier_script), "--root", str(stage_root)], check=True)
 
             if out_root.exists():
-                for dirpath, _, filenames in os.walk(out_root):
+                backup_holder = Path(tempfile.mkdtemp(prefix=".rsvu_pub_bak_", dir=out_root.parent))
+                backup_old = backup_holder / "old"
+                out_root.rename(backup_old)
+
+            stage_root.rename(out_root)
+            swapped = True
+
+            if backup_old is not None and backup_old.exists():
+                for dirpath, _, filenames in os.walk(backup_old):
                     os.chmod(dirpath, 0o755)
                     for fn in filenames:
                         os.chmod(Path(dirpath) / fn, 0o644)
-                backup_root = out_root.parent / f".rsvu_pub_bak_{os.getpid()}"
-                if backup_root.exists():
-                    shutil.rmtree(backup_root)
-                out_root.rename(backup_root)
-
-            stage_root.rename(out_root)
-            if backup_root is not None and backup_root.exists():
-                shutil.rmtree(backup_root)
+                shutil.rmtree(backup_holder)
         except Exception:
-            if backup_root is not None and backup_root.exists() and not out_root.exists():
-                backup_root.rename(out_root)
+            if not swapped and backup_old is not None and backup_old.exists() and not out_root.exists():
+                backup_old.rename(out_root)
+            if backup_holder is not None and backup_holder.exists() and not any(backup_holder.iterdir()):
+                backup_holder.rmdir()
             if stage_root.exists():
                 shutil.rmtree(stage_root, ignore_errors=True)
             raise

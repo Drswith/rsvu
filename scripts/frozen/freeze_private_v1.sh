@@ -98,7 +98,7 @@ DEJA_PARENT="$(dirname "$DEJA_SRC")"
 DEJA_BASE="$(basename "$DEJA_SRC")"
 
 python3 - "$DEJA_SRC" "$DEJA_PARENT" "$DEJA_BASE" "$STAGE_DIR" <<'PY'
-import subprocess, sys
+import hashlib, stat, subprocess, sys
 from pathlib import Path
 
 deja_src = Path(sys.argv[1])
@@ -106,20 +106,37 @@ deja_parent = Path(sys.argv[2])
 deja_base = sys.argv[3]
 stage_dir = Path(sys.argv[4])
 
-def snap_dir(root: Path) -> dict[str, tuple[int, int, int, int]]:
-    out: dict[str, tuple[int, int, int, int]] = {}
+def sha256_path(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+def snap_dir(root: Path) -> dict[str, tuple[int, int, int, int, str]]:
+    out: dict[str, tuple[int, int, int, int, str]] = {}
     for p in sorted(root.rglob("*")):
-        if p.is_file():
-            st = p.lstat()
-            out[p.relative_to(root).as_posix()] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"ERROR: Unsupported symlink inside DEJA_INDEX_SRC: {p.name}")
+        if stat.S_ISDIR(st.st_mode):
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"ERROR: Unsupported non-regular file inside DEJA_INDEX_SRC: {p.name}")
+        out[p.relative_to(root).as_posix()] = (
+            st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, sha256_path(p)
+        )
     return out
 
-def snap_sidecars() -> dict[str, tuple[Path, tuple[int, int, int, int]]]:
-    out: dict[str, tuple[Path, tuple[int, int, int, int]]] = {}
+def snap_sidecars() -> dict[str, tuple[Path, tuple[int, int, int, int, str]]]:
+    out: dict[str, tuple[Path, tuple[int, int, int, int, str]]] = {}
     for p in sorted(deja_parent.glob(f"{deja_base}.*")):
-        if p.is_file() and not p.name.endswith(".lock"):
-            st = p.lstat()
-            out[p.name] = (p, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+        if p.name.endswith(".lock"):
+            continue
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"ERROR: Unsupported sidecar file type: {p.name}")
+        out[p.name] = (p, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, sha256_path(p)))
     return out
 
 pre_tree = snap_dir(deja_src)
@@ -135,25 +152,32 @@ post_tree = snap_dir(deja_src)
 post_sidecars = snap_sidecars()
 
 if pre_tree != post_tree:
-    raise SystemExit("ERROR: DEJA_INDEX_SRC file set or metadata changed during copy; aborting")
+    raise SystemExit("ERROR: DEJA_INDEX_SRC file set, metadata, or digest changed during copy; aborting")
 if set(pre_sidecars.keys()) != set(post_sidecars.keys()):
     raise SystemExit("ERROR: Sidecar file set changed during copy; aborting")
 for name in pre_sidecars:
     if pre_sidecars[name][1] != post_sidecars[name][1]:
-        raise SystemExit("ERROR: Sidecar file metadata changed during copy; aborting")
+        raise SystemExit("ERROR: Sidecar file metadata or digest changed during copy; aborting")
 
-# Verify copied destination matches source byte sizes and complete file set
-copied_tree = {
-    p.relative_to(stage_dir / deja_base).as_posix(): p.lstat().st_size
-    for p in (stage_dir / deja_base).rglob("*")
-    if p.is_file()
-}
-if {k: v[2] for k, v in pre_tree.items()} != copied_tree:
-    raise SystemExit("ERROR: Copied index tree mismatch against source")
+# Verify copied destination matches source file set, byte sizes, and SHA-256 digests
+copied_tree: dict[str, tuple[int, str]] = {}
+for p in sorted((stage_dir / deja_base).rglob("*")):
+    st = p.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit("ERROR: Symlink found in copied index tree")
+    if stat.S_ISDIR(st.st_mode):
+        continue
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit("ERROR: Non-regular file found in copied index tree")
+    copied_tree[p.relative_to(stage_dir / deja_base).as_posix()] = (st.st_size, sha256_path(p))
+
+expected_tree = {k: (v[2], v[4]) for k, v in pre_tree.items()}
+if expected_tree != copied_tree:
+    raise SystemExit("ERROR: Copied index tree digest/size mismatch against source")
 for name, (_, meta) in pre_sidecars.items():
     dst_sc = stage_dir / name
-    if not dst_sc.is_file() or dst_sc.lstat().st_size != meta[2]:
-        raise SystemExit("ERROR: Copied sidecar mismatch against source")
+    if not dst_sc.is_file() or dst_sc.lstat().st_size != meta[2] or sha256_path(dst_sc) != meta[4]:
+        raise SystemExit("ERROR: Copied sidecar digest/size mismatch against source")
 
 print(f"Cloned index files: {len(pre_tree)}, sidecars: {len(pre_sidecars)}")
 PY
@@ -191,6 +215,10 @@ HOST_PATH_PATTERNS = [
     (re.compile(r"/Users/[A-Za-z0-9._-]+"), "/workspace/redacted_home"),
     (re.compile(r"/home/[A-Za-z0-9._-]+"), "/workspace/redacted_home"),
 ]
+SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:^|[_-])(password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth[_-]?header|cookie|credential|bearer)$"
+)
+REDACTED_PLACEHOLDER_RE = re.compile(r"^\[REDACTED(?:_[A-Z0-9]+)*\]$")
 POST_SECRET_CHECK = [
     re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9_]{16,}"),
@@ -215,17 +243,151 @@ def sanitize_str(s: str, counts: dict[str, int]) -> str:
         counts["paths"] += n
     return s
 
+def redact_sensitive_value(val: object, counts: dict[str, int]) -> object:
+    if isinstance(val, str):
+        if val == "" or REDACTED_PLACEHOLDER_RE.fullmatch(val):
+            return val
+        counts["fields"] += 1
+        return "[REDACTED_FIELD]"
+    if isinstance(val, list):
+        return [redact_sensitive_value(v, counts) for v in val]
+    if isinstance(val, dict):
+        return {
+            (sanitize_str(k, counts) if isinstance(k, str) else k): redact_sensitive_value(v, counts)
+            for k, v in val.items()
+        }
+    return val
+
 def sanitize_obj(obj: object, counts: dict[str, int]) -> object:
     if isinstance(obj, str):
         return sanitize_str(obj, counts)
     if isinstance(obj, list):
         return [sanitize_obj(v, counts) for v in obj]
     if isinstance(obj, dict):
-        return {
-            (sanitize_str(k, counts) if isinstance(k, str) else k): sanitize_obj(v, counts)
-            for k, v in obj.items()
-        }
+        out: dict[object, object] = {}
+        for k, v in obj.items():
+            clean_k = sanitize_str(k, counts) if isinstance(k, str) else k
+            if isinstance(k, str) and SENSITIVE_KEY_RE.search(k):
+                out[clean_k] = redact_sensitive_value(v, counts)
+            else:
+                out[clean_k] = sanitize_obj(v, counts)
+        for sub_field in ("arguments", "input", "output"):
+            if isinstance(out.get(sub_field), str):
+                try:
+                    parsed_sub = json.loads(out[sub_field])
+                    if isinstance(parsed_sub, (dict, list)):
+                        out[sub_field] = json.dumps(
+                            sanitize_obj(parsed_sub, counts), ensure_ascii=False, separators=(",", ":")
+                        )
+                except json.JSONDecodeError:
+                    pass
+        return out
     return obj
+
+def verify_field_policy(obj: object) -> None:
+    if isinstance(obj, list):
+        for item in obj:
+            verify_field_policy(item)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and SENSITIVE_KEY_RE.search(k):
+                if isinstance(v, str) and v != "" and not REDACTED_PLACEHOLDER_RE.fullmatch(v):
+                    raise SystemExit("ERROR: Post-sanitization field policy violation")
+                if isinstance(v, (list, dict)):
+                    verify_sensitive_leaves(v)
+            else:
+                verify_field_policy(v)
+        for sub_field in ("arguments", "input", "output"):
+            if isinstance(obj.get(sub_field), str):
+                try:
+                    parsed = json.loads(obj[sub_field])
+                    if isinstance(parsed, (dict, list)):
+                        verify_field_policy(parsed)
+                except json.JSONDecodeError:
+                    pass
+
+def verify_sensitive_leaves(val: object) -> None:
+    if isinstance(val, str):
+        if val != "" and not REDACTED_PLACEHOLDER_RE.fullmatch(val):
+            raise SystemExit("ERROR: Post-sanitization nested sensitive field violation")
+    elif isinstance(val, list):
+        for x in val:
+            verify_sensitive_leaves(x)
+    elif isinstance(val, dict):
+        for x in val.values():
+            verify_sensitive_leaves(x)
+
+VALID_RESPONSE_TYPES = {
+    "message",
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "reasoning",
+    "agent_message",
+}
+
+def _nonempty_str(v: object) -> bool:
+    return isinstance(v, str) and bool(v)
+
+def _valid_output_field(out: object) -> bool:
+    if isinstance(out, str):
+        return True
+    return isinstance(out, list) and all(isinstance(c, dict) for c in out)
+
+def is_valid_response_payload(pl: object) -> bool:
+    if not isinstance(pl, dict):
+        return False
+    ptype = pl.get("type")
+    if ptype == "message":
+        role = pl.get("role")
+        content = pl.get("content")
+        if role not in ("user", "assistant", "developer", "system"):
+            return False
+        if not isinstance(content, list) or not content:
+            return False
+        if not all(isinstance(c, dict) for c in content):
+            return False
+        return any(
+            (isinstance(c.get("text"), str) and len(c["text"].strip()) > 0)
+            or _nonempty_str(c.get("image_url"))
+            for c in content
+        )
+    if ptype == "function_call":
+        return (
+            _nonempty_str(pl.get("name"))
+            and (_nonempty_str(pl.get("call_id")) or _nonempty_str(pl.get("id")))
+            and isinstance(pl.get("arguments"), str)
+        )
+    if ptype == "function_call_output":
+        has_ref = _nonempty_str(pl.get("call_id")) or (
+            _nonempty_str(pl.get("name")) and _nonempty_str(pl.get("id"))
+        )
+        return has_ref and _valid_output_field(pl.get("output"))
+    if ptype == "custom_tool_call":
+        return (
+            _nonempty_str(pl.get("name"))
+            and (_nonempty_str(pl.get("call_id")) or _nonempty_str(pl.get("id")))
+            and isinstance(pl.get("input"), (str, dict))
+        )
+    if ptype == "custom_tool_call_output":
+        return (
+            (_nonempty_str(pl.get("call_id")) or _nonempty_str(pl.get("id")))
+            and _valid_output_field(pl.get("output"))
+        )
+    if ptype == "reasoning":
+        return (
+            isinstance(pl.get("summary"), list)
+            or isinstance(pl.get("encrypted_content"), str)
+            or isinstance(pl.get("content"), list)
+        )
+    if ptype == "agent_message":
+        content = pl.get("content")
+        return bool(content) and (
+            isinstance(content, str)
+            or (isinstance(content, list) and all(isinstance(c, dict) for c in content))
+        )
+    return False
 
 def validate_and_sanitize(path: Path) -> tuple[list[bytes], dict[str, int]] | None:
     pre_st = path.lstat()
@@ -247,7 +409,8 @@ def validate_and_sanitize(path: Path) -> tuple[list[bytes], dict[str, int]] | No
 
     has_meta = False
     valid_msgs = 0
-    counts = {"secrets": 0, "paths": 0}
+    valid_resp_bytes = 0
+    counts = {"secrets": 0, "paths": 0, "fields": 0}
     sanitized_lines: list[bytes] = []
 
     for idx, line in enumerate(lines):
@@ -258,12 +421,12 @@ def validate_and_sanitize(path: Path) -> tuple[list[bytes], dict[str, int]] | No
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
-            # Allow dropping only an incomplete trailing line without newline; reject internal corruption
             if is_last and not line.endswith("\n"):
                 continue
             return None
         if not isinstance(obj, dict) or "type" not in obj:
             return None
+        is_valid_resp = False
         if obj.get("type") == "session_meta":
             pl = obj.get("payload")
             if not isinstance(pl, dict) or not (pl.get("session_id") or pl.get("id")):
@@ -274,27 +437,36 @@ def validate_and_sanitize(path: Path) -> tuple[list[bytes], dict[str, int]] | No
             has_meta = True
         elif obj.get("type") == "response_item":
             pl = obj.get("payload")
-            if isinstance(pl, dict) and pl.get("type") in ("message", "function_call", "function_call_output"):
+            if isinstance(pl, dict) and pl.get("type") in VALID_RESPONSE_TYPES:
+                if not is_valid_response_payload(pl):
+                    return None
                 valid_msgs += 1
+                is_valid_resp = True
         clean_obj = sanitize_obj(obj, counts)
         if clean_obj.get("type") == "session_meta" and isinstance(clean_obj.get("payload"), dict):
             cwd = clean_obj["payload"].get("cwd")
             if isinstance(cwd, str) and cwd.startswith("/"):
                 clean_obj["payload"]["cwd"] = "/workspace/redacted_private"
         encoded = (json.dumps(clean_obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if is_valid_resp:
+            valid_resp_bytes += len(encoded)
         sanitized_lines.append(encoded)
 
     if not has_meta or valid_msgs == 0:
         return None
 
-    # Independent post-sanitization verification before accepting
+    # Independent post-sanitization verification (both regex patterns and semantic field policy)
     joined = b"".join(sanitized_lines).decode("utf-8")
     for pat_idx, pat in enumerate(POST_SECRET_CHECK):
         if pat.search(joined) is not None:
             raise SystemExit(f"ERROR: Post-sanitization leak check failed (rule_index={pat_idx})")
+    for enc in sanitized_lines:
+        verify_field_policy(json.loads(enc.decode("utf-8")))
 
+    counts["orig_bytes"] = len(raw_bytes)
     counts["valid_messages"] = valid_msgs
     counts["valid_bytes"] = sum(len(l) for l in sanitized_lines)
+    counts["valid_response_item_bytes"] = valid_resp_bytes
     return sanitized_lines, counts
 
 all_files: list[tuple[int, Path]] = []
@@ -305,7 +477,7 @@ for p in src_root.rglob("*.jsonl"):
         st = p.lstat()
     except OSError:
         continue
-    if st.st_size > 0:
+    if st.st_size > 0 and not p.is_symlink():
         all_files.append((st.st_size, p))
 
 if not all_files:
@@ -319,8 +491,9 @@ picked_meta: list[dict[str, object]] = []
 has_long = False
 total_secrets = 0
 total_paths = 0
+total_fields = 0
 
-for orig_sz, p in ordered:
+for _, p in ordered:
     if len(picked_meta) >= 3:
         break
     res = validate_and_sanitize(p)
@@ -329,15 +502,21 @@ for orig_sz, p in ordered:
     sanitized_lines, counts = res
     idx = len(picked_meta) + 1
     out_file = dst_root / f"session_{idx:02d}.jsonl"
-    out_file.write_bytes(b"".join(sanitized_lines))
+    payload_bytes = b"".join(sanitized_lines)
+    out_file.write_bytes(payload_bytes)
+    published_bytes = out_file.stat().st_size
     total_secrets += counts["secrets"]
     total_paths += counts["paths"]
-    if min_long_bytes <= counts["valid_bytes"] <= max_long_bytes or min_long_bytes <= orig_sz <= max_long_bytes:
+    total_fields += counts["fields"]
+    if min_long_bytes <= published_bytes <= max_long_bytes and counts["valid_response_item_bytes"] >= min_long_bytes:
         has_long = True
     picked_meta.append({
         "rel_path": f"real_codex_sessions/session_{idx:02d}.jsonl",
+        "orig_bytes": counts["orig_bytes"],
         "valid_messages": counts["valid_messages"],
         "valid_bytes": counts["valid_bytes"],
+        "valid_response_item_bytes": counts["valid_response_item_bytes"],
+        "published_bytes": published_bytes,
         "sanitized": True,
     })
 
@@ -345,34 +524,49 @@ if not picked_meta:
     raise SystemExit("ERROR: No valid UTF-8 Codex JSONL sessions passed structural validation")
 if not has_long:
     raise SystemExit(
-        f"ERROR: No valid long Codex session in [{min_long_bytes}, {max_long_bytes}] bytes"
+        f"ERROR: No valid published long Codex session in [{min_long_bytes}, {max_long_bytes}] bytes"
     )
 
 meta_out.write_text(json.dumps({
     "sessions": picked_meta,
     "redactions_secrets": total_secrets,
     "redactions_paths": total_paths,
+    "redactions_fields": total_fields,
+    "redaction_rule_version": "private-sanitize-v1",
 }, indent=2), encoding="utf-8")
-print(f"Sanitized Codex sessions: {len(picked_meta)}, secret_redactions: {total_secrets}, path_redactions: {total_paths}")
+print(
+    f"Sanitized Codex sessions: {len(picked_meta)}, "
+    f"secret_redactions: {total_secrets}, path_redactions: {total_paths}, field_redactions: {total_fields}"
+)
 PY
 
 # 4. Copy isomorphic workspaces & oracles from public frozen v1
 cp -R "$PUBLIC_FROZEN/workspaces" "$STAGE_DIR/workspaces"
 cp -R "$PUBLIC_FROZEN/oracles" "$STAGE_DIR/oracles"
 
-# 5. Generate manifest.sha256.json (with separated privacy tiers) and SHA256SUMS
+# 5. Generate manifest.sha256.json (excluding ONLY root manifests by rel_path) and SHA256SUMS
 python3 - "$STAGE_DIR" "$SESSION_META_JSON" <<'PY'
-import hashlib, json, sys
+import hashlib, json, stat, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
 sess_meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 Path(sys.argv[2]).unlink()
 
-files = sorted(
-    [p for p in root.rglob("*") if p.is_file() and p.name not in ("SHA256SUMS", "manifest.sha256.json")],
-    key=lambda p: p.relative_to(root).as_posix().encode("utf-8"),
-)
+all_non_manifest_files = []
+for p in root.rglob("*"):
+    st = p.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit(f"ERROR: Unsupported symlink in staging dir: {p.relative_to(root).as_posix()}")
+    if stat.S_ISDIR(st.st_mode):
+        continue
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"ERROR: Unsupported non-regular file in staging dir: {p.relative_to(root).as_posix()}")
+    rel = p.relative_to(root).as_posix()
+    if rel not in ("SHA256SUMS", "manifest.sha256.json"):
+        all_non_manifest_files.append(p)
+
+files = sorted(all_non_manifest_files, key=lambda p: p.relative_to(root).as_posix().encode("utf-8"))
 entries = []
 tree_hasher = hashlib.sha256()
 for p in files:
@@ -409,6 +603,10 @@ manifest = {
         "codex_replay_corpus": {
             "sanitized": True,
             "redaction_verified": True,
+            "redaction_rule_version": sess_meta["redaction_rule_version"],
+            "redactions_secrets": sess_meta["redactions_secrets"],
+            "redactions_paths": sess_meta["redactions_paths"],
+            "redactions_fields": sess_meta["redactions_fields"],
             "sessions": sess_meta["sessions"],
         },
     },
@@ -419,7 +617,10 @@ manifest = {
 (root / "manifest.sha256.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 sum_files = sorted(
-    [p for p in root.rglob("*") if p.is_file() and p.name != "SHA256SUMS"],
+    [
+        p for p in root.rglob("*")
+        if p.lstat().st_mode and stat.S_ISREG(p.lstat().st_mode) and p.relative_to(root).as_posix() != "SHA256SUMS"
+    ],
     key=lambda p: p.relative_to(root).as_posix().encode("utf-8"),
 )
 with (root / "SHA256SUMS").open("wb") as f:
@@ -427,6 +628,9 @@ with (root / "SHA256SUMS").open("wb") as f:
         rel = p.relative_to(root).as_posix()
         digest = hashlib.sha256(p.read_bytes()).hexdigest()
         f.write(f"{digest}  {rel}\n".encode("utf-8"))
+
+if len(sum_files) != len(entries) + 1:
+    raise SystemExit("ERROR: Manifest / SHA256SUMS coverage mismatch")
 print(f"Private snapshot manifest ready: files={len(entries)}, tree_root_sha256={manifest['tree_root_sha256']}")
 PY
 

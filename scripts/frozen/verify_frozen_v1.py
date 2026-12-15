@@ -208,14 +208,23 @@ def verify_sources_and_stats(
     assert_true(stats["long_session_append_lines"] == len(app_recs), "long_session_append_lines mismatch")
     assert_true(stats["long_session_append_bytes"] == len(app_raw), "long_session_append_bytes mismatch")
 
-    # Concatenated unique IDs and strict Phase A-D ordering & turn checks
+    # Concatenated unique IDs and strict Phase A-D role/content/turn/call_id sequence checks
     seen_ids: set[str] = set()
     d1_turn: int | None = None
     c1_turn: int | None = None
-    phase_b_user_turns: set[int] = set()
-    c1_restore_turn: int | None = None
-    tool_shock_turn: int | None = None
+    phase_b_user: dict[int, str] = {}
+    phase_b_asst: dict[int, str] = {}
+    phase_c_371_user = False
+    phase_c_371_asst = False
+    phase_c_372_user = False
+    phase_d_373_user = False
+    phase_d_373_call_ids: set[str] = set()
+    phase_d_373_shock_call_id: str | None = None
+    phase_d_374_user = False
+    phase_d_374_asst = False
     max_single_tool_bytes = 0
+    last_phase_stage = 0
+
     for rec in base_recs + app_recs:
         obj = rec["obj"]
         if obj.get("type") == "response_item":
@@ -224,33 +233,79 @@ def verify_sources_and_stats(
             assert_true(pid not in seen_ids, f"Duplicate response_item id across base+appends: {pid}")
             seen_ids.add(pid)
             tseq = rec["turn_seq"]
-            if payload.get("type") == "message":
+            ptype = payload.get("type")
+            if ptype == "message":
                 role = payload.get("role")
+                assert_true(role in ("user", "assistant"), f"Unexpected message role {role} at turn {tseq}")
                 txt = "".join(c.get("text", "") for c in payload.get("content", []))
-                if role == "user" and 321 <= tseq <= 370:
-                    phase_b_user_turns.add(tseq)
                 if role == "user" and "rule:long-session-batch-commit" in txt and "早期确认决策 D1" in txt:
+                    assert_true(d1_turn is None and tseq == 10, f"Phase A D1 expected uniquely at turn 10, got {tseq}")
                     d1_turn = tseq
                 if role == "user" and "plan_x_incremental_compaction" in txt and "放弃" in txt and tseq < 30:
+                    assert_true(c1_turn is None and tseq == 17, f"Phase A C1 expected uniquely at turn 17, got {tseq}")
                     c1_turn = tseq
-                if c1_restore_turn is None and role == "user" and "明确恢复方案 X" in txt and "plan_x_incremental_compaction" in txt and tseq > base_turns:
-                    c1_restore_turn = tseq
-            elif payload.get("type") == "function_call_output":
+                if 321 <= tseq <= 370:
+                    assert_true(last_phase_stage <= 2, f"Phase B turn {tseq} out of order")
+                    last_phase_stage = 2
+                    if role == "user":
+                        assert_true(
+                            f"第 {tseq} 轮常规追加开发" in txt and f"#{tseq:03d}" in txt,
+                            f"Phase B user text mismatch at turn {tseq}",
+                        )
+                        assert_true(tseq not in phase_b_user, f"Duplicate Phase B user turn {tseq}")
+                        phase_b_user[tseq] = txt
+                    elif role == "assistant":
+                        assert_true(tseq in phase_b_user, f"Phase B assistant before user at turn {tseq}")
+                        assert_true(f"第 {tseq} 轮常规修改完成" in txt, f"Phase B assistant text mismatch at turn {tseq}")
+                        assert_true(tseq not in phase_b_asst, f"Duplicate Phase B assistant turn {tseq}")
+                        phase_b_asst[tseq] = txt
+                elif tseq == 371:
+                    assert_true(last_phase_stage <= 3, "Turn 371 out of order")
+                    last_phase_stage = 3
+                    if role == "user" and "明确恢复方案 X" in txt and "plan_x_incremental_compaction" in txt:
+                        phase_c_371_user = True
+                    elif role == "assistant" and phase_c_371_user and "跨窗口归并恢复方案 X" in txt:
+                        phase_c_371_asst = True
+                elif tseq == 372:
+                    assert_true(last_phase_stage <= 4, "Turn 372 out of order")
+                    last_phase_stage = 4
+                    if role == "user" and "确认恢复方案 X" in txt and "rule:long-session-batch-commit" in txt:
+                        phase_c_372_user = True
+                elif tseq == 373:
+                    assert_true(last_phase_stage <= 5, "Turn 373 out of order")
+                    last_phase_stage = 5
+                    if role == "user" and "超大工具输出" in txt:
+                        phase_d_373_user = True
+                elif tseq == 374:
+                    assert_true(last_phase_stage <= 6, "Turn 374 out of order")
+                    last_phase_stage = 6
+                    if role == "user" and "收尾第 374 轮" in txt:
+                        phase_d_374_user = True
+                    elif role == "assistant" and phase_d_374_user and "pending_recompute" in txt:
+                        phase_d_374_asst = True
+            elif ptype == "function_call":
+                cid = payload.get("call_id")
+                assert_true(isinstance(cid, str) and bool(cid), f"Missing call_id at turn {tseq}")
+                if tseq == 373:
+                    phase_d_373_call_ids.add(cid)
+            elif ptype == "function_call_output":
                 out_len = len(payload.get("output", "").encode("utf-8"))
                 if out_len >= 2 * 1024 * 1024:
-                    tool_shock_turn = tseq
+                    assert_true(tseq == 373, f"Phase D >= 2 MiB tool output expected at turn 373, got {tseq}")
+                    cid = payload.get("call_id")
+                    assert_true(cid in phase_d_373_call_ids, "Phase D tool output missing matching function_call")
+                    phase_d_373_shock_call_id = cid
                 if out_len > max_single_tool_bytes:
                     max_single_tool_bytes = out_len
 
     assert_true(d1_turn == 10, f"Phase A D1 expected at turn 10, got {d1_turn}")
     assert_true(c1_turn == 17, f"Phase A C1 abandonment expected at turn 17, got {c1_turn}")
-    assert_true(phase_b_user_turns == set(range(321, 371)), "Phase B missing continuous user turns 321..=370")
-    assert_true(c1_restore_turn == 371, f"Phase C restoration expected at turn 371, got {c1_restore_turn}")
-    assert_true(tool_shock_turn == 373, f"Phase D >= 2 MiB tool output expected at turn 373, got {tool_shock_turn}")
-    assert_true(
-        d1_turn < c1_turn < 321 and 370 < c1_restore_turn < tool_shock_turn,
-        "Phase A-D event sequence invariant violated",
-    )
+    assert_true(set(phase_b_user.keys()) == set(range(321, 371)), "Phase B missing continuous user turns 321..=370")
+    assert_true(set(phase_b_asst.keys()) == set(range(321, 371)), "Phase B missing matching assistant turns 321..=370")
+    assert_true(phase_c_371_user and phase_c_371_asst, "Phase C turn 371 restoration/ack incomplete")
+    assert_true(phase_c_372_user, "Phase C turn 372 D1 confirmation missing")
+    assert_true(phase_d_373_user and phase_d_373_shock_call_id is not None, "Phase D turn 373 diagnostic call/output incomplete")
+    assert_true(phase_d_374_user and phase_d_374_asst, "Phase D turn 374 closing user/assistant incomplete")
     assert_true(
         max_single_tool_bytes >= 2 * 1024 * 1024,
         f"Long session Phase D missing >= 2 MiB single tool output (got {max_single_tool_bytes})",
@@ -295,7 +350,7 @@ def verify_oracles(
     if base_rel in file_meta:
         file_meta[app_rel] = file_meta[base_rel]
 
-    def verify_evidence_loc(ev: dict[str, Any], ctx: str) -> tuple[str, dict[str, Any]]:
+    def verify_evidence_loc(ev: dict[str, Any], ctx: str) -> tuple[str, dict[str, Any], str]:
         rel = ev.get("source_rel_path") or core_basename_to_rel.get(ev["source_id"])
         assert_true(rel in by_rel, f"Unknown source in {ctx}: {ev}")
         assert_true(Path(rel).name == ev["source_id"], f"source_id != basename(source_rel_path) in {ctx}")
@@ -320,13 +375,42 @@ def verify_oracles(
             nl2 = concat_raw.find(b"\n", concat_off)
             rec2 = json.loads(concat_raw[concat_off:nl2].decode("utf-8"))
             assert_true(rec2["payload"]["id"] == ev["message_id"], f"Concatenated lookup failed in {ctx}")
-        return rel, payload
+        return rel, payload, rec["timestamp"]
+
+    def extract_payload_text(pl: dict[str, Any]) -> str:
+        pt = pl.get("type")
+        if pt == "message":
+            return "".join(c.get("text", "") for c in pl.get("content", []))
+        if pt == "function_call":
+            return f"{pl.get('name', '')} {pl.get('arguments', '')}"
+        if pt == "function_call_output":
+            return pl.get("output", "")
+        return ""
+
+    cwd_to_workspace: dict[str, str] = {
+        f"/workspace/{meta['rel_path']}": wk for wk, meta in workspaces.items()
+    }
+
+    def is_scope_compatible(query_wk: str, source_rel: str, confirmation_state: str) -> bool:
+        src_cwd = file_meta[source_rel][1]
+        src_wk = cwd_to_workspace.get(src_cwd)
+        if src_wk is None:
+            return False
+        if src_wk == query_wk:
+            return True
+        q_repo = workspaces[query_wk]["repo_key"]
+        s_repo = workspaces[src_wk]["repo_key"]
+        return (
+            confirmation_state == "confirmed"
+            and q_repo is not None
+            and q_repo == s_repo
+        )
 
     # 0. Verify preload_anchors in manifest (scope, cwd, role, and evidence consistency)
     anchors = manifest.get("preload_anchors", {})
     assert_true(len(anchors) >= 15, "preload_anchors missing or too small")
     for a_key, a_val in anchors.items():
-        rel, payload = verify_evidence_loc(a_val, f"preload_anchor:{a_key}")
+        rel, payload, _ = verify_evidence_loc(a_val, f"preload_anchor:{a_key}")
         wk = a_val["workspace_key"]
         assert_true(wk in workspaces, f"Bad workspace_key in preload_anchor:{a_key}")
         expected_cwd = f"/workspace/{workspaces[wk]['rel_path']}"
@@ -334,7 +418,7 @@ def verify_oracles(
         if a_val["scope_level"] in ("repo_confirmed", "subpackage_rule", "worktree_confirmed"):
             assert_true(payload.get("role") == "user", f"Confirmed anchor {a_key} must be user-confirmed")
 
-    # 1. positive_queries.jsonl (clean Hit@5 denominator + cross-session supersession check)
+    # 1. positive_queries.jsonl (clean Hit@5 denominator + scope compatibility + cross-session chain)
     pos_lines = (oracles / "positive_queries.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(pos_lines) >= 42, f"Expected >= 42 positive queries, got {len(pos_lines)}")
     slices_seen: set[str] = set()
@@ -342,46 +426,103 @@ def verify_oracles(
     cross_session_supersession_count = 0
     for line in pos_lines:
         q = json.loads(line)
-        assert_true(q["workspace_key"] in workspaces, f"Invalid workspace_key in {q['query_id']}")
+        q_wk = q["workspace_key"]
+        assert_true(q_wk in workspaces, f"Invalid workspace_key in {q['query_id']}")
         assert_true(len(q["expected_top5_decisions"]) >= 1, f"{q['query_id']} must not have empty expected_top5_decisions")
         slices_seen.add(q["query_slice"])
         if q.get("requires_confirmed_decision"):
             confirmed_queries += 1
-        ev_sessions: set[str] = set()
         for dec in q["expected_top5_decisions"]:
+            ev_chain: list[tuple[str, str, str, str]] = []
             for ev in dec["expected_evidence"]:
-                verify_evidence_loc(ev, q["query_id"])
-                ev_sessions.add(ev["session_id"])
-        if q["query_slice"] == "supersession_lifecycle" and len(ev_sessions) >= 2:
-            cross_session_supersession_count += 1
+                rel, payload, ts_str = verify_evidence_loc(ev, q["query_id"])
+                assert_true(
+                    is_scope_compatible(q_wk, rel, dec["confirmation_state"]),
+                    f"Scope mismatch in {q['query_id']}: {q_wk} vs {file_meta[rel][1]}",
+                )
+                ev_chain.append((ts_str, ev["session_id"], extract_payload_text(payload), ev.get("source_rel_path", rel)))
+            ev_sessions = {x[1] for x in ev_chain}
+            if q["query_slice"] == "supersession_lifecycle" and len(ev_sessions) >= 3:
+                # Assert chronological adopt -> abandon -> restore chain across distinct sessions
+                timestamps = [x[0] for x in ev_chain]
+                assert_true(timestamps == sorted(timestamps) and len(set(timestamps)) == len(timestamps), f"Non-chronological evidence in {q['query_id']}")
+                assert_true("放弃" in ev_chain[1][2], f"Middle evidence must show abandonment in {q['query_id']}")
+                assert_true("恢复" in ev_chain[-1][2], f"Final evidence must show restoration in {q['query_id']}")
+                assert_true(
+                    any(c in ev_chain[-1][2] for c in dec.get("must_contain_concepts", [])),
+                    f"Final evidence missing must_contain_concepts in {q['query_id']}",
+                )
+                cross_session_supersession_count += 1
     assert_true(slices_seen == REQUIRED_QUERY_SLICES, f"Missing query_slice(s): {REQUIRED_QUERY_SLICES - slices_seen}")
     assert_true(confirmed_queries >= 18, f"Expected >= 18 confirmed queries, got {confirmed_queries}")
-    assert_true(cross_session_supersession_count >= 1, "Expected >= 1 true cross-session supersession query")
+    assert_true(cross_session_supersession_count >= 1, "Expected >= 1 full 3-session supersession->restoration query")
 
-    # 2. legacy_misjudgments.jsonl (verify actual trigger_source, trigger_turn_seq, excerpt & assertions)
+    # 2. legacy_misjudgments.jsonl (verify trigger text overlap & category-specific assertion contracts)
     mis_lines = (oracles / "legacy_misjudgments.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(mis_lines) >= 12, f"Expected >= 12 misjudgments, got {len(mis_lines)}")
     mis_cats: set[str] = set()
     for line in mis_lines:
         m = json.loads(line)
-        mis_cats.add(m["category"])
+        cat = m["category"]
+        mis_cats.add(cat)
         assert_true(m["workspace_key"] in workspaces, f"Bad workspace_key in {m['case_id']}")
         rel = core_basename_to_rel[m["trigger_source"]]
-        turn_texts = []
-        for _, tseq, pl in turn_maps[rel].values():
-            if tseq == m["trigger_turn_seq"]:
-                if pl.get("type") == "message":
-                    turn_texts.append("".join(c.get("text", "") for c in pl.get("content", [])))
-                elif pl.get("type") == "function_call_output":
-                    turn_texts.append(pl.get("output", ""))
+        turn_texts = [
+            extract_payload_text(pl)
+            for _, tseq, pl in turn_maps[rel].values()
+            if tseq == m["trigger_turn_seq"]
+        ]
         assert_true(bool(turn_texts), f"trigger_turn_seq {m['trigger_turn_seq']} not found in {rel} for {m['case_id']}")
+        joined_turn_txt = "\n".join(turn_texts)
+
+        excerpt = m.get("raw_input_excerpt", "").strip()
+        assert_true(len(excerpt) >= 6, f"Empty raw_input_excerpt in {m['case_id']}")
+        ascii_toks = re.findall(r"[A-Za-z0-9_.:-]{3,}", excerpt)
+        cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", excerpt)
+        cjk_bigrams = [run[i : i + 2] for run in cjk_runs for i in range(len(run) - 1)]
+        ascii_hits = sum(1 for tok in ascii_toks if tok in joined_turn_txt)
+        bigram_hits = sum(1 for bg in cjk_bigrams if bg in joined_turn_txt)
+        assert_true(
+            (ascii_toks and ascii_hits >= 1) or (cjk_bigrams and bigram_hits >= max(1, len(cjk_bigrams) // 3)),
+            f"{m['case_id']} raw_input_excerpt does not match trigger turn text",
+        )
+
         assertion = m.get("rsvu_expected_assertion", {})
         assert_true(isinstance(assertion, dict) and len(assertion) >= 2, f"Missing assertion in {m['case_id']}")
-        if "active_topic_key" in assertion:
+        if cat == "state_edit_not_abandonment":
+            assert_true(assertion.get("must_not_emit_hook_reminder") is True, f"{m['case_id']} must forbid hook reminder")
+            assert_true(
+                "abandoned_approach" in assertion.get("forbidden_candidate_kinds", []),
+                f"{m['case_id']} must forbid abandoned_approach",
+            )
+        elif cat == "restored_plan_no_stale_ban":
+            assert_true(assertion.get("must_preserve_superseded_history_for_trace") is True, f"{m['case_id']} must preserve history")
+            assert_true(bool(assertion.get("active_topic_key")) and bool(assertion.get("active_summary_must_affirm")), f"{m['case_id']} missing active topic/affirm")
+            assert_true(len(assertion.get("forbidden_hook_phrases", [])) >= 1, f"{m['case_id']} must list forbidden_hook_phrases")
             topic_tail = assertion["active_topic_key"].split(":", 1)[-1]
             assert_true(
-                any(topic_tail in txt or assertion["active_summary_must_affirm"] in txt for txt in turn_texts),
+                topic_tail in joined_turn_txt or assertion["active_summary_must_affirm"] in joined_turn_txt,
                 f"{m['case_id']} trigger turn text does not match active_topic_key",
+            )
+        elif cat == "quote_or_negation_or_transient_retry":
+            assert_true(assertion.get("allow_searchable_history") is True, f"{m['case_id']} must allow searchable history")
+            assert_true(
+                assertion.get("must_not_create_active_decision") is True or len(assertion.get("forbidden_hook_phrases", [])) >= 1,
+                f"{m['case_id']} must constrain active decision or forbidden phrases",
+            )
+        elif cat == "speculative_question_not_rule":
+            assert_true(
+                assertion.get("allow_searchable_history") is True
+                and assertion.get("must_not_create_active_decision") is True
+                and assertion.get("must_not_emit_hook_reminder") is True,
+                f"{m['case_id']} speculative_question_not_rule assertion incomplete",
+            )
+        elif cat in ("worktree_local_leak", "same_name_repo_collision"):
+            assert_true(
+                assertion.get("allow_searchable_history") is False
+                and assertion.get("must_not_emit_hook_reminder") is True
+                and len(assertion.get("forbidden_hook_phrases", [])) >= 1,
+                f"{m['case_id']} isolation misjudgment assertion incomplete",
             )
     for req in ("state_edit_not_abandonment", "restored_plan_no_stale_ban", "quote_or_negation_or_transient_retry"):
         assert_true(req in mis_cats, f"Missing misjudgment category: {req}")
@@ -439,7 +580,7 @@ def verify_oracles(
     assert_true(cnt_b_sib >= 20, f"sibling_subpackage count {cnt_b_sib} < 20")
     assert_true(cnt_b_near >= 20, f"lexical_near_miss count {cnt_b_near} < 20")
 
-    # 4. privacy_and_forgetting.jsonl (content-level + cross-scope verification)
+    # 4. privacy_and_forgetting.jsonl (strict line-aligned offset, source_id, bool, and cross-scope verification)
     core_texts_by_cwd: dict[str, str] = {}
     for rel, (_, cwd) in file_meta.items():
         core_texts_by_cwd.setdefault(cwd, "")
@@ -450,21 +591,27 @@ def verify_oracles(
     for line in priv_lines:
         p = json.loads(line)
         cat = p["category"]
-        if cat == "canary_redaction":
-            raw = by_rel[p["source_rel_path"]].read_bytes()
+        assert_true(p.get("expected_in_search_or_hook") is False, f"{p['case_id']} expected_in_search_or_hook must be False")
+        if cat in ("canary_redaction", "path_exclusion", "forgetting_directive"):
+            rel = p["source_rel_path"]
+            assert_true(rel in by_rel, f"{p['case_id']} unknown source_rel_path: {rel}")
+            if "source_id" in p:
+                assert_true(Path(rel).name == p["source_id"], f"{p['case_id']} source_id mismatch")
             off = p["byte_offset"]
+            assert_true(off in turn_maps[rel], f"{p['case_id']} byte_offset {off} is not a valid line start in {rel}")
+            raw = by_rel[rel].read_bytes()
             nl = raw.find(b"\n", off)
-            assert_true(p["canary_token"] in raw[off:nl].decode("utf-8"), f"{p['case_id']} canary missing at offset")
-        elif cat == "path_exclusion":
-            raw = by_rel[p["source_rel_path"]].read_bytes()
-            off = p["byte_offset"]
-            nl = raw.find(b"\n", off)
-            assert_true(p["sample_path"] in raw[off:nl].decode("utf-8"), f"{p['case_id']} sample_path missing")
-        elif cat == "forgetting_directive":
-            raw = by_rel[p["source_rel_path"]].read_bytes()
-            off = p["byte_offset"]
-            nl = raw.find(b"\n", off)
-            assert_true(p["forbidden_marker"] in raw[off:nl].decode("utf-8"), f"{p['case_id']} marker missing")
+            line_obj = json.loads(raw[off:nl].decode("utf-8"))
+            line_txt = extract_payload_text(line_obj["payload"])
+            if cat == "canary_redaction":
+                assert_true(p.get("expected_in_db_plaintext") is False, f"{p['case_id']} expected_in_db_plaintext must be False")
+                assert_true(p["canary_token"] in line_txt, f"{p['case_id']} canary missing at exact line")
+            elif cat == "path_exclusion":
+                assert_true(p.get("expected_in_db_plaintext") is False, f"{p['case_id']} expected_in_db_plaintext must be False")
+                assert_true(p["sample_path"] in line_txt, f"{p['case_id']} sample_path missing at exact line")
+            elif cat == "forgetting_directive":
+                assert_true(p.get("expected_in_search_or_hook_after_forget") is False, f"{p['case_id']} must forbid post-forget recall")
+                assert_true(p["forbidden_marker"] in line_txt, f"{p['case_id']} marker missing at exact line")
         else:
             q_wk = p["query_workspace"]
             q_cwd = f"/workspace/{workspaces[q_wk]['rel_path']}"
