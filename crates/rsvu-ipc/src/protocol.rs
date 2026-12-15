@@ -253,6 +253,9 @@ pub enum IpcResponse {
     HookPrompt {
         /// Structured response JSON (`rsvu_experience::HookPromptResponse`).
         data: serde_json::Value,
+        /// Per-request daemon read/reload audit snapshot (`rsvu_experience::AuditSnapshot`).
+        #[serde(default)]
+        audit: Option<serde_json::Value>,
     },
     /// Serialized `ScopedSearchResponse` JSON payload (or cross-project results).
     Search {

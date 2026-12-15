@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
 
-use crate::client::{IpcClient, connect_or_spawn_daemon};
+use crate::client::{IpcClient, connect_or_spawn_daemon_with_hello};
 use crate::lock::AdvisoryLock;
 use crate::protocol::{
     IPC_PROTOCOL_VERSION, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
@@ -108,8 +108,15 @@ pub fn connect_or_upgrade_daemon<S: AsRef<OsStr>>(
 
             wait_until_daemon_lock_released(paths, policy.lock_release_timeout)?;
 
-            let mut client =
-                connect_or_spawn_daemon(paths, daemon_bin, daemon_args, policy.connect_timeout)?;
+            let mut client = connect_or_spawn_daemon_with_hello(
+                paths,
+                daemon_bin,
+                daemon_args,
+                &policy.client_version,
+                policy.min_protocol,
+                policy.max_protocol,
+                policy.connect_timeout,
+            )?;
             let (server_version, _, _) = client.hello_with_config(
                 &policy.client_version,
                 policy.min_protocol,

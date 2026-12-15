@@ -36,6 +36,43 @@ impl IpcClient {
         Self::from_stream(stream, timeout)
     }
 
+    /// Connects to `socket_path` enforcing an absolute `deadline` across connect and subsequent I/O.
+    pub fn connect_until(socket_path: &Path, deadline: Instant) -> Result<Self, RsvuError> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: "timed_out".to_owned(),
+            });
+        }
+        Self::connect(socket_path, rem)
+    }
+
+    /// Updates both read and write socket timeouts and call deadline for subsequent RPCs.
+    pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), RsvuError> {
+        if timeout.is_zero() {
+            return Err(RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: "timed_out".to_owned(),
+            });
+        }
+        self.timeout = timeout;
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: e.kind().to_string(),
+            })?;
+        self.writer
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| RsvuError::Storage {
+                category: "ipc_timeout",
+                detail: e.kind().to_string(),
+            })?;
+        Ok(())
+    }
+
     fn from_stream(stream: UnixStream, timeout: Duration) -> Result<Self, RsvuError> {
         stream
             .set_read_timeout(Some(timeout))
@@ -271,8 +308,32 @@ pub fn connect_or_spawn_daemon<S: AsRef<OsStr>>(
     daemon_args: &[S],
     timeout: Duration,
 ) -> Result<IpcClient, RsvuError> {
+    connect_or_spawn_daemon_with_hello(
+        paths,
+        daemon_bin,
+        daemon_args,
+        env!("CARGO_PKG_VERSION"),
+        MIN_COMPAT_PROTOCOL_VERSION,
+        IPC_PROTOCOL_VERSION,
+        timeout,
+    )
+}
+
+/// Connects to an active daemon or coordinates under `startup.lock`, verifying `Hello` compatibility
+/// against the caller-supplied version and protocol bounds.
+pub fn connect_or_spawn_daemon_with_hello<S: AsRef<OsStr>>(
+    paths: &RuntimePaths,
+    daemon_bin: &Path,
+    daemon_args: &[S],
+    client_version: &str,
+    min_protocol: u32,
+    max_protocol: u32,
+    timeout: Duration,
+) -> Result<IpcClient, RsvuError> {
     if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
-        && client.hello().is_ok()
+        && client
+            .hello_with_config(client_version, min_protocol, max_protocol)
+            .is_ok()
     {
         return Ok(client);
     }
@@ -282,19 +343,23 @@ pub fn connect_or_spawn_daemon<S: AsRef<OsStr>>(
     let mut startup_guard: Option<AdvisoryLock> = None;
 
     loop {
-        if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
-            && client.hello().is_ok()
-        {
-            return Ok(client);
+        if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout) {
+            match client.hello_with_config(client_version, min_protocol, max_protocol) {
+                Ok(_) => return Ok(client),
+                Err(err @ RsvuError::ProtocolMismatch { .. }) => return Err(err),
+                Err(_) => {}
+            }
         }
 
         if startup_guard.is_none()
             && let Some(guard) = AdvisoryLock::try_acquire_exclusive(&paths.startup_lock_path)?
         {
-            if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout)
-                && client.hello().is_ok()
-            {
-                return Ok(client);
+            if let Ok(mut client) = IpcClient::connect(&paths.socket_path, timeout) {
+                match client.hello_with_config(client_version, min_protocol, max_protocol) {
+                    Ok(_) => return Ok(client),
+                    Err(err @ RsvuError::ProtocolMismatch { .. }) => return Err(err),
+                    Err(_) => {}
+                }
             }
             let _child = Command::new(daemon_bin)
                 .args(daemon_args)

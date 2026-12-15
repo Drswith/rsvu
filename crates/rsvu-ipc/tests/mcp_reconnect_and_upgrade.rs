@@ -186,3 +186,95 @@ fn bridge_reconnects_on_next_request_without_replaying_old_inflight_and_exits_on
     );
     Ok(())
 }
+
+#[test]
+fn deferred_cancelled_request_is_dropped_and_unnegotiated_init_does_not_duplicate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut host_w, host_r) = UnixStream::pair()?;
+    let (stdout_r, stdout_w) = UnixStream::pair()?;
+    let (core1_cli, core1_srv) = UnixStream::pair()?;
+    let (core2_cli, mut core2_srv) = UnixStream::pair()?;
+
+    let mut reconnector = MockSequenceReconnector {
+        outcomes: vec![ReconnectOutcome::Reconnected {
+            stream: core2_cli,
+            trailing: Vec::new(),
+        }],
+        observed_init_versions: Vec::new(),
+    };
+
+    let bridge = std::thread::spawn(move || {
+        run_poll_bridge_with_reconnect(
+            &host_r,
+            &stdout_w,
+            None,
+            core1_cli,
+            &[],
+            ForwarderConfig::default(),
+            &mut reconnector,
+        )
+    });
+
+    // Drop core #1 immediately before ANY initialize succeeded.
+    let _ = core1_srv.shutdown(Shutdown::Both);
+    drop(core1_srv);
+    std::thread::sleep(Duration::from_millis(25));
+
+    let c2_thread = std::thread::spawn(move || -> Result<Vec<serde_json::Value>, String> {
+        let mut rdr = BufReader::new(core2_srv.try_clone().map_err(|e| e.to_string())?);
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let mut s = String::new();
+            let n = rdr.read_line(&mut s).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let v: serde_json::Value = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+            if v.get("method").and_then(serde_json::Value::as_str) == Some("initialize") {
+                core2_srv
+                    .write_all(
+                        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}\n",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let _ = core2_srv.flush();
+            }
+            received.push(v);
+        }
+        Ok(received)
+    });
+
+    // Send first initialize + request id=2 + immediate cancel(2) while disconnected.
+    host_w.write_all(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n\
+          {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n\
+          {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2}}\n",
+    )?;
+    host_w.flush()?;
+
+    let mut out_rdr = BufReader::new(stdout_r);
+    let mut out_line = String::new();
+    let _ = out_rdr.read_line(&mut out_line)?;
+    let init_resp: serde_json::Value = serde_json::from_str(&out_line)?;
+    assert_eq!(init_resp["id"], 1);
+
+    drop(host_w);
+    let _ = bridge.join().map_err(|_| "bridge join")??;
+    let c2_msgs = c2_thread.join().map_err(|_| "c2 join")??;
+    let init_count = c2_msgs
+        .iter()
+        .filter(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("initialize"))
+        .count();
+    assert_eq!(
+        init_count, 1,
+        "initialize must not be replayed twice: {c2_msgs:?}"
+    );
+    let ping2_count = c2_msgs
+        .iter()
+        .filter(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("ping"))
+        .count();
+    assert_eq!(
+        ping2_count, 0,
+        "cancelled deferred request id=2 must not run: {c2_msgs:?}"
+    );
+    Ok(())
+}

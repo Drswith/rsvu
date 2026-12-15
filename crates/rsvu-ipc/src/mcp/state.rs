@@ -231,7 +231,9 @@ impl McpForwarderState {
         if is_blank_line(&line) {
             return;
         }
-        self.session_cache.observe_host_frame(&line);
+        if !self.core_disconnected {
+            self.session_cache.observe_host_frame(&line);
+        }
         match classify_jsonrpc_line(&line) {
             JsonRpcFrameKind::Request { id, .. } => {
                 if self.core_disconnected {
@@ -270,6 +272,8 @@ impl McpForwarderState {
             }
             JsonRpcFrameKind::CancelNotification { request_id } => {
                 if let Some(ref target_id) = request_id {
+                    self.deferred_reconnect_requests
+                        .retain(|(id, _)| id != target_id);
                     self.tracker.cancel_request(
                         Direction::HostToCore,
                         target_id,

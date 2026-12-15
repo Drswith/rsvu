@@ -266,7 +266,7 @@ fn parse_optional_bool(
 
 fn map_ipc_to_mcp_tool(id: &JsonRpcId, resp: IpcResponse) -> (Vec<u8>, Option<&'static str>) {
     match resp {
-        IpcResponse::Search { data, .. } | IpcResponse::HookPrompt { data } => {
+        IpcResponse::Search { data, .. } | IpcResponse::HookPrompt { data, .. } => {
             let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
             let result = json!({
                 "content": [{ "type": "text", "text": text }],

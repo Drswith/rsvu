@@ -94,13 +94,13 @@ pub(crate) fn run_hook_prompt_ipc(
         .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
         .max(10);
     let budget = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(u64::MAX));
-    let remaining = budget.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
+    let deadline = started + budget;
+    if Instant::now() >= deadline {
         write_degraded("ipc_timeout");
         return ExitCode::SUCCESS;
     }
 
-    let mut client = match IpcClient::connect(&socket_path, remaining) {
+    let mut client = match IpcClient::connect_until(&socket_path, deadline) {
         Ok(c) => c,
         Err(err) => {
             write_degraded(map_connect_or_call_degraded_reason(&err));
@@ -108,12 +108,18 @@ pub(crate) fn run_hook_prompt_ipc(
         }
     };
 
+    let rem_hello = deadline.saturating_duration_since(Instant::now());
+    if client.set_io_timeout(rem_hello).is_err() {
+        write_degraded("ipc_timeout");
+        return ExitCode::SUCCESS;
+    }
     if let Err(err) = client.hello() {
         write_degraded(map_connect_or_call_degraded_reason(&err));
         return ExitCode::SUCCESS;
     }
 
-    if started.elapsed() >= budget {
+    let rem_call = deadline.saturating_duration_since(Instant::now());
+    if client.set_io_timeout(rem_call).is_err() {
         write_degraded("ipc_timeout");
         return ExitCode::SUCCESS;
     }
@@ -137,11 +143,14 @@ pub(crate) fn run_hook_prompt_ipc(
     };
 
     match client.call(req) {
-        Ok(IpcResponse::HookPrompt { data }) => {
+        Ok(IpcResponse::HookPrompt { data, audit }) => {
             let Ok(resp) = serde_json::from_value::<HookPromptResponse>(data) else {
                 write_degraded("invalid_daemon_response");
                 return ExitCode::SUCCESS;
             };
+            let decoded_audit = audit
+                .and_then(|v| serde_json::from_value::<AuditSnapshot>(v).ok())
+                .unwrap_or_default();
             if !resp.formatted_context.is_empty() {
                 let mut out = io::stdout().lock();
                 let _ = write!(out, "{}", resp.formatted_context);
@@ -157,7 +166,7 @@ pub(crate) fn run_hook_prompt_ipc(
                     context_chars: resp.formatted_context.chars().count(),
                     elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                     degraded_reason: resp.degraded_reason,
-                    audit: AuditSnapshot::default(),
+                    audit: decoded_audit,
                 };
                 if let Ok(encoded) = serde_json::to_vec_pretty(&log) {
                     let _ = std::fs::write(p, encoded);
@@ -189,7 +198,8 @@ pub(crate) fn run_search_ipc(flags: &[OsString]) -> Result<(), RsvuError> {
             reason: "missing required --query <TEXT> argument".to_owned(),
         })?;
     let limit = parse_usize_flag(flags, "--limit").unwrap_or(5).max(1);
-    let mut client = connect_and_hello(flags)?;
+    let (mut client, deadline) = connect_and_hello(flags)?;
+    client.set_io_timeout(deadline.saturating_duration_since(Instant::now()))?;
     match client.call(IpcRequest::Search {
         ctx,
         query,
@@ -221,7 +231,8 @@ pub(crate) fn run_query_project_ipc(flags: &[OsString]) -> Result<(), RsvuError>
     };
     let max_items = parse_usize_flag(flags, "--max-items").unwrap_or(5);
     let max_context_chars = parse_usize_flag(flags, "--max-chars").unwrap_or(1200);
-    let mut client = connect_and_hello(flags)?;
+    let (mut client, deadline) = connect_and_hello(flags)?;
+    client.set_io_timeout(deadline.saturating_duration_since(Instant::now()))?;
     match client.call(IpcRequest::QueryProject {
         ctx,
         prompt,
@@ -230,7 +241,7 @@ pub(crate) fn run_query_project_ipc(flags: &[OsString]) -> Result<(), RsvuError>
         max_context_chars,
         include_global_rules,
     })? {
-        IpcResponse::HookPrompt { data } => write_json_stdout(&data),
+        IpcResponse::HookPrompt { data, .. } => write_json_stdout(&data),
         IpcResponse::Error(err) => Err(map_ipc_error_to_rsvu(err.code)),
         _ => Err(RsvuError::Storage {
             category: "ipc_unexpected_response",
@@ -239,15 +250,17 @@ pub(crate) fn run_query_project_ipc(flags: &[OsString]) -> Result<(), RsvuError>
     }
 }
 
-fn connect_and_hello(flags: &[OsString]) -> Result<IpcClient, RsvuError> {
+fn connect_and_hello(flags: &[OsString]) -> Result<(IpcClient, Instant), RsvuError> {
     let socket_path = resolve_socket_path(flags)?;
     let timeout_ms = parse_usize_flag(flags, "--timeout-ms")
         .unwrap_or(DEFAULT_CLI_IPC_TIMEOUT_MS)
         .max(10);
     let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(u64::MAX));
-    let mut client = IpcClient::connect(&socket_path, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let mut client = IpcClient::connect_until(&socket_path, deadline)?;
+    client.set_io_timeout(deadline.saturating_duration_since(Instant::now()))?;
     let _ = client.hello()?;
-    Ok(client)
+    Ok((client, deadline))
 }
 
 fn parse_ipc_identity(flags: &[OsString]) -> Result<(RequestContext, bool), RsvuError> {

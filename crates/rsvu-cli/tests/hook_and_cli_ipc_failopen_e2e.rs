@@ -142,6 +142,20 @@ fn hook_prompt_ipc_fails_open_when_daemon_unavailable_timeout_or_draining()
     let a_ok: Value = serde_json::from_str(&audit_ok_raw)?;
     assert!(a_ok["degraded_reason"].is_null());
     assert_eq!(a_ok["items_returned"], 1);
+    let scanned_map = a_ok["audit"]["experience_rows_scanned"]
+        .as_object()
+        .ok_or("expected real experience_rows_scanned audit map")?;
+    assert!(
+        scanned_map.values().any(|v| v.as_u64().unwrap_or(0) >= 1),
+        "expected non-zero real scanned count in audit: {a_ok}"
+    );
+    let reload_map = a_ok["audit"]["cache_reloads_by_project"]
+        .as_object()
+        .ok_or("expected real cache_reloads_by_project audit map")?;
+    assert!(
+        reload_map.values().any(|v| v.as_u64().unwrap_or(0) >= 1),
+        "expected non-zero real reload count in audit: {a_ok}"
+    );
 
     // 3. Injected timeout exceeds --timeout-ms 120 -> fail-open exit 0 + empty stdout + ipc_timeout.
     let audit_to = tmp.path().join("audit-timeout.json");
@@ -201,6 +215,64 @@ fn hook_prompt_ipc_fails_open_when_daemon_unavailable_timeout_or_draining()
 
     let _ = daemon.kill();
     let _ = daemon.wait();
+
+    // 5. Absolute deadline check: 100ms stall during Hello leaves only ~50ms for HookPrompt under --timeout-ms 150.
+    let stall_sock = tmp.path().join("stall.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&stall_sock)?;
+    let stall_srv = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::{BufRead, BufReader, Write};
+        let (mut sock, _) = listener.accept().map_err(|e| e.to_string())?;
+        let mut rdr = BufReader::new(sock.try_clone().map_err(|e| e.to_string())?);
+        let mut line = String::new();
+        let _ = rdr.read_line(&mut line).map_err(|e| e.to_string())?;
+        let env: rsvu_ipc::IpcEnvelope = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(100));
+        let ack = rsvu_ipc::IpcResponseEnvelope {
+            request_id: env.request_id,
+            payload: rsvu_ipc::IpcResponse::HelloAck {
+                server_version: "0.1.0".to_owned(),
+                protocol_version: rsvu_ipc::IPC_PROTOCOL_VERSION,
+                server_pid: 1,
+            },
+        };
+        let mut enc = serde_json::to_vec(&ack).map_err(|e| e.to_string())?;
+        enc.push(b'\n');
+        let _ = sock.write_all(&enc);
+        let _ = sock.flush();
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(())
+    });
+
+    let audit_abs = tmp.path().join("audit-abs-deadline.json");
+    let t_abs = Instant::now();
+    let out_abs = Command::new(bin)
+        .args(["hook-prompt", "--socket"])
+        .arg(&stall_sock)
+        .args([
+            "--cwd",
+            &repo.to_string_lossy(),
+            "--host",
+            "codex",
+            "--session",
+            "s-abs",
+            "--prompt",
+            "hi",
+            "--timeout-ms",
+            "150",
+            "--audit-json",
+        ])
+        .arg(&audit_abs)
+        .output()?;
+    let abs_elapsed = t_abs.elapsed();
+    assert!(out_abs.status.success());
+    assert!(out_abs.stdout.is_empty());
+    assert!(
+        abs_elapsed < Duration::from_millis(240),
+        "expected shared absolute deadline <240ms (150ms total budget), took {abs_elapsed:?}"
+    );
+    let a_abs: Value = serde_json::from_slice(&fs::read(&audit_abs)?)?;
+    assert_eq!(a_abs["degraded_reason"], "ipc_timeout");
+    let _ = stall_srv.join();
     Ok(())
 }
 
@@ -332,6 +404,25 @@ fn cli_search_and_query_project_route_via_ipc_and_return_diagnosable_errors()
     assert!(q_a.status.success());
     let qa: Value = serde_json::from_slice(&q_a.stdout)?;
     assert_eq!(qa["items"].as_array().map(Vec::len), Some(1));
+
+    // Passing `--include-global` as a `--query` value must NOT enable global-rule flag.
+    let s_flag_val = Command::new(bin)
+        .args(["search", "--runtime-dir"])
+        .arg(&rt_dir)
+        .arg("--cwd")
+        .arg(&repo_b)
+        .args([
+            "--host",
+            "codex",
+            "--session",
+            "s-cli",
+            "--query",
+            "--include-global",
+        ])
+        .output()?;
+    assert!(s_flag_val.status.success());
+    let jfv: Value = serde_json::from_slice(&s_flag_val.stdout)?;
+    assert_eq!(jfv["hits"].as_array().map(Vec::len), Some(0));
 
     let _ = daemon.kill();
     let _ = daemon.wait();

@@ -113,3 +113,25 @@ pub(crate) fn map_rsvu_error(err: RsvuError) -> IpcError {
         },
     }
 }
+
+pub(crate) fn audit_snapshot_delta(
+    before: &rsvu_experience::AuditSnapshot,
+    after: &rsvu_experience::AuditSnapshot,
+) -> rsvu_experience::AuditSnapshot {
+    let mut delta = rsvu_experience::AuditSnapshot::default();
+    for (k, &v) in &after.cache_reloads_by_project {
+        let prev = before.cache_reloads_by_project.get(k).copied().unwrap_or(0);
+        let d = v.saturating_sub(prev);
+        if d > 0 {
+            delta.cache_reloads_by_project.insert(k.clone(), d);
+        }
+    }
+    for (k, &v) in &after.experience_rows_scanned {
+        let prev = before.experience_rows_scanned.get(k).copied().unwrap_or(0);
+        let d = v.saturating_sub(prev);
+        if d > 0 {
+            delta.experience_rows_scanned.insert(k.clone(), d);
+        }
+    }
+    delta
+}

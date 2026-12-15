@@ -417,5 +417,36 @@ fn e2e_concurrent_upgrade_lock_and_stalled_old_daemon_abort()
 
     let _ = stalled.kill();
     let _ = stalled.wait();
+
+    // Part C: Custom protocol range (2:2) passes through upgrade cold-start hello without falling back to 1:1.
+    let rt_c = tmp.path().join("rtc");
+    let paths_c = RuntimePaths::resolve(Some(&rt_c))?;
+    let db_c = tmp.path().join("c.db");
+    let daemon_args_c = vec![
+        "daemon".to_owned(),
+        "--runtime-dir".to_owned(),
+        paths_c.runtime_dir.to_string_lossy().into_owned(),
+        "--db".to_owned(),
+        db_c.to_string_lossy().into_owned(),
+        "--server-version".to_owned(),
+        "0.2.0".to_owned(),
+        "--protocol-range".to_owned(),
+        "2:2".to_owned(),
+    ];
+    let mut client_c = connect_or_upgrade_daemon(
+        &paths_c,
+        &bin,
+        &daemon_args_c,
+        &UpgradePolicy {
+            client_version: "0.2.0".to_owned(),
+            min_protocol: 2,
+            max_protocol: 2,
+            ..UpgradePolicy::default()
+        },
+    )?;
+    let (sv_c, pv_c, _) = client_c.hello_with_config("0.2.0", 2, 2)?;
+    assert_eq!(sv_c, "0.2.0");
+    assert_eq!(pv_c, 2);
+    let _ = client_c.call(IpcRequest::DrainAndStop { timeout_ms: 500 });
     Ok(())
 }

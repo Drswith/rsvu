@@ -128,7 +128,9 @@ impl CoreReconnector for SocketCoreReconnector {
             Err(_) => return ReconnectOutcome::TransientUnavailable,
         };
 
-        if let Some(ref init_params) = cache.initialize_params {
+        if cache.negotiated
+            && let Some(ref init_params) = cache.initialize_params
+        {
             if let Err(reason) = replay_initialize(
                 &mut stream,
                 &mut trailing,
@@ -257,6 +259,8 @@ fn read_line_preserving_trailing(
 #[derive(Debug, Default, Clone)]
 pub struct McpSessionCache {
     pending_init_id: Option<JsonRpcId>,
+    /// True once a matching `initialize` result was returned by the daemon.
+    pub negotiated: bool,
     /// Original `initialize` `params` payload, if observed.
     pub initialize_params: Option<Value>,
     /// Server-negotiated `result.protocolVersion` from `initialize`.
@@ -299,6 +303,7 @@ impl McpSessionCache {
         }
         self.pending_init_id = None;
         if let Some(result) = val.get("result") {
+            self.negotiated = true;
             self.negotiated_protocol_version = result
                 .get("protocolVersion")
                 .and_then(Value::as_str)
