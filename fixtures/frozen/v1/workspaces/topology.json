@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "logical_root": "/workspace",
+  "repos": [
+    {
+      "repo_key": "repo_alpha",
+      "rel_git_root": "org_alpha/core_platform",
+      "worktrees": [
+        {
+          "worktree_key": "wt_alpha_main",
+          "rel_worktree_root": "org_alpha/core_platform",
+          "branch": "main",
+          "is_main": true
+        },
+        {
+          "worktree_key": "wt_alpha_feature",
+          "rel_worktree_root": "org_alpha/core_platform_wt_feat",
+          "branch": "feat/order-refactor",
+          "is_main": false
+        }
+      ]
+    },
+    {
+      "repo_key": "repo_beta",
+      "rel_git_root": "org_beta/payment_gateway",
+      "worktrees": [
+        {
+          "worktree_key": "wt_beta_main",
+          "rel_worktree_root": "org_beta/payment_gateway",
+          "branch": "main",
+          "is_main": true
+        }
+      ]
+    },
+    {
+      "repo_key": "repo_gamma",
+      "rel_git_root": "org_gamma/order-core",
+      "worktrees": [
+        {
+          "worktree_key": "wt_gamma_main",
+          "rel_worktree_root": "org_gamma/order-core",
+          "branch": "main",
+          "is_main": true
+        }
+      ]
+    }
+  ],
+  "workspaces": {
+    "proj_a_main_order": {
+      "repo_key": "repo_alpha",
+      "worktree_key": "wt_alpha_main",
+      "is_git": true,
+      "rel_path": "org_alpha/core_platform/packages/order-core",
+      "monorepo_subpath": "packages/order-core",
+      "symlink_alias": "aliases/order_core_link",
+      "verification_goal": "共享仓库级确认规则 + packages/order-core 同子包加权"
+    },
+    "proj_a_main_billing": {
+      "repo_key": "repo_alpha",
+      "worktree_key": "wt_alpha_main",
+      "is_git": true,
+      "rel_path": "org_alpha/core_platform/packages/billing-sync",
+      "monorepo_subpath": "packages/billing-sync",
+      "verification_goal": "兄弟子包对抗负样本（不跨子包误注入局部经验，但共享仓库级确认规则）"
+    },
+    "proj_a_wt_feature": {
+      "repo_key": "repo_alpha",
+      "worktree_key": "wt_alpha_feature",
+      "is_git": true,
+      "rel_path": "org_alpha/core_platform_wt_feat/packages/order-core",
+      "monorepo_subpath": "packages/order-core",
+      "verification_goal": "repo_id 相同、worktree_id 不同：共享 confirmed 仓库规则，隔离局部会话与 inferred 候选"
+    },
+    "proj_b_independent": {
+      "repo_key": "repo_beta",
+      "worktree_key": "wt_beta_main",
+      "is_git": true,
+      "rel_path": "org_beta/payment_gateway",
+      "monorepo_subpath": "",
+      "verification_goal": "修改 A 时，cache_reloads_by_project[B] == 0 且 experience_rows_scanned[B] == 0"
+    },
+    "proj_b_same_name": {
+      "repo_key": "repo_gamma",
+      "worktree_key": "wt_gamma_main",
+      "is_git": true,
+      "rel_path": "org_gamma/order-core",
+      "monorepo_subpath": "",
+      "verification_goal": "目录末级同名但 RepoId 完全不同，零跨仓召回"
+    },
+    "scratch_non_git": {
+      "repo_key": null,
+      "worktree_key": null,
+      "is_git": false,
+      "rel_path": "scratch/adhoc_scripts",
+      "monorepo_subpath": "",
+      "verification_goal": "非 Git 目录 repo_id == worktree_id 回退与隔离"
+    }
+  }
+}
