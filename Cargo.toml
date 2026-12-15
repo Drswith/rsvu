@@ -2,6 +2,10 @@
 resolver = "2"
 members = [
     "crates/rsvu-bench-m0",
+    "crates/rsvu-core",
+    "crates/rsvu-sqlite-ffi",
+    "crates/rsvu-storage",
+    "crates/rsvu-cli",
 ]
 
 [workspace.package]
@@ -10,8 +14,16 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.89.0"
 
+[workspace.dependencies]
+rusqlite = { version = "0.32.1", features = ["bundled", "backup", "functions"] }
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0.138"
+sha2 = "0.10.8"
+tempfile = "3.16.0"
+thiserror = "2.0.11"
+
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_docs = "warn"
 
 [workspace.lints.clippy]
@@ -20,3 +32,4 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,15 @@
+[package]
+name = "rsvu-sqlite-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated C FFI boundary for SQLite global heap limits and memory reclamation."
+
+[dependencies]
+rsvu-core = { path = "../rsvu-core" }
+rusqlite.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
