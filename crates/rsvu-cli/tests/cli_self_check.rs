@@ -150,3 +150,77 @@ fn frozen_v1_topology_workspaces_resolve_consistently() -> Result<(), Box<dyn st
     assert_eq!(scratch["repo_id"], scratch["worktree_id"]);
     Ok(())
 }
+
+#[test]
+fn self_check_nomem_probe_never_mutates_existing_source_progress()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("preserve.db");
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+
+    let init = Command::new(bin)
+        .args(["init-db", "--db"])
+        .arg(&db_path)
+        .output()?;
+    assert!(init.status.success());
+
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.execute(
+        "INSERT INTO source_progress (
+            host, source_id, file_identity, byte_offset, fingerprint, parser_version, updated_at
+        ) VALUES ('selfcheck', 'probe', 'keep-me', 12345, 'fp-keep', 1, 1)",
+        [],
+    )?;
+    drop(conn);
+
+    let out = Command::new(bin)
+        .args(["self-check", "--db"])
+        .arg(&db_path)
+        .arg("--verify-nomem-guard")
+        .output()?;
+    assert!(
+        out.status.success(),
+        "self-check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let check = rusqlite::Connection::open(&db_path)?;
+    let (file_id, offset): (String, i64) = check.query_row(
+        "SELECT file_identity, byte_offset FROM source_progress
+         WHERE host = 'selfcheck' AND source_id = 'probe'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(file_id, "keep-me");
+    assert_eq!(offset, 12345);
+    Ok(())
+}
+
+#[test]
+fn relative_cwd_and_non_utf8_hook_args_behave_safely() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("rel.db");
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+
+    let rel = Command::new(bin)
+        .current_dir(tmp.path())
+        .args(["self-check", "--db"])
+        .arg(&db_path)
+        .args(["--cwd", "relative/subdir"])
+        .output()?;
+    assert!(!rel.status.success());
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = OsString::from_vec(b"/tmp/\xff\xfe/bad".to_vec());
+        let hook = Command::new(bin)
+            .args(["hook-prompt", "--cwd"])
+            .arg(&non_utf8)
+            .output()?;
+        assert!(hook.status.success());
+        assert!(hook.stdout.is_empty());
+    }
+    Ok(())
+}

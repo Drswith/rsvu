@@ -1,11 +1,12 @@
 //! Single-binary entrypoint for `rsvu` with early thin-forwarder dispatch.
 #![forbid(unsafe_code)]
 
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::TransactionBehavior;
 use serde::Serialize;
 use std::env;
+use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, resolve_scope};
@@ -32,13 +33,18 @@ impl Drop for HeapLimitGuard {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let Some(subcmd) = args.first().map(String::as_str) else {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let Some(first) = args.first() else {
         let _ = writeln!(
             io::stderr(),
             "usage: rsvu <init-db|self-check|hook-prompt|mcp-stdio> [options]"
         );
         return ExitCode::from(2);
+    };
+
+    let Some(subcmd) = first.to_str() else {
+        let _ = writeln!(io::stderr(), "rsvu error: subcommand must be valid UTF-8");
+        return ExitCode::from(1);
     };
 
     if subcmd == "mcp-stdio" {
@@ -62,22 +68,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_hook_prompt(flags: &[String]) -> ExitCode {
-    let Some(cwd_raw) = parse_flag(flags, "--cwd") else {
+fn run_hook_prompt(flags: &[OsString]) -> ExitCode {
+    let Some(cwd) = parse_path_flag(flags, "--cwd") else {
         return ExitCode::SUCCESS;
     };
-    if resolve_scope(Path::new(&cwd_raw)).is_err() {
+    if resolve_scope(&cwd).is_err() {
         return ExitCode::SUCCESS;
     }
     ExitCode::SUCCESS
 }
 
-fn run_admin_command(subcmd: &str, flags: &[String]) -> Result<(), RsvuError> {
-    let db_raw = parse_flag(flags, "--db").ok_or_else(|| RsvuError::InvalidDomainValue {
+fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), RsvuError> {
+    let db_path = parse_path_flag(flags, "--db").ok_or_else(|| RsvuError::InvalidDomainValue {
         field: "--db",
         reason: "missing required --db <PATH> argument".to_owned(),
     })?;
-    let db_path = PathBuf::from(db_raw);
 
     match subcmd {
         "init-db" => {
@@ -87,11 +92,13 @@ fn run_admin_command(subcmd: &str, flags: &[String]) -> Result<(), RsvuError> {
         }
         "self-check" => {
             let pool = StoragePool::open(&db_path, MemoryBudget::default())?;
-            let scope = match parse_flag(flags, "--cwd") {
-                Some(cwd) => Some(resolve_scope(Path::new(&cwd))?),
+            let scope = match parse_path_flag(flags, "--cwd") {
+                Some(cwd) => Some(resolve_scope(&cwd)?),
                 None => None,
             };
-            let verify_nomem = flags.iter().any(|a| a == "--verify-nomem-guard");
+            let verify_nomem = flags
+                .iter()
+                .any(|a| a.to_str() == Some("--verify-nomem-guard"));
             if verify_nomem {
                 verify_real_c_allocator_nomem_rollback(&pool)?;
             }
@@ -114,15 +121,43 @@ fn run_admin_command(subcmd: &str, flags: &[String]) -> Result<(), RsvuError> {
 fn verify_real_c_allocator_nomem_rollback(pool: &StoragePool) -> Result<(), RsvuError> {
     let budget = pool.budget();
     pool.with_writer(|w| {
-        w.execute(
-            "INSERT OR REPLACE INTO source_progress (
-                host, source_id, file_identity, byte_offset, fingerprint, parser_version, updated_at
-            ) VALUES ('selfcheck', 'probe', 'f0', 4096, 'fp0', 1, 1)",
-            [],
+        w.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _rsvu_nomem_probe (
+                 id INTEGER PRIMARY KEY,
+                 byte_offset INTEGER NOT NULL
+             );
+             INSERT OR REPLACE INTO temp._rsvu_nomem_probe (id, byte_offset) VALUES (1, 4096);",
         )
         .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
 
-        let oom_outcome = {
+        let tx = w
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        let updated_rows = tx
+            .execute(
+                "UPDATE temp._rsvu_nomem_probe SET byte_offset = 999999 WHERE id = 1",
+                [],
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        if updated_rows != 1 {
+            return Err(RsvuError::SelfCheckFailed(format!(
+                "expected 1 probe row updated in tx, got {updated_rows}"
+            )));
+        }
+        let in_tx_val: i64 = tx
+            .query_row(
+                "SELECT byte_offset FROM temp._rsvu_nomem_probe WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        if in_tx_val != 999_999 {
+            return Err(RsvuError::SelfCheckFailed(format!(
+                "expected updated probe value 999999 in tx, got {in_tx_val}"
+            )));
+        }
+
+        let alloc_res = {
             let _guard = HeapLimitGuard {
                 restore_soft: budget.soft_heap_limit_bytes,
                 restore_hard: budget.hard_heap_limit_bytes,
@@ -132,18 +167,9 @@ fn verify_real_c_allocator_nomem_rollback(pool: &StoragePool) -> Result<(), Rsvu
             let tight_hard = baseline_used + 64 * 1024;
             let tight_soft = baseline_used + 32 * 1024;
             let _ = configure_and_verify_heap_limits(tight_soft, tight_hard)?;
-
-            (|| -> Result<(), rusqlite::Error> {
-                let tx = w.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "UPDATE source_progress SET byte_offset = 999999
-                     WHERE host = 'selfcheck' AND source_id = 'probe'",
-                    [],
-                )?;
-                let _: usize =
-                    tx.query_row("SELECT length(hex(zeroblob(524288)));", [], |r| r.get(0))?;
-                tx.commit()
-            })()
+            tx.query_row("SELECT length(hex(zeroblob(524288)));", [], |r| {
+                r.get::<_, usize>(0)
+            })
         };
 
         let _ = configure_and_verify_heap_limits(
@@ -151,7 +177,19 @@ fn verify_real_c_allocator_nomem_rollback(pool: &StoragePool) -> Result<(), Rsvu
             budget.hard_heap_limit_bytes,
         )?;
 
-        match oom_outcome {
+        let rb_res = tx.rollback();
+        if !w.is_autocommit() {
+            w.execute_batch("ROLLBACK;")
+                .map_err(|e| RsvuError::SelfCheckFailed(format!("probe rollback failed: {e}")))?;
+        }
+        if !w.is_autocommit() {
+            return Err(RsvuError::SelfCheckFailed(
+                "writer connection failed to return to autocommit after OOM probe".to_owned(),
+            ));
+        }
+        let _ = rb_res;
+
+        match alloc_res {
             Err(ref e) if is_sqlite_nomem(e) => {}
             other => {
                 return Err(RsvuError::SelfCheckFailed(format!(
@@ -162,8 +200,7 @@ fn verify_real_c_allocator_nomem_rollback(pool: &StoragePool) -> Result<(), Rsvu
 
         let raw_cursor: i64 = w
             .query_row(
-                "SELECT byte_offset FROM source_progress
-                 WHERE host = 'selfcheck' AND source_id = 'probe'",
+                "SELECT byte_offset FROM temp._rsvu_nomem_probe WHERE id = 1",
                 [],
                 |r| r.get(0),
             )
@@ -176,19 +213,16 @@ fn verify_real_c_allocator_nomem_rollback(pool: &StoragePool) -> Result<(), Rsvu
             )));
         }
 
-        w.execute(
-            "DELETE FROM source_progress WHERE host = 'selfcheck' AND source_id = 'probe'",
-            params![],
-        )
-        .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        w.execute_batch("DROP TABLE IF EXISTS temp._rsvu_nomem_probe;")
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
         Ok(())
     })
 }
 
-fn parse_flag(args: &[String], flag: &str) -> Option<String> {
+fn parse_path_flag(args: &[OsString], flag: &str) -> Option<PathBuf> {
     args.windows(2)
-        .find(|pair| pair[0] == flag)
-        .map(|pair| pair[1].clone())
+        .find(|pair| pair[0].to_str() == Some(flag))
+        .map(|pair| PathBuf::from(&pair[1]))
 }
 
 fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), RsvuError> {

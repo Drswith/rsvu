@@ -77,9 +77,7 @@ where
                     transactions_committed += 1;
                 }
                 Err(e) if is_sqlite_nomem(&e) => {
-                    if !conn.is_autocommit() {
-                        let _ = conn.execute_batch("ROLLBACK;");
-                    }
+                    finalize_failed_tx(conn, Ok(()))?;
                     handle_nomem_backoff(
                         &mut chunk_size,
                         &mut nomem_retries,
@@ -89,14 +87,13 @@ where
                     )?;
                 }
                 Err(e) => {
-                    if !conn.is_autocommit() {
-                        let _ = conn.execute_batch("ROLLBACK;");
-                    }
+                    finalize_failed_tx(conn, Ok(()))?;
                     return Err(crate::schema::map_sql_err(e));
                 }
             },
             Err(e) if is_sqlite_nomem(&e) => {
-                let _ = tx.rollback();
+                let rb = tx.rollback();
+                finalize_failed_tx(conn, rb)?;
                 handle_nomem_backoff(
                     &mut chunk_size,
                     &mut nomem_retries,
@@ -106,7 +103,8 @@ where
                 )?;
             }
             Err(e) => {
-                let _ = tx.rollback();
+                let rb = tx.rollback();
+                finalize_failed_tx(conn, rb)?;
                 return Err(crate::schema::map_sql_err(e));
             }
         }
@@ -117,6 +115,44 @@ where
         transactions_committed,
         nomem_retries,
     })
+}
+
+fn finalize_failed_tx(
+    conn: &Connection,
+    explicit_rb: Result<(), rusqlite::Error>,
+) -> Result<(), RsvuError> {
+    finalize_failed_tx_with(conn, explicit_rb, |c| c.execute_batch("ROLLBACK;"))
+}
+
+fn finalize_failed_tx_with<R>(
+    conn: &Connection,
+    explicit_rb: Result<(), rusqlite::Error>,
+    rollback_conn: R,
+) -> Result<(), RsvuError>
+where
+    R: FnOnce(&Connection) -> Result<(), rusqlite::Error>,
+{
+    if let Err(err) = explicit_rb
+        && !conn.is_autocommit()
+    {
+        return Err(RsvuError::Storage {
+            category: "sqlite_rollback",
+            detail: format!("transaction rollback failed while active: {err}"),
+        });
+    }
+    if !conn.is_autocommit() {
+        rollback_conn(conn).map_err(|e| RsvuError::Storage {
+            category: "sqlite_rollback",
+            detail: format!("fallback ROLLBACK failed: {e}"),
+        })?;
+    }
+    if !conn.is_autocommit() {
+        return Err(RsvuError::Storage {
+            category: "sqlite_rollback",
+            detail: "connection remained in non-autocommit transaction state".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn handle_nomem_backoff(
@@ -306,6 +342,41 @@ mod tests {
         })?;
         assert_eq!(finish.committed_items, 6);
         assert_eq!(read_state(&pool)?, (ByteOffset::new(500), 8));
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_cleanup_failure_aborts_before_retry_leaving_no_silent_skip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let pool = StoragePool::open(&tmp.path().join("rb-fail.db"), MemoryBudget::default())?;
+
+        pool.with_writer(|w| {
+            w.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(crate::schema::map_sql_err)?;
+            assert!(!w.is_autocommit());
+            finalize_failed_tx(w, Ok(()))?;
+            assert!(w.is_autocommit());
+
+            w.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(crate::schema::map_sql_err)?;
+            let err = finalize_failed_tx_with(w, Ok(()), |_| {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("simulated rollback failure".to_owned()),
+                ))
+            });
+            assert!(matches!(
+                err,
+                Err(RsvuError::Storage {
+                    category: "sqlite_rollback",
+                    ..
+                })
+            ));
+            finalize_failed_tx(w, Ok(()))?;
+            assert!(w.is_autocommit());
+            Ok(())
+        })?;
         Ok(())
     }
 }

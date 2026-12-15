@@ -9,7 +9,7 @@ use rsvu_core::RsvuError;
 use rsvu_sqlite_ffi::{configure_and_verify_heap_limits, current_heap_limits};
 
 use crate::budget::{MemoryBudget, SelfCheckReport, WriterInvariants};
-use crate::schema::{SCHEMA_VERSION, init_schema, map_sql_err, read_global_versions};
+use crate::schema::{SCHEMA_VERSION, init_schema, map_sql_err, read_global_meta};
 
 /// Thread-safe synchronous SQLite pool with 1 serialized writer and bounded read-only connections.
 pub struct StoragePool {
@@ -147,7 +147,7 @@ impl StoragePool {
         }
 
         Ok(SelfCheckReport {
-            schema_version: SCHEMA_VERSION,
+            schema_version: writer_inv.schema_version,
             journal_mode: writer_inv.journal_mode.to_lowercase(),
             writer_cache_size_pragma: writer_inv.writer_cache,
             reader_cache_size_pragma: reader_cache,
@@ -224,15 +224,22 @@ fn check_writer_invariants(
             "missing SQLite compile options: fts5={has_fts5}, memory_management={has_mem_mgmt}"
         )));
     }
-    let policy_versions = read_global_versions(w)?;
+    let global_meta = read_global_meta(w)?;
+    if global_meta.schema_version != SCHEMA_VERSION {
+        return Err(RsvuError::SelfCheckFailed(format!(
+            "unsupported schema_version {} in global_meta, expected {SCHEMA_VERSION}",
+            global_meta.schema_version
+        )));
+    }
     Ok(WriterInvariants {
+        schema_version: global_meta.schema_version,
         journal_mode: jm,
         writer_cache: wc,
         mmap_size: mm,
         temp_store: ts,
         fts5_enabled: has_fts5,
         memory_management_enabled: has_mem_mgmt,
-        policy_versions,
+        policy_versions: global_meta.policy_versions,
     })
 }
 

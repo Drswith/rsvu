@@ -21,6 +21,15 @@ pub struct GlobalPolicyVersions {
     pub fts_tokenizer_version: u32,
 }
 
+/// Persisted schema and global policy version metadata from `global_meta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalMeta {
+    /// Schema version stored in `global_meta.schema_version`.
+    pub schema_version: u32,
+    /// Cross-project policy versions stored alongside `schema_version`.
+    pub policy_versions: GlobalPolicyVersions,
+}
+
 const CORE_DDL: &str = "
 CREATE TABLE IF NOT EXISTS global_meta (
     singleton_id            INTEGER PRIMARY KEY CHECK (singleton_id = 1),
@@ -192,23 +201,38 @@ pub fn init_schema(conn: &Connection) -> Result<(), RsvuError> {
     conn.execute_batch(CORE_DDL).map_err(map_sql_err)
 }
 
+/// Reads and validates schema and global policy versions from `global_meta`.
+pub fn read_global_meta(conn: &Connection) -> Result<GlobalMeta, RsvuError> {
+    let (raw_schema, raw_privacy, raw_extractor, raw_global, raw_tokenizer): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn
+        .query_row(
+            "SELECT schema_version, privacy_policy_version, extractor_rule_version,
+                    global_rule_version, fts_tokenizer_version
+             FROM global_meta WHERE singleton_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(map_sql_err)?;
+
+    Ok(GlobalMeta {
+        schema_version: parse_positive_u32(raw_schema, "schema_version")?,
+        policy_versions: GlobalPolicyVersions {
+            privacy_policy_version: parse_positive_u64(raw_privacy, "privacy_policy_version")?,
+            extractor_rule_version: parse_positive_u64(raw_extractor, "extractor_rule_version")?,
+            global_rule_version: parse_positive_u64(raw_global, "global_rule_version")?,
+            fts_tokenizer_version: parse_positive_u32(raw_tokenizer, "fts_tokenizer_version")?,
+        },
+    })
+}
+
 /// Reads current global policy versions from `global_meta`.
 pub fn read_global_versions(conn: &Connection) -> Result<GlobalPolicyVersions, RsvuError> {
-    conn.query_row(
-        "SELECT privacy_policy_version, extractor_rule_version,
-                global_rule_version, fts_tokenizer_version
-         FROM global_meta WHERE singleton_id = 1",
-        [],
-        |r| {
-            Ok(GlobalPolicyVersions {
-                privacy_policy_version: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(1),
-                extractor_rule_version: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(1),
-                global_rule_version: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(1),
-                fts_tokenizer_version: u32::try_from(r.get::<_, i64>(3)?).unwrap_or(1),
-            })
-        },
-    )
-    .map_err(map_sql_err)
+    Ok(read_global_meta(conn)?.policy_versions)
 }
 
 /// Reads composite `(shared, local)` version for `(repo_id, worktree_id)` without mutating rows.
@@ -235,9 +259,43 @@ pub fn read_project_version(
         .optional()
         .map_err(map_sql_err)?;
 
-    Ok(ProjectVersion {
-        shared: shared_opt.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
-        local: local_opt.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
+    let shared = match shared_opt {
+        Some(v) => u64::try_from(v).map_err(|_| {
+            RsvuError::SelfCheckFailed(format!("negative shared_version for repo '{repo_id}': {v}"))
+        })?,
+        None => 0,
+    };
+    let local = match local_opt {
+        Some(v) => u64::try_from(v).map_err(|_| {
+            RsvuError::SelfCheckFailed(format!(
+                "negative local_version for ({repo_id}, {worktree_id}): {v}"
+            ))
+        })?,
+        None => 0,
+    };
+
+    Ok(ProjectVersion { shared, local })
+}
+
+fn parse_positive_u64(raw: i64, column: &str) -> Result<u64, RsvuError> {
+    if raw < 1 {
+        return Err(RsvuError::SelfCheckFailed(format!(
+            "invalid non-positive {column} in global_meta: {raw}"
+        )));
+    }
+    u64::try_from(raw).map_err(|_| {
+        RsvuError::SelfCheckFailed(format!("out-of-range {column} in global_meta: {raw}"))
+    })
+}
+
+fn parse_positive_u32(raw: i64, column: &str) -> Result<u32, RsvuError> {
+    if raw < 1 {
+        return Err(RsvuError::SelfCheckFailed(format!(
+            "invalid non-positive {column} in global_meta: {raw}"
+        )));
+    }
+    u32::try_from(raw).map_err(|_| {
+        RsvuError::SelfCheckFailed(format!("out-of-range {column} in global_meta: {raw}"))
     })
 }
 
@@ -343,6 +401,33 @@ mod tests {
             );
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_schema_or_corrupt_policy_versions_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("bad-meta.db");
+        let pool = StoragePool::open(&db_path, MemoryBudget::default())?;
+        pool.with_writer(|w| {
+            w.execute("UPDATE global_meta SET privacy_policy_version = 0 WHERE singleton_id = 1", [])
+                .map_err(map_sql_err)?;
+            assert!(matches!(
+                read_global_meta(w),
+                Err(RsvuError::SelfCheckFailed(_))
+            ));
+            w.execute(
+                "UPDATE global_meta SET privacy_policy_version = 1, schema_version = 99 WHERE singleton_id = 1",
+                [],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })?;
+        drop(pool);
+
+        let reopened = StoragePool::open(&db_path, MemoryBudget::default());
+        assert!(matches!(reopened, Err(RsvuError::SelfCheckFailed(_))));
         Ok(())
     }
 }

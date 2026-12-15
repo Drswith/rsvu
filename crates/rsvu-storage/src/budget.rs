@@ -113,6 +113,7 @@ pub struct SelfCheckReport {
 }
 
 pub(crate) struct WriterInvariants {
+    pub(crate) schema_version: u32,
     pub(crate) journal_mode: String,
     pub(crate) writer_cache: i64,
     pub(crate) mmap_size: i64,

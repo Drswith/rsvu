@@ -35,6 +35,12 @@ pub struct ResolvedScope {
 /// # }
 /// ```
 pub fn resolve_scope(cwd: &Path) -> Result<ResolvedScope, RsvuError> {
+    if !cwd.is_absolute() {
+        return Err(RsvuError::ScopeUnresolvable {
+            path: cwd.to_path_buf(),
+            reason: "working directory must be an absolute path".to_owned(),
+        });
+    }
     let canonical_cwd = canonicalize_checked(cwd)?;
     verify_directory_readable(&canonical_cwd)?;
 
@@ -47,6 +53,7 @@ pub fn resolve_scope(cwd: &Path) -> Result<ResolvedScope, RsvuError> {
                 let worktree_root = canonicalize_checked(dir)?;
                 let common_dir = if meta.is_dir() {
                     let git_dir = canonicalize_checked(&dot_git)?;
+                    verify_directory_readable(&git_dir)?;
                     resolve_commondir(&git_dir)?
                 } else if meta.is_file() {
                     let git_dir = parse_gitdir_file(&dot_git, &worktree_root)?;
@@ -94,18 +101,27 @@ fn parse_gitdir_file(dot_git_file: &Path, worktree_root: &Path) -> Result<PathBu
             reason: "missing 'gitdir:' prefix in .git file".to_owned(),
         });
     };
-    let target = Path::new(rest.trim());
+    let raw_target = rest.trim();
+    if raw_target.is_empty() {
+        return Err(RsvuError::ScopeUnresolvable {
+            path: dot_git_file.to_path_buf(),
+            reason: "empty 'gitdir:' target in .git file".to_owned(),
+        });
+    }
+    let target = Path::new(raw_target);
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
         worktree_root.join(target)
     };
-    canonicalize_checked(&joined)
+    let canonical = canonicalize_checked(&joined)?;
+    verify_directory_readable(&canonical)?;
+    Ok(canonical)
 }
 
 fn resolve_commondir(git_dir: &Path) -> Result<PathBuf, RsvuError> {
     let commondir_file = git_dir.join("commondir");
-    match fs::symlink_metadata(&commondir_file) {
+    let resolved = match fs::symlink_metadata(&commondir_file) {
         Ok(_) => {
             let rel =
                 fs::read_to_string(&commondir_file).map_err(|e| map_io_err(&commondir_file, e))?;
@@ -117,16 +133,18 @@ fn resolve_commondir(git_dir: &Path) -> Result<PathBuf, RsvuError> {
                 });
             }
             let target = Path::new(trimmed);
-            let resolved = if target.is_absolute() {
+            let candidate = if target.is_absolute() {
                 target.to_path_buf()
             } else {
                 git_dir.join(target)
             };
-            canonicalize_checked(&resolved)
+            canonicalize_checked(&candidate)?
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(git_dir.to_path_buf()),
-        Err(e) => Err(map_io_err(&commondir_file, e)),
-    }
+        Err(e) if e.kind() == ErrorKind::NotFound => git_dir.to_path_buf(),
+        Err(e) => return Err(map_io_err(&commondir_file, e)),
+    };
+    verify_directory_readable(&resolved)?;
+    Ok(resolved)
 }
 
 fn extract_subpath(canonical_cwd: &Path, worktree_root: &Path) -> Option<String> {
@@ -283,11 +301,42 @@ mod tests {
             Err(RsvuError::ScopeUnresolvable { .. })
         ));
 
+        assert!(matches!(
+            resolve_scope(Path::new("relative/subdir")),
+            Err(RsvuError::ScopeUnresolvable { .. })
+        ));
+
         let broken_wt = tmp.path().join("broken-wt");
         fs::create_dir_all(&broken_wt)?;
         fs::write(broken_wt.join(".git"), "invalid-pointer\n")?;
         assert!(matches!(
             resolve_scope(&broken_wt),
+            Err(RsvuError::ScopeUnresolvable { .. })
+        ));
+
+        fs::write(broken_wt.join(".git"), "gitdir:   \n")?;
+        assert!(matches!(
+            resolve_scope(&broken_wt),
+            Err(RsvuError::ScopeUnresolvable { .. })
+        ));
+
+        fs::write(
+            broken_wt.join(".git"),
+            format!("gitdir: {}\n", regular_file.display()),
+        )?;
+        assert!(matches!(
+            resolve_scope(&broken_wt),
+            Err(RsvuError::ScopeUnresolvable { .. })
+        ));
+
+        let bad_common = tmp.path().join("bad-common");
+        fs::create_dir_all(bad_common.join(".git"))?;
+        fs::write(
+            bad_common.join(".git/commondir"),
+            regular_file.to_string_lossy().as_ref(),
+        )?;
+        assert!(matches!(
+            resolve_scope(&bad_common),
             Err(RsvuError::ScopeUnresolvable { .. })
         ));
 
@@ -299,9 +348,18 @@ mod tests {
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
             let probe_denied = fs::read_dir(&locked).is_err();
             let result = resolve_scope(&locked);
+            fs::write(
+                bad_common.join(".git/commondir"),
+                format!("{}\n", locked.display()),
+            )?;
+            let common_res = resolve_scope(&bad_common);
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
             if probe_denied {
                 assert!(matches!(result, Err(RsvuError::ScopeAccessDenied { .. })));
+                assert!(matches!(
+                    common_res,
+                    Err(RsvuError::ScopeAccessDenied { .. })
+                ));
             }
         }
         Ok(())

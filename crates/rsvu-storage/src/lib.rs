@@ -10,6 +10,6 @@ pub use budget::{MemoryBudget, SelfCheckReport};
 pub use nomem::{BatchCommitStats, commit_chunks_with_nomem_retry, is_sqlite_nomem};
 pub use pool::StoragePool;
 pub use schema::{
-    GlobalPolicyVersions, SCHEMA_VERSION, bump_repo_shared_version, bump_worktree_local_version,
-    read_global_versions, read_project_version,
+    GlobalMeta, GlobalPolicyVersions, SCHEMA_VERSION, bump_repo_shared_version,
+    bump_worktree_local_version, read_global_meta, read_global_versions, read_project_version,
 };
