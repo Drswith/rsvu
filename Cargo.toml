@@ -7,6 +7,8 @@ members = [
     "crates/rsvu-storage",
     "crates/rsvu-ingest",
     "crates/rsvu-experience",
+    "crates/rsvu-ipc",
+    "crates/rsvu-daemon",
     "crates/rsvu-cli",
 ]
 
@@ -18,9 +20,11 @@ rust-version = "1.100.1"
 
 [workspace.dependencies]
 aho-corasick = "1.1"
+notify = "8.2.2"
 proptest = { version = "1.6.0", default-features = false, features = ["std"] }
 regex = "1.11"
 rusqlite = { version = "0.32.1", features = ["bundled", "backup", "functions"] }
+rustix = { version = "1.1.6", features = ["fs", "event", "process"] }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.138"
 sha2 = "0.10.8"

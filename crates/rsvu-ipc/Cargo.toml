@@ -1,0 +1,20 @@
+[package]
+name = "rsvu-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-Tokio Unix domain socket IPC protocol, private runtime paths, and advisory locks for rsvu."
+
+[dependencies]
+rsvu-core = { path = "../rsvu-core" }
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -42,6 +42,8 @@ pub enum IngestFaultHook {
 pub struct IngestOptions {
     /// Maximum complete messages staged before flushing an atomic transaction batch.
     pub batch_size: usize,
+    /// Maximum input bytes staged before flushing an atomic transaction batch.
+    pub max_batch_bytes: usize,
     /// Optional explicit workspace directory associated with `default_scope` for cwd-less sessions.
     pub default_workdir: Option<PathBuf>,
     /// Optional `(logical_prefix, physical_prefix)` remap applied to record `cwd` before scope resolution.
@@ -54,6 +56,7 @@ impl Default for IngestOptions {
     fn default() -> Self {
         Self {
             batch_size: 256,
+            max_batch_bytes: 256 * 1024,
             default_workdir: None,
             path_prefix_remap: None,
             fault_hook: IngestFaultHook::None,
@@ -320,9 +323,11 @@ fn ingest_from_offset(
     let mut pending_incomplete_bytes = 0_usize;
 
     let batch_limit = opts.batch_size.max(1);
+    let max_batch_bytes = opts.max_batch_bytes.max(1);
     let max_events_per_batch = batch_limit.saturating_mul(4);
     let mut pending_events: Vec<EventDelta> = Vec::with_capacity(batch_limit.min(256));
     let mut staged_msgs = 0_usize;
+    let mut staged_bytes = 0_usize;
     let mut committed_state = state.clone();
     let mut tracker = reconcile_full_source.then(ReconcileTracker::new);
     let mut total_commit = IngestCommitReport::default();
@@ -370,9 +375,13 @@ fn ingest_from_offset(
         if delta.message.is_some() {
             staged_msgs += 1;
         }
+        staged_bytes = staged_bytes.saturating_add(n);
         pending_events.push(delta);
 
-        if staged_msgs >= batch_limit || pending_events.len() >= max_events_per_batch {
+        if staged_msgs >= batch_limit
+            || staged_bytes >= max_batch_bytes
+            || pending_events.len() >= max_events_per_batch
+        {
             if let Some(tr) = tracker.as_mut() {
                 tr.record_slice(&pending_events);
             }
@@ -393,6 +402,7 @@ fn ingest_from_offset(
             needs_final_purge |= reconcile_full_source;
             pending_events.clear();
             staged_msgs = 0;
+            staged_bytes = 0;
 
             if reconcile_full_source
                 && opts.fault_hook == IngestFaultHook::AbortAfterFirstReconcileBatch

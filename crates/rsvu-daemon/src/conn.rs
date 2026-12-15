@@ -1,0 +1,270 @@
+//! Non-blocking `poll(2)` connection monitor detecting EOF/disconnect and dispatching `Cancel`.
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const POLL_50MS: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 50_000_000,
+};
+
+use rsvu_core::RsvuError;
+use rsvu_ipc::{
+    IpcEnvelope, IpcError, IpcErrorCode, IpcRequest, IpcResponse, IpcResponseEnvelope,
+    MAX_IPC_FRAME_BYTES,
+};
+
+use crate::handler::HandlerState;
+use crate::inflight::InFlightRegistry;
+use crate::worker_pool::WorkerPool;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_connection_monitor(
+    conn_id: u64,
+    stream: UnixStream,
+    handler: HandlerState,
+    inflight: InFlightRegistry,
+    workers: WorkerPool,
+    accepting: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    drain_deadline: Arc<Mutex<Option<Instant>>>,
+) -> Result<JoinHandle<()>, io::Error> {
+    let _ = stream.set_nonblocking(true);
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    thread::Builder::new()
+        .name(format!("rsvu-conn-{conn_id}"))
+        .spawn(move || {
+            run_conn_loop(
+                conn_id,
+                stream,
+                writer,
+                handler,
+                inflight,
+                workers,
+                accepting,
+                stop,
+                drain_deadline,
+            );
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_conn_loop(
+    conn_id: u64,
+    mut stream: UnixStream,
+    writer: Arc<Mutex<UnixStream>>,
+    handler: HandlerState,
+    inflight: InFlightRegistry,
+    workers: WorkerPool,
+    accepting: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    drain_deadline: Arc<Mutex<Option<Instant>>>,
+) {
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 4096];
+    while !stop.load(Ordering::Acquire) {
+        let revents = {
+            let mut pfd = [PollFd::new(&stream, PollFlags::IN)];
+            match poll(&mut pfd, Some(&POLL_50MS)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
+            pfd[0].revents()
+        };
+        let mut eof = false;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if raw_buf.len().saturating_add(n) > MAX_IPC_FRAME_BYTES * 2 {
+                        raw_buf.clear();
+                        let _ = write_response_locked(
+                            &writer,
+                            &IpcResponseEnvelope {
+                                request_id: 0,
+                                payload: IpcResponse::Error(IpcError {
+                                    code: IpcErrorCode::PayloadTooLarge,
+                                    message: "incoming IPC buffer exceeded limit".to_owned(),
+                                }),
+                            },
+                        );
+                        eof = true;
+                        break;
+                    }
+                    raw_buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+
+        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line_bytes.len() > MAX_IPC_FRAME_BYTES {
+                let _ = write_response_locked(
+                    &writer,
+                    &IpcResponseEnvelope {
+                        request_id: 0,
+                        payload: IpcResponse::Error(IpcError {
+                            code: IpcErrorCode::PayloadTooLarge,
+                            message: "IPC request frame exceeded MAX_IPC_FRAME_BYTES".to_owned(),
+                        }),
+                    },
+                );
+                continue;
+            }
+            dispatch_line(
+                conn_id,
+                &line,
+                &writer,
+                &handler,
+                &inflight,
+                &workers,
+                &accepting,
+                &drain_deadline,
+            );
+        }
+
+        if eof || revents.contains(PollFlags::HUP) {
+            break;
+        }
+    }
+    let _ = inflight.cancel_connection(conn_id);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_line(
+    conn_id: u64,
+    line: &str,
+    writer: &Arc<Mutex<UnixStream>>,
+    handler: &HandlerState,
+    inflight: &InFlightRegistry,
+    workers: &WorkerPool,
+    accepting: &Arc<AtomicBool>,
+    drain_deadline: &Arc<Mutex<Option<Instant>>>,
+) {
+    match serde_json::from_str::<IpcEnvelope>(line) {
+        Ok(env) => match env.payload {
+            IpcRequest::Cancel { target_request_id } => {
+                let _ = inflight.cancel_request(conn_id, target_request_id);
+                let _ = write_response_locked(
+                    writer,
+                    &IpcResponseEnvelope {
+                        request_id: env.request_id,
+                        payload: IpcResponse::CancelAck,
+                    },
+                );
+            }
+            IpcRequest::DrainAndStop { timeout_ms } => {
+                accepting.store(false, Ordering::Release);
+                if let Ok(mut d) = drain_deadline.lock() {
+                    *d = Some(Instant::now() + Duration::from_millis(timeout_ms));
+                }
+                let _ = write_response_locked(
+                    writer,
+                    &IpcResponseEnvelope {
+                        request_id: env.request_id,
+                        payload: IpcResponse::DrainAck,
+                    },
+                );
+            }
+            other => {
+                let entry = inflight.register(conn_id, env.request_id);
+                let h = handler.clone();
+                let inf = inflight.clone();
+                let wr = Arc::clone(writer);
+                let accepted = workers.submit(Box::new(move || {
+                    let resp = h.handle_request(env.request_id, other, &entry);
+                    inf.unregister(conn_id, env.request_id);
+                    let _ = write_response_locked(&wr, &resp);
+                }));
+                if !accepted {
+                    inflight.unregister(conn_id, env.request_id);
+                    let _ = write_response_locked(
+                        writer,
+                        &IpcResponseEnvelope {
+                            request_id: env.request_id,
+                            payload: IpcResponse::Error(IpcError {
+                                code: IpcErrorCode::QueueFull,
+                                message: "worker queue full; try again shortly".to_owned(),
+                            }),
+                        },
+                    );
+                }
+            }
+        },
+        Err(_) => {
+            let _ = write_response_locked(
+                writer,
+                &IpcResponseEnvelope {
+                    request_id: 0,
+                    payload: IpcResponse::Error(IpcError {
+                        code: IpcErrorCode::InvalidRequest,
+                        message: "malformed IPC JSON envelope".to_owned(),
+                    }),
+                },
+            );
+        }
+    }
+}
+
+fn write_response_locked(
+    writer: &Arc<Mutex<UnixStream>>,
+    resp: &IpcResponseEnvelope,
+) -> Result<(), RsvuError> {
+    let mut encoded = serde_json::to_vec(resp).map_err(|e| RsvuError::Storage {
+        category: "daemon_encode",
+        detail: e.to_string(),
+    })?;
+    encoded.push(b'\n');
+    let Ok(mut stream) = writer.lock() else {
+        return Err(RsvuError::LockPoisoned);
+    };
+    let write_deadline = Instant::now() + Duration::from_millis(500);
+    let mut written = 0_usize;
+    while written < encoded.len() {
+        match stream.write(&encoded[written..]) {
+            Ok(0) => {
+                return Err(RsvuError::Storage {
+                    category: "daemon_write_zero",
+                    detail: "socket closed while writing response".to_owned(),
+                });
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= write_deadline {
+                    return Err(RsvuError::SqliteBusy);
+                }
+                let mut pfd = [PollFd::new(&*stream, PollFlags::OUT)];
+                let _ = poll(&mut pfd, Some(&POLL_50MS));
+            }
+            Err(e) => {
+                return Err(RsvuError::Storage {
+                    category: "daemon_write",
+                    detail: e.kind().to_string(),
+                });
+            }
+        }
+    }
+    let _ = stream.flush();
+    Ok(())
+}
