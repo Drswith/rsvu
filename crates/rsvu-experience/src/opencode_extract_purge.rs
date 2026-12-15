@@ -219,6 +219,35 @@ pub(crate) fn purge_excluded_opencode_source(
     Ok(total_deleted)
 }
 
+pub(crate) fn compute_config_fingerprint(
+    opts: &OpencodeIngestOptions,
+    exclusion: &ExclusionPolicy,
+) -> String {
+    let default_wd = opts
+        .default_workdir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let remap_from = opts
+        .path_prefix_remap
+        .as_ref()
+        .map(|(a, _)| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let remap_to = opts
+        .path_prefix_remap
+        .as_ref()
+        .map(|(_, b)| b.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let policy_fp = exclusion.policy_fingerprint();
+    sha256_parts(&[
+        default_wd.as_bytes(),
+        remap_from.as_bytes(),
+        remap_to.as_bytes(),
+        policy_fp.as_bytes(),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn purge_deleted_part(
     conn: &Connection,
     source_id: &SourceId,
@@ -227,6 +256,8 @@ pub(crate) fn purge_deleted_part(
     deleted_count: &mut usize,
     had_mutations_or_deletes: &mut bool,
     touched_sessions: &mut BTreeMap<(RepoId, WorktreeId, SessionId), (TurnSeq, bool)>,
+    shared_bumped: &mut BTreeSet<String>,
+    local_bumped: &mut BTreeSet<(String, String)>,
 ) -> Result<(), RsvuError> {
     let Ok(mid) = MessageId::parse(part_id) else {
         return Ok(());
@@ -256,16 +287,19 @@ pub(crate) fn purge_deleted_part(
     {
         *deleted_count = deleted_count.saturating_add(1);
         *had_mutations_or_deletes = true;
-        conn.execute(
-            "DELETE FROM experience_candidates
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-               AND NOT EXISTS (
-                   SELECT 1 FROM messages m
-                   WHERE m.host = ?1 AND m.source_id = ?2 AND m.session_id = ?3
-               )",
-            params![OPENCODE_HOST, source_id.as_str(), sid.as_str()],
-        )
-        .map_err(map_tx_err)?;
+        let has_remaining_msgs: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM messages
+                     WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                 )",
+                params![OPENCODE_HOST, source_id.as_str(), sid.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(map_tx_err)?;
+        if !has_remaining_msgs {
+            drain_empty_session_candidates(conn, source_id, &sid, shared_bumped, local_bumped)?;
+        }
         record_touched(
             touched_sessions,
             del.repo_id,
@@ -274,6 +308,53 @@ pub(crate) fn purge_deleted_part(
             del.turn_seq,
             true,
         );
+    }
+    Ok(())
+}
+
+fn drain_empty_session_candidates(
+    conn: &Connection,
+    source_id: &SourceId,
+    sid: &SessionId,
+    shared_bumped: &mut BTreeSet<String>,
+    local_bumped: &mut BTreeSet<(String, String)>,
+) -> Result<(), RsvuError> {
+    loop {
+        let batch: Vec<(i64, String, String, Option<String>)> = {
+            let mut st = conn
+                .prepare_cached(
+                    "SELECT rowid, repo_id, worktree_id, topic_key
+                     FROM experience_candidates
+                     WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                     LIMIT ?4",
+                )
+                .map_err(map_tx_err)?;
+            let rows = st
+                .query_map(
+                    params![
+                        OPENCODE_HOST,
+                        source_id.as_str(),
+                        sid.as_str(),
+                        PURGE_BATCH_LIMIT
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(map_tx_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let mut batch_topics = Vec::with_capacity(batch.len());
+        let mut del = conn
+            .prepare_cached("DELETE FROM experience_candidates WHERE rowid = ?1")
+            .map_err(map_tx_err)?;
+        for (rowid, r, w, tk) in batch {
+            del.execute(params![rowid]).map_err(map_tx_err)?;
+            batch_topics.push((r, w, tk));
+        }
+        drop(del);
+        reconcile_orphaned_topics_in_tx(conn, &batch_topics, shared_bumped, local_bumped)?;
     }
     Ok(())
 }

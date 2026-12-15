@@ -21,8 +21,8 @@ use crate::opencode_extract_meta::compute_session_fp_on_conn;
 use crate::opencode_extract_purge::{has_tombstone, purge_deleted_part, record_touched};
 use crate::topic_merge::map_tx_err;
 use crate::window_sql::{
-    apply_version_bumps_in_tx, collect_sessions_candidate_topics, reconcile_orphaned_topics_in_tx,
-    record_version_bumps,
+    apply_version_bumps_in_tx, collect_turn_window_candidate_topics,
+    reconcile_orphaned_topics_in_tx, record_version_bumps,
 };
 use crate::window_tx::recompute_session_experience_on_conn;
 
@@ -55,15 +55,18 @@ pub(crate) fn apply_opencode_batch_on_conn(
     budget: WindowBudget,
     rule_version: RuleVersion,
 ) -> Result<OpencodeBatchStats, RsvuError> {
-    let batch_sids = collect_batch_session_ids(conn, source_id, changes)?;
+    let turn_windows =
+        collect_batch_turn_windows(conn, source_id, changes, budget.max_candidate_span_turns)?;
     let pre_topics =
-        collect_sessions_candidate_topics(conn, OPENCODE_HOST, source_id, &batch_sids)?;
+        collect_turn_window_candidate_topics(conn, OPENCODE_HOST, source_id, &turn_windows)?;
     let mut next_seq_cache: BTreeMap<String, u32> = BTreeMap::new();
     let mut staged_msgs: Vec<StagedMessage> = Vec::new();
     let mut staged_acts: Vec<StagedAction> = Vec::new();
     let mut staged_sids: BTreeSet<String> = BTreeSet::new();
     let mut touched_sessions: BTreeMap<(RepoId, WorktreeId, SessionId), (TurnSeq, bool)> =
         BTreeMap::new();
+    let mut shared_bumped = BTreeSet::new();
+    let mut local_bumped = BTreeSet::new();
     let mut deleted_count = 0_usize;
     let mut excluded_count = 0_usize;
     let mut had_mutations_or_deletes = false;
@@ -102,6 +105,8 @@ pub(crate) fn apply_opencode_batch_on_conn(
                             &mut deleted_count,
                             &mut had_mutations_or_deletes,
                             &mut touched_sessions,
+                            &mut shared_bumped,
+                            &mut local_bumped,
                         )?;
                     }
                 }
@@ -115,6 +120,8 @@ pub(crate) fn apply_opencode_batch_on_conn(
                     &mut deleted_count,
                     &mut had_mutations_or_deletes,
                     &mut touched_sessions,
+                    &mut shared_bumped,
+                    &mut local_bumped,
                 )?;
             }
             ExternalRowChange::Delete(_) => {}
@@ -145,8 +152,6 @@ pub(crate) fn apply_opencode_batch_on_conn(
         .map_err(map_tx_err)?;
     }
 
-    let mut shared_bumped = BTreeSet::new();
-    let mut local_bumped = BTreeSet::new();
     for (r, w) in rec_delta.old_scopes {
         local_bumped.insert((r, w));
     }
@@ -292,40 +297,44 @@ fn evaluate_upsert_row(
     )
 }
 
-fn collect_batch_session_ids(
+fn collect_batch_turn_windows(
     conn: &Connection,
     source_id: &SourceId,
     changes: &[ExternalRowChange],
-) -> Result<BTreeSet<String>, RsvuError> {
-    let mut sids = BTreeSet::new();
+    span_turns: u32,
+) -> Result<Vec<(String, u32, u32)>, RsvuError> {
+    let mut windows = Vec::new();
     let mut lookup = conn
         .prepare_cached(
-            "SELECT session_id FROM messages
+            "SELECT session_id, turn_seq FROM messages
              WHERE host = ?1 AND source_id = ?2 AND message_id = ?3 LIMIT 1",
         )
         .map_err(map_tx_err)?;
     for ch in changes {
-        match ch {
-            ExternalRowChange::Upsert(row) | ExternalRowChange::Update(row) => {
-                if let Some(sid) = row.fields.get(1).and_then(|v| v.as_deref()) {
-                    sids.insert(sid.to_owned());
-                }
-            }
-            ExternalRowChange::Delete(SqlKeyValue::Text(part_id)) => {
-                let found: Option<String> = lookup
-                    .query_row(params![OPENCODE_HOST, source_id.as_str(), part_id], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(map_tx_err)?;
-                if let Some(sid) = found {
-                    sids.insert(sid);
-                }
-            }
-            ExternalRowChange::Delete(_) => {}
+        let part_id = match ch {
+            ExternalRowChange::Upsert(row) | ExternalRowChange::Update(row) => match row.pk {
+                SqlKeyValue::Text(ref id) => id,
+                _ => continue,
+            },
+            ExternalRowChange::Delete(SqlKeyValue::Text(id)) => id,
+            ExternalRowChange::Delete(_) => continue,
+        };
+        let found: Option<(String, i64)> = lookup
+            .query_row(params![OPENCODE_HOST, source_id.as_str(), part_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(map_tx_err)?;
+        if let Some((sid, seq_raw)) = found {
+            let seq = u32::try_from(seq_raw.max(0)).unwrap_or(0);
+            windows.push((
+                sid,
+                seq.saturating_sub(span_turns),
+                seq.saturating_add(span_turns),
+            ));
         }
     }
-    Ok(sids)
+    Ok(windows)
 }
 
 fn lookup_message_meta_checked(

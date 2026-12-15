@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use rsvu_core::{RsvuError, SourceId, sha256_parts};
+use rsvu_core::{RsvuError, SourceId};
 use rsvu_ingest::{
     ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, stream_opencode_messages_short_tx,
     stream_opencode_projects_short_tx, stream_opencode_sessions_short_tx,
@@ -11,41 +11,13 @@ use rsvu_ingest::{
 use rsvu_storage::{ExternalSyncDeferReason, ExternalSyncOutcome, StoragePool};
 
 use crate::opencode_extract_purge::{
-    cleanup_stage_meta, has_tombstone, is_workdir_excluded, sha256_id,
+    cleanup_stage_meta, compute_config_fingerprint, has_tombstone, is_workdir_excluded, sha256_id,
 };
 use crate::topic_merge::map_tx_err;
 
 pub(crate) enum SessionReconcileState {
     Excluded,
     Active(String),
-}
-
-pub(crate) fn compute_config_fingerprint(
-    opts: &OpencodeIngestOptions,
-    exclusion: &ExclusionPolicy,
-) -> String {
-    let default_wd = opts
-        .default_workdir
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let remap_from = opts
-        .path_prefix_remap
-        .as_ref()
-        .map(|(a, _)| a.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let remap_to = opts
-        .path_prefix_remap
-        .as_ref()
-        .map(|(_, b)| b.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let policy_fp = exclusion.policy_fingerprint();
-    sha256_parts(&[
-        default_wd.as_bytes(),
-        remap_from.as_bytes(),
-        remap_to.as_bytes(),
-        policy_fp.as_bytes(),
-    ])
 }
 
 pub(crate) fn stream_opencode_meta_and_queue_pending(
@@ -244,13 +216,14 @@ fn stage_messages(
                         )
                         .map_err(map_tx_err)?;
                     if excluded {
-                        let hashed = sha256_id(&m.message_id);
+                        let hashed_msg = sha256_id(&m.message_id);
+                        let hashed_sess = sha256_id(&m.session_id);
                         st.execute(params![
                             OPENCODE_HOST,
                             source_id.as_str(),
                             "excluded_message",
-                            hashed,
-                            "",
+                            hashed_msg,
+                            hashed_sess,
                             "",
                             Option::<String>::None,
                             Option::<i64>::None
@@ -476,6 +449,27 @@ fn compute_session_fp_in_conn(
         hasher.update(b"\x1f");
         hasher.update(wd.as_bytes());
     }
+    drop(rows);
+    drop(st);
+
+    let hashed_sid = sha256_id(sid);
+    let mut ex_st = conn
+        .prepare_cached(
+            "SELECT key_id
+             FROM opencode_stage_meta
+             WHERE host = ?1 AND source_id = ?2 AND kind = 'excluded_message' AND parent_id = ?3
+             ORDER BY key_id ASC",
+        )
+        .map_err(map_tx_err)?;
+    let mut ex_rows = ex_st
+        .query(params![OPENCODE_HOST, source_id.as_str(), hashed_sid])
+        .map_err(map_tx_err)?;
+    while let Some(r) = ex_rows.next().map_err(map_tx_err)? {
+        let hashed_mid: String = r.get(0).map_err(map_tx_err)?;
+        hasher.update(b"\x1d");
+        hasher.update(hashed_mid.as_bytes());
+    }
+
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
