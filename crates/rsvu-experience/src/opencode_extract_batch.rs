@@ -13,14 +13,15 @@ use rsvu_ingest::{
     parse_opencode_part_json, stage_opencode_part,
 };
 use rsvu_storage::{
-    ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, delete_external_message_on_conn,
-    upsert_external_records_on_conn,
+    ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, upsert_external_records_on_conn,
 };
 
 use crate::model::{IngestExtractMode, WindowBudget, WindowExtractReport};
+use crate::opencode_extract_meta::compute_session_fp_on_conn;
+use crate::opencode_extract_purge::{has_tombstone, purge_deleted_part, record_touched};
 use crate::topic_merge::map_tx_err;
 use crate::window_sql::{
-    apply_version_bumps_in_tx, collect_source_candidate_topics, reconcile_orphaned_topics_in_tx,
+    apply_version_bumps_in_tx, collect_sessions_candidate_topics, reconcile_orphaned_topics_in_tx,
     record_version_bumps,
 };
 use crate::window_tx::recompute_session_experience_on_conn;
@@ -35,12 +36,17 @@ pub(crate) struct OpencodeBatchStats {
     pub(crate) windows: Vec<WindowExtractReport>,
 }
 
+enum MessageMetaLookup {
+    Owned(OpencodeMessageMeta),
+    Absent,
+    Rejected,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_opencode_batch_on_conn(
     conn: &Connection,
     source_id: &SourceId,
     changes: &[ExternalRowChange],
-    next_seq_cache: &mut BTreeMap<String, u32>,
     opts: &OpencodeIngestOptions,
     exclusion: &ExclusionPolicy,
     redactor: &Redactor,
@@ -49,9 +55,13 @@ pub(crate) fn apply_opencode_batch_on_conn(
     budget: WindowBudget,
     rule_version: RuleVersion,
 ) -> Result<OpencodeBatchStats, RsvuError> {
-    let pre_topics = collect_source_candidate_topics(conn, OPENCODE_HOST, source_id)?;
+    let batch_sids = collect_batch_session_ids(conn, source_id, changes)?;
+    let pre_topics =
+        collect_sessions_candidate_topics(conn, OPENCODE_HOST, source_id, &batch_sids)?;
+    let mut next_seq_cache: BTreeMap<String, u32> = BTreeMap::new();
     let mut staged_msgs: Vec<StagedMessage> = Vec::new();
     let mut staged_acts: Vec<StagedAction> = Vec::new();
+    let mut staged_sids: BTreeSet<String> = BTreeSet::new();
     let mut touched_sessions: BTreeMap<(RepoId, WorktreeId, SessionId), (TurnSeq, bool)> =
         BTreeMap::new();
     let mut deleted_count = 0_usize;
@@ -64,93 +74,30 @@ pub(crate) fn apply_opencode_batch_on_conn(
                 let SqlKeyValue::Text(ref part_id) = row.pk else {
                     continue;
                 };
-                let Some(message_id) = row.fields.first().and_then(|v| v.as_deref()) else {
-                    purge_deleted_part(
-                        conn,
-                        source_id,
-                        None,
-                        part_id,
-                        &mut deleted_count,
-                        &mut had_mutations_or_deletes,
-                        &mut touched_sessions,
-                    )?;
-                    continue;
-                };
-                let Some(session_id_raw) = row.fields.get(1).and_then(|v| v.as_deref()) else {
-                    purge_deleted_part(
-                        conn,
-                        source_id,
-                        None,
-                        part_id,
-                        &mut deleted_count,
-                        &mut had_mutations_or_deletes,
-                        &mut touched_sessions,
-                    )?;
-                    continue;
-                };
-                let sid_opt = SessionId::parse(session_id_raw).ok();
-                let time_raw = row
-                    .fields
-                    .get(2)
-                    .and_then(|v| v.as_deref())
-                    .and_then(|s| s.parse::<i64>().ok());
-                let Some(data_json) = row.fields.get(3).and_then(|v| v.as_deref()) else {
-                    purge_deleted_part(
-                        conn,
-                        source_id,
-                        sid_opt,
-                        part_id,
-                        &mut deleted_count,
-                        &mut had_mutations_or_deletes,
-                        &mut touched_sessions,
-                    )?;
-                    continue;
-                };
-
-                let owned_msg =
-                    lookup_owned_message_meta(conn, source_id, message_id, session_id_raw)?;
-                let sess_wd = lookup_session_effective_workdir(conn, source_id, session_id_raw)?;
-                let Some(parsed) = parse_opencode_part_json(
-                    part_id,
-                    message_id,
-                    session_id_raw,
-                    time_raw,
-                    data_json,
-                    owned_msg.as_ref(),
-                    sess_wd.as_deref(),
-                    now_unix,
-                ) else {
-                    purge_deleted_part(
-                        conn,
-                        source_id,
-                        sid_opt,
-                        part_id,
-                        &mut deleted_count,
-                        &mut had_mutations_or_deletes,
-                        &mut touched_sessions,
-                    )?;
-                    continue;
-                };
-
-                let mid = MessageId::parse(&parsed.part_id)?;
-                let turn_seq = resolve_fallback_turn_seq(
+                match evaluate_upsert_row(
                     conn,
                     source_id,
-                    &parsed.session_id,
-                    &mid,
-                    next_seq_cache,
-                )?;
-                match stage_opencode_part(&parsed, opts, exclusion, redactor, turn_seq)? {
-                    Some((msg, acts)) => {
-                        staged_msgs.push(msg);
+                    part_id,
+                    &row.fields,
+                    &mut next_seq_cache,
+                    opts,
+                    exclusion,
+                    redactor,
+                    now_unix,
+                )? {
+                    RowOutcome::Staged(sid_str, msg, acts) => {
+                        staged_sids.insert(sid_str);
+                        staged_msgs.push(*msg);
                         staged_acts.extend(acts);
                     }
-                    None => {
-                        excluded_count = excluded_count.saturating_add(1);
+                    RowOutcome::Purge { sid, excluded } => {
+                        if excluded {
+                            excluded_count = excluded_count.saturating_add(1);
+                        }
                         purge_deleted_part(
                             conn,
                             source_id,
-                            Some(parsed.session_id),
+                            sid,
                             part_id,
                             &mut deleted_count,
                             &mut had_mutations_or_deletes,
@@ -186,6 +133,16 @@ pub(crate) fn apply_opencode_batch_on_conn(
     }
     for (r, w, s, seq, existing_mutated) in rec_delta.touched_sessions {
         record_touched(&mut touched_sessions, r, w, s, seq, existing_mutated);
+    }
+
+    for sid in staged_sids {
+        let fp = compute_session_fp_on_conn(conn, source_id, &sid, opts, exclusion)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO opencode_session_scopes (host, source_id, session_id, scope_fingerprint)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![OPENCODE_HOST, source_id.as_str(), sid, fp],
+        )
+        .map_err(map_tx_err)?;
     }
 
     let mut shared_bumped = BTreeSet::new();
@@ -243,33 +200,167 @@ pub(crate) fn apply_opencode_batch_on_conn(
     })
 }
 
-fn lookup_owned_message_meta(
+enum RowOutcome {
+    Staged(String, Box<StagedMessage>, Vec<StagedAction>),
+    Purge {
+        sid: Option<SessionId>,
+        excluded: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_upsert_row(
+    conn: &Connection,
+    source_id: &SourceId,
+    part_id: &str,
+    fields: &[Option<String>],
+    next_seq_cache: &mut BTreeMap<String, u32>,
+    opts: &OpencodeIngestOptions,
+    exclusion: &ExclusionPolicy,
+    redactor: &Redactor,
+    now_unix: i64,
+) -> Result<RowOutcome, RsvuError> {
+    let Some(message_id) = fields.first().and_then(|v| v.as_deref()) else {
+        return Ok(RowOutcome::Purge {
+            sid: None,
+            excluded: false,
+        });
+    };
+    let Some(session_id_raw) = fields.get(1).and_then(|v| v.as_deref()) else {
+        return Ok(RowOutcome::Purge {
+            sid: None,
+            excluded: false,
+        });
+    };
+    let sid_opt = SessionId::parse(session_id_raw).ok();
+    if has_tombstone(conn, source_id, "excluded_session", session_id_raw)? {
+        return Ok(RowOutcome::Purge {
+            sid: sid_opt,
+            excluded: true,
+        });
+    }
+    let owned_msg = match lookup_message_meta_checked(conn, source_id, message_id, session_id_raw)?
+    {
+        MessageMetaLookup::Owned(m) => Some(m),
+        MessageMetaLookup::Absent => None,
+        MessageMetaLookup::Rejected => {
+            return Ok(RowOutcome::Purge {
+                sid: sid_opt,
+                excluded: true,
+            });
+        }
+    };
+    let time_raw = fields
+        .get(2)
+        .and_then(|v| v.as_deref())
+        .and_then(|s| s.parse::<i64>().ok());
+    let Some(data_json) = fields.get(3).and_then(|v| v.as_deref()) else {
+        return Ok(RowOutcome::Purge {
+            sid: sid_opt,
+            excluded: false,
+        });
+    };
+    let sess_wd = lookup_session_effective_workdir(conn, source_id, session_id_raw)?;
+    let Some(parsed) = parse_opencode_part_json(
+        part_id,
+        message_id,
+        session_id_raw,
+        time_raw,
+        data_json,
+        owned_msg.as_ref(),
+        sess_wd.as_deref(),
+        now_unix,
+    ) else {
+        return Ok(RowOutcome::Purge {
+            sid: sid_opt,
+            excluded: false,
+        });
+    };
+    let mid = MessageId::parse(&parsed.part_id)?;
+    let turn_seq =
+        resolve_fallback_turn_seq(conn, source_id, &parsed.session_id, &mid, next_seq_cache)?;
+    Ok(
+        match stage_opencode_part(&parsed, opts, exclusion, redactor, turn_seq)? {
+            Some((msg, acts)) => {
+                RowOutcome::Staged(parsed.session_id.as_str().to_owned(), Box::new(msg), acts)
+            }
+            None => RowOutcome::Purge {
+                sid: Some(parsed.session_id),
+                excluded: true,
+            },
+        },
+    )
+}
+
+fn collect_batch_session_ids(
+    conn: &Connection,
+    source_id: &SourceId,
+    changes: &[ExternalRowChange],
+) -> Result<BTreeSet<String>, RsvuError> {
+    let mut sids = BTreeSet::new();
+    let mut lookup = conn
+        .prepare_cached(
+            "SELECT session_id FROM messages
+             WHERE host = ?1 AND source_id = ?2 AND message_id = ?3 LIMIT 1",
+        )
+        .map_err(map_tx_err)?;
+    for ch in changes {
+        match ch {
+            ExternalRowChange::Upsert(row) | ExternalRowChange::Update(row) => {
+                if let Some(sid) = row.fields.get(1).and_then(|v| v.as_deref()) {
+                    sids.insert(sid.to_owned());
+                }
+            }
+            ExternalRowChange::Delete(SqlKeyValue::Text(part_id)) => {
+                let found: Option<String> = lookup
+                    .query_row(params![OPENCODE_HOST, source_id.as_str(), part_id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(map_tx_err)?;
+                if let Some(sid) = found {
+                    sids.insert(sid);
+                }
+            }
+            ExternalRowChange::Delete(_) => {}
+        }
+    }
+    Ok(sids)
+}
+
+fn lookup_message_meta_checked(
     conn: &Connection,
     source_id: &SourceId,
     message_id: &str,
     session_id: &str,
-) -> Result<Option<OpencodeMessageMeta>, RsvuError> {
+) -> Result<MessageMetaLookup, RsvuError> {
+    if has_tombstone(conn, source_id, "excluded_message", message_id)? {
+        return Ok(MessageMetaLookup::Rejected);
+    }
     let mut st = conn
         .prepare_cached(
-            "SELECT role, workdir, created_at FROM opencode_stage_meta
-             WHERE host = ?1 AND source_id = ?2 AND kind = 'message'
-               AND key_id = ?3 AND parent_id = ?4",
+            "SELECT parent_id, role, workdir, created_at FROM opencode_stage_meta
+             WHERE host = ?1 AND source_id = ?2 AND kind = 'message' AND key_id = ?3",
         )
         .map_err(map_tx_err)?;
-    let row: Option<(String, Option<String>, Option<i64>)> = st
+    let row: Option<(String, String, Option<String>, Option<i64>)> = st
         .query_row(
-            params![OPENCODE_HOST, source_id.as_str(), message_id, session_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            params![OPENCODE_HOST, source_id.as_str(), message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(map_tx_err)?;
-    Ok(row.map(|(role, wd, created_at)| OpencodeMessageMeta {
-        message_id: message_id.to_owned(),
-        session_id: session_id.to_owned(),
-        role,
-        workdir: wd.map(PathBuf::from),
-        created_at,
-    }))
+    Ok(match row {
+        None => MessageMetaLookup::Absent,
+        Some((parent_id, _, _, _)) if parent_id != session_id => MessageMetaLookup::Rejected,
+        Some((_, role, wd, created_at)) => MessageMetaLookup::Owned(OpencodeMessageMeta {
+            message_id: message_id.to_owned(),
+            session_id: session_id.to_owned(),
+            role,
+            workdir: wd.map(PathBuf::from),
+            created_at,
+        }),
+    })
 }
 
 fn lookup_session_effective_workdir(
@@ -295,65 +386,6 @@ fn lookup_session_effective_workdir(
         .optional()
         .map_err(map_tx_err)?;
     Ok(wd.flatten().map(PathBuf::from))
-}
-
-fn purge_deleted_part(
-    conn: &Connection,
-    source_id: &SourceId,
-    sid_hint: Option<SessionId>,
-    part_id: &str,
-    deleted_count: &mut usize,
-    had_mutations_or_deletes: &mut bool,
-    touched_sessions: &mut BTreeMap<(RepoId, WorktreeId, SessionId), (TurnSeq, bool)>,
-) -> Result<(), RsvuError> {
-    let Ok(mid) = MessageId::parse(part_id) else {
-        return Ok(());
-    };
-    let sid = match sid_hint {
-        Some(s) => s,
-        None => {
-            let stored: Option<String> = conn
-                .query_row(
-                    "SELECT session_id FROM messages
-                     WHERE host = ?1 AND source_id = ?2 AND message_id = ?3 LIMIT 1",
-                    params![OPENCODE_HOST, source_id.as_str(), mid.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(map_tx_err)?;
-            let Some(raw) = stored else {
-                return Ok(());
-            };
-            let Ok(parsed) = SessionId::parse(&raw) else {
-                return Ok(());
-            };
-            parsed
-        }
-    };
-    if let Some(del) = delete_external_message_on_conn(conn, OPENCODE_HOST, source_id, &sid, &mid)?
-    {
-        *deleted_count = deleted_count.saturating_add(1);
-        *had_mutations_or_deletes = true;
-        conn.execute(
-            "DELETE FROM experience_candidates
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-               AND NOT EXISTS (
-                   SELECT 1 FROM messages m
-                   WHERE m.host = ?1 AND m.source_id = ?2 AND m.session_id = ?3
-               )",
-            params![OPENCODE_HOST, source_id.as_str(), sid.as_str()],
-        )
-        .map_err(map_tx_err)?;
-        record_touched(
-            touched_sessions,
-            del.repo_id,
-            del.worktree_id,
-            sid,
-            del.turn_seq,
-            true,
-        );
-    }
-    Ok(())
 }
 
 fn resolve_fallback_turn_seq(
@@ -398,26 +430,4 @@ fn resolve_fallback_turn_seq(
     };
     cache.insert(session_id.as_str().to_owned(), next.saturating_add(1));
     Ok(next)
-}
-
-fn record_touched(
-    map: &mut BTreeMap<(RepoId, WorktreeId, SessionId), (TurnSeq, bool)>,
-    repo_id: RepoId,
-    worktree_id: WorktreeId,
-    session_id: SessionId,
-    seq: TurnSeq,
-    existing_mutated: bool,
-) {
-    let key = (repo_id, worktree_id, session_id);
-    match map.get_mut(&key) {
-        Some((cur_seq, cur_flag)) => {
-            if seq < *cur_seq {
-                *cur_seq = seq;
-            }
-            *cur_flag |= existing_mutated;
-        }
-        None => {
-            map.insert(key, (seq, existing_mutated));
-        }
-    }
 }

@@ -212,7 +212,10 @@ CREATE TABLE IF NOT EXISTS opencode_pending_sessions (
 CREATE TABLE IF NOT EXISTS opencode_stage_meta (
     host        TEXT NOT NULL,
     source_id   TEXT NOT NULL,
-    kind        TEXT NOT NULL CHECK (kind IN ('project', 'session', 'message')),
+    kind        TEXT NOT NULL CHECK (kind IN (
+                    'project', 'session', 'message',
+                    'excluded_project', 'excluded_session', 'excluded_message'
+                )),
     key_id      TEXT NOT NULL,
     parent_id   TEXT NOT NULL DEFAULT '',
     role        TEXT NOT NULL DEFAULT '',

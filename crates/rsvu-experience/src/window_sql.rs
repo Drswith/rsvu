@@ -293,6 +293,36 @@ pub(crate) fn collect_source_candidate_topics(
     rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)
 }
 
+/// Collects candidate topics only for the sessions touched by the current batch.
+pub(crate) fn collect_sessions_candidate_topics(
+    tx: &Connection,
+    host: &str,
+    source_id: &SourceId,
+    session_ids: &BTreeSet<String>,
+) -> Result<Vec<(String, String, Option<String>)>, RsvuError> {
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
+    let mut st = tx
+        .prepare_cached(
+            "SELECT DISTINCT repo_id, worktree_id, topic_key FROM experience_candidates
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
+        )
+        .map_err(map_tx_err)?;
+    for sid in session_ids {
+        let rows = st
+            .query_map(params![host, source_id.as_str(), sid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(map_tx_err)?;
+        for r in rows {
+            seen.insert(r.map_err(map_tx_err)?);
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
 pub(crate) fn collect_source_sessions(
     tx: &Connection,
     host: &str,

@@ -1,6 +1,5 @@
 //! Atomic OpenCode SQLite WAL sync, exclusion/redaction, and sliding-window extraction (`DRS-206`).
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -21,12 +20,15 @@ use crate::model::{
 };
 use crate::opencode_extract_batch::{OpencodeBatchStats, apply_opencode_batch_on_conn};
 use crate::opencode_extract_meta::{
-    is_source_db_excluded, lookup_current_session_fp, purge_excluded_opencode_source,
-    stream_opencode_meta_and_queue_pending,
+    SessionReconcileState, lookup_session_reconcile_state, stream_opencode_meta_and_queue_pending,
+};
+use crate::opencode_extract_purge::{
+    StageMetaCleanupGuard, is_source_db_excluded, purge_excluded_opencode_source,
 };
 use crate::topic_merge::map_tx_err;
 
 const RECONCILE_DELETE_BATCH: usize = 128;
+const MAX_REPORT_WINDOWS: usize = 64;
 
 /// Summary report produced by [`ingest_opencode_sqlite_and_extract`].
 #[derive(Debug, Clone, Serialize)]
@@ -47,7 +49,7 @@ pub struct OpencodeExperienceIngestReport {
     pub excluded_records: usize,
     /// Low-level WAL sync diagnostics and heap highwater telemetry.
     pub telemetry: ExternalSyncTelemetry,
-    /// Per-session experience extraction and `TopicKey` merge window reports.
+    /// Bounded sample of per-session experience extraction and `TopicKey` merge window reports.
     pub windows: Vec<WindowExtractReport>,
 }
 
@@ -67,13 +69,11 @@ impl ExtractCtx<'_> {
         &self,
         conn: &Connection,
         changes: &[ExternalRowChange],
-        next_seq_cache: &mut BTreeMap<String, u32>,
     ) -> Result<OpencodeBatchStats, RsvuError> {
         apply_opencode_batch_on_conn(
             conn,
             self.source_id,
             changes,
-            next_seq_cache,
             self.opts,
             self.exclusion,
             self.redactor,
@@ -145,6 +145,8 @@ pub fn ingest_opencode_sqlite_and_extract(
         });
     }
 
+    let _stage_guard = StageMetaCleanupGuard::new(pool, source_id);
+
     if let Err(reason) =
         stream_opencode_meta_and_queue_pending(pool, opencode_db_path, source_id, opts, exclusion)?
     {
@@ -182,7 +184,6 @@ pub fn ingest_opencode_sqlite_and_extract(
         telemetry: ExternalSyncTelemetry::default(),
         windows: Vec::new(),
     };
-    let mut next_seq_cache: BTreeMap<String, u32> = BTreeMap::new();
 
     let sync_rep = sync_external_sqlite_source(
         pool,
@@ -192,7 +193,7 @@ pub fn ingest_opencode_sqlite_and_extract(
         &opts.table_spec,
         &opts.open_config,
         |conn, changes| {
-            let stats = ctx.apply_batch(conn, changes, &mut next_seq_cache)?;
+            let stats = ctx.apply_batch(conn, changes)?;
             accumulate_report(&mut report, stats);
             Ok(())
         },
@@ -202,13 +203,7 @@ pub fn ingest_opencode_sqlite_and_extract(
     report.telemetry = sync_rep.telemetry;
 
     if report.outcome == ExternalSyncOutcome::Completed {
-        drain_pending_sessions(
-            pool,
-            opencode_db_path,
-            &ctx,
-            &mut next_seq_cache,
-            &mut report,
-        )?;
+        drain_pending_sessions(pool, opencode_db_path, &ctx, &mut report)?;
     }
 
     Ok(report)
@@ -218,16 +213,22 @@ fn drain_pending_sessions(
     pool: &StoragePool,
     opencode_db_path: &Path,
     ctx: &ExtractCtx<'_>,
-    next_seq_cache: &mut BTreeMap<String, u32>,
     report: &mut OpencodeExperienceIngestReport,
 ) -> Result<(), RsvuError> {
     while let Some(sid) = peek_next_pending_session(pool, ctx.source_id)? {
         clear_seen_parts(pool, ctx.source_id, &sid)?;
-        let next_fp =
-            lookup_current_session_fp(pool, ctx.source_id, &sid, ctx.opts, ctx.exclusion)?;
-        let Some(fp) = next_fp else {
-            reconcile_session_deletions_loop(pool, ctx, &sid, None, next_seq_cache, report)?;
-            continue;
+        let fp = match lookup_session_reconcile_state(
+            pool,
+            ctx.source_id,
+            &sid,
+            ctx.opts,
+            ctx.exclusion,
+        )? {
+            SessionReconcileState::Excluded => {
+                reconcile_session_deletions_loop(pool, ctx, &sid, None, report)?;
+                continue;
+            }
+            SessionReconcileState::Active(fp) => fp,
         };
 
         let outcome = stream_opencode_session_parts_short_tx(
@@ -255,7 +256,7 @@ fn drain_pending_sessions(
                     } else {
                         let changes: Vec<ExternalRowChange> =
                             page.into_iter().map(ExternalRowChange::Update).collect();
-                        ctx.apply_batch(&tx, &changes, next_seq_cache)?
+                        ctx.apply_batch(&tx, &changes)?
                     };
                     tx.commit().map_err(map_tx_err)?;
                     Ok(st)
@@ -269,7 +270,7 @@ fn drain_pending_sessions(
             report.outcome = ExternalSyncOutcome::Deferred(reason);
             break;
         }
-        reconcile_session_deletions_loop(pool, ctx, &sid, Some(&fp), next_seq_cache, report)?;
+        reconcile_session_deletions_loop(pool, ctx, &sid, Some(&fp), report)?;
     }
     Ok(())
 }
@@ -282,7 +283,6 @@ fn reconcile_session_deletions_loop(
     ctx: &ExtractCtx<'_>,
     sid: &str,
     next_fp: Option<&str>,
-    next_seq_cache: &mut BTreeMap<String, u32>,
     report: &mut OpencodeExperienceIngestReport,
 ) -> Result<(), RsvuError> {
     let unseen_only = next_fp.is_some();
@@ -301,7 +301,7 @@ fn reconcile_session_deletions_loop(
                 .into_iter()
                 .map(|mid| ExternalRowChange::Delete(SqlKeyValue::Text(mid)))
                 .collect();
-            let st = ctx.apply_batch(&tx, &changes, next_seq_cache)?;
+            let st = ctx.apply_batch(&tx, &changes)?;
             tx.commit().map_err(map_tx_err)?;
             Ok((false, st))
         })?;
@@ -319,8 +319,21 @@ fn finish_pending_session_tx(
     sid: &str,
     next_fp: Option<&str>,
 ) -> Result<(), RsvuError> {
+    let has_msgs: bool = if next_fp.is_some() {
+        tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM messages
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+             )",
+            params![OPENCODE_HOST, source_id.as_str(), sid],
+            |r| r.get(0),
+        )
+        .map_err(map_tx_err)?
+    } else {
+        false
+    };
     match next_fp {
-        Some(fp) => {
+        Some(fp) if has_msgs => {
             tx.execute(
                 "INSERT INTO opencode_session_scopes (host, source_id, session_id, scope_fingerprint)
                  VALUES (?1, ?2, ?3, ?4)
@@ -330,7 +343,7 @@ fn finish_pending_session_tx(
             )
             .map_err(map_tx_err)?;
         }
-        None => {
+        _ => {
             tx.execute(
                 "DELETE FROM opencode_session_scopes
                  WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
@@ -413,7 +426,7 @@ fn load_delete_batch(
     rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)
 }
 
-fn accumulate_report(report: &mut OpencodeExperienceIngestReport, mut stats: OpencodeBatchStats) {
+fn accumulate_report(report: &mut OpencodeExperienceIngestReport, stats: OpencodeBatchStats) {
     report.messages_upserted = report
         .messages_upserted
         .saturating_add(stats.messages_upserted);
@@ -429,5 +442,8 @@ fn accumulate_report(report: &mut OpencodeExperienceIngestReport, mut stats: Ope
     report.excluded_records = report
         .excluded_records
         .saturating_add(stats.excluded_records);
-    report.windows.append(&mut stats.windows);
+    let rem = MAX_REPORT_WINDOWS.saturating_sub(report.windows.len());
+    if rem > 0 {
+        report.windows.extend(stats.windows.into_iter().take(rem));
+    }
 }

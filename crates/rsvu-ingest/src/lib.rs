@@ -47,9 +47,9 @@ pub use fts_bench::{
 };
 pub use fts_bench_frozen::evaluate_frozen_v1_corpus;
 pub use opencode_adapter::{
-    OpencodeIngestOptions, stage_opencode_part, stream_opencode_messages_short_tx,
-    stream_opencode_projects_short_tx, stream_opencode_session_parts_short_tx,
-    stream_opencode_sessions_short_tx,
+    OpencodeIngestOptions, is_opencode_workdir_excluded, stage_opencode_part,
+    stream_opencode_messages_short_tx, stream_opencode_projects_short_tx,
+    stream_opencode_session_parts_short_tx, stream_opencode_sessions_short_tx,
 };
 pub use opencode_jsonl::{
     OPENCODE_JSONL_PARSER_VERSION, ingest_opencode_jsonl_file_with_hook,

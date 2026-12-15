@@ -233,6 +233,28 @@ where
     )
 }
 
+/// Returns `true` if `workdir` (or its remapped path under `opts.path_prefix_remap`) matches `exclusion`.
+pub fn is_opencode_workdir_excluded(
+    workdir: Option<&Path>,
+    opts: &OpencodeIngestOptions,
+    exclusion: &ExclusionPolicy,
+) -> bool {
+    let Some(raw) = workdir else {
+        return false;
+    };
+    if matches!(
+        exclusion.evaluate(Path::new(""), Some(raw)),
+        ExclusionDecision::Excluded { .. }
+    ) {
+        return true;
+    }
+    let mapped = remap_cwd_path(&raw.to_string_lossy(), opts.path_prefix_remap.as_ref());
+    matches!(
+        exclusion.evaluate(Path::new(""), Some(&mapped)),
+        ExclusionDecision::Excluded { .. }
+    )
+}
+
 /// Evaluates exclusion rules (including non-mutating read tool input paths), resolves
 /// `(RepoId, WorktreeId)`, redacts credentials, and stages an OpenCode `part`.
 pub fn stage_opencode_part(
