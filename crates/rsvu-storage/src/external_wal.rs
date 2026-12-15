@@ -149,6 +149,9 @@ pub struct ExternalDbCursor {
     pub total_synced_rows: u64,
     /// Count of bounded cold-snapshot fallbacks executed for this source.
     pub fallback_snapshot_count: u64,
+    /// Monotonic generation epoch stamped on live keys during PK-snapshot passes.
+    #[serde(default)]
+    pub sync_gen: u64,
 }
 
 impl Default for ExternalDbCursor {
@@ -159,6 +162,7 @@ impl Default for ExternalDbCursor {
             last_pk: SqlKeyValue::None,
             total_synced_rows: 0,
             fallback_snapshot_count: 0,
+            sync_gen: 0,
         }
     }
 }
@@ -454,10 +458,8 @@ pub fn open_external_readonly(
     }
 
     let pragmas = format!(
-        "PRAGMA query_only = ON;
-         PRAGMA cache_size = -{reader_cache_kib};
-         PRAGMA mmap_size = 0;
-         PRAGMA temp_store = FILE;"
+        "PRAGMA query_only = ON; PRAGMA cache_size = -{reader_cache_kib}; \
+         PRAGMA mmap_size = 0; PRAGMA temp_store = FILE;"
     );
     conn.execute_batch(&pragmas)
         .map_err(|e| match classify_external_sql_err(e) {
