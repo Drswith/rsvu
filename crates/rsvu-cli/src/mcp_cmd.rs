@@ -1,4 +1,4 @@
-//! Early-dispatched, zero-Tokio `rsvu mcp-stdio` thin forwarder entrypoint (`DRS-201`).
+//! Early-dispatched, zero-Tokio `rsvu mcp-stdio` thin forwarder entrypoint (`DRS-201`/`DRS-202`).
 
 use std::ffi::OsString;
 use std::io;
@@ -7,52 +7,115 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use rsvu_core::SessionId;
-use rsvu_ipc::mcp::{ForwarderConfig, run_poll_bridge, write_diag_nonblocking_safe};
-use rsvu_ipc::{IpcClient, RequestContext, RuntimePaths};
+use rsvu_core::{RsvuError, SessionId};
+use rsvu_ipc::mcp::{
+    ForwarderConfig, SocketCoreReconnector, SpawnUpgradeConfig, run_poll_bridge_with_reconnect,
+    write_diag_nonblocking_safe,
+};
+use rsvu_ipc::{
+    IPC_PROTOCOL_VERSION, IpcClient, MIN_COMPAT_PROTOCOL_VERSION, RequestContext, RuntimePaths,
+    UpgradePolicy, connect_or_upgrade_daemon,
+};
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_RECONNECT_TIMEOUT_MS: u64 = 500;
 const DIAG_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(crate) fn run_mcp_stdio(flags: &[OsString]) -> ExitCode {
     match run_mcp_stdio_inner(flags) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(tag) => {
+        Err(McpRunError::AlreadyDiagnosed) => ExitCode::from(1),
+        Err(McpRunError::StaticTag(tag)) => {
             emit_diag(&format!("rsvu mcp-stdio: error={tag}\n"));
             ExitCode::from(1)
         }
     }
 }
 
-fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), &'static str> {
-    let parsed = parse_flags(flags)?;
+enum McpRunError {
+    AlreadyDiagnosed,
+    StaticTag(&'static str),
+}
+
+fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
+    let parsed = parse_flags(flags).map_err(McpRunError::StaticTag)?;
+
+    let (socket_path, spawn_upgrade) = match (&parsed.socket_path, &parsed.runtime_dir) {
+        (Some(sock), rt_opt) => {
+            let spawn = if let Some(ref db_path) = parsed.spawn_db {
+                let paths = RuntimePaths::resolve(rt_opt.as_deref())
+                    .map_err(|_| McpRunError::StaticTag("invalid_runtime_dir"))?;
+                Some(build_spawn_config(
+                    paths,
+                    db_path,
+                    &parsed.client_version,
+                    parsed.min_protocol,
+                    parsed.max_protocol,
+                ))
+            } else {
+                None
+            };
+            (sock.clone(), spawn)
+        }
+        (None, rt_opt) => {
+            let paths = RuntimePaths::resolve(rt_opt.as_deref())
+                .map_err(|_| McpRunError::StaticTag("runtime_dir_unavailable"))?;
+            let sock = paths.socket_path.clone();
+            let spawn = parsed.spawn_db.as_ref().map(|db_path| {
+                build_spawn_config(
+                    paths,
+                    db_path,
+                    &parsed.client_version,
+                    parsed.min_protocol,
+                    parsed.max_protocol,
+                )
+            });
+            (sock, spawn)
+        }
+    };
 
     let ctx = RequestContext {
         cwd: parsed.cwd,
         host: parsed.host,
         session_id: parsed.session_id,
     };
-    ctx.validate().map_err(|_| "invalid_context")?;
-
-    let socket_path = match (parsed.socket_path, parsed.runtime_dir) {
-        (Some(sock), _) => sock,
-        (None, Some(rt)) => {
-            RuntimePaths::resolve(Some(&rt))
-                .map_err(|_| "invalid_runtime_dir")?
-                .socket_path
-        }
-        (None, None) => {
-            RuntimePaths::resolve(None)
-                .map_err(|_| "runtime_dir_unavailable")?
-                .socket_path
-        }
-    };
+    ctx.validate()
+        .map_err(|_| McpRunError::StaticTag("invalid_context"))?;
 
     let timeout = Duration::from_millis(parsed.connect_timeout_ms.max(50));
-    let client = IpcClient::connect(&socket_path, timeout).map_err(|_| "ipc_connect_failed")?;
+    let reconnect_timeout = Duration::from_millis(parsed.reconnect_timeout_ms.max(50));
+
+    let client = if let Some(ref spawn_cfg) = spawn_upgrade {
+        let policy = UpgradePolicy {
+            client_version: parsed.client_version.clone(),
+            min_protocol: parsed.min_protocol,
+            max_protocol: parsed.max_protocol,
+            connect_timeout: timeout,
+            ..UpgradePolicy::default()
+        };
+        connect_or_upgrade_daemon(
+            &spawn_cfg.runtime_paths,
+            &spawn_cfg.daemon_bin,
+            &spawn_cfg.daemon_args,
+            &policy,
+        )
+        .map_err(|_| McpRunError::StaticTag("ipc_connect_failed"))?
+    } else {
+        IpcClient::connect(&socket_path, timeout)
+            .map_err(|_| McpRunError::StaticTag("ipc_connect_failed"))?
+    };
+
     let (core_stream, initial_core_bytes) = client
-        .into_mcp_stream(ctx)
-        .map_err(|_| "attach_mcp_session_failed")?;
+        .into_mcp_stream_with_hello(
+            ctx.clone(),
+            &parsed.client_version,
+            parsed.min_protocol,
+            parsed.max_protocol,
+        )
+        .map_err(|e| match e {
+            RsvuError::ProtocolMismatch { .. } => McpRunError::StaticTag("protocol_mismatch"),
+            _ => McpRunError::StaticTag("attach_mcp_session_failed"),
+        })?;
 
     let mut cfg = ForwarderConfig::default();
     if let Some(q_bytes) = parsed.max_queue_bytes {
@@ -61,20 +124,58 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), &'static str> {
         cfg.outbound_hard_bytes = clamped.saturating_mul(2);
     }
 
+    let mut reconnector = SocketCoreReconnector {
+        socket_path,
+        ctx,
+        client_version: parsed.client_version,
+        min_protocol: parsed.min_protocol,
+        max_protocol: parsed.max_protocol,
+        reconnect_timeout,
+        spawn_upgrade,
+    };
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
-    run_poll_bridge(
+    match run_poll_bridge_with_reconnect(
         &stdin,
         &stdout,
         Some(stderr.as_fd()),
-        &core_stream,
+        core_stream,
         &initial_core_bytes,
         cfg,
-    )
-    .map_err(|_| "poll_bridge_failed")?;
+        &mut reconnector,
+    ) {
+        Ok(_) => Ok(()),
+        Err(RsvuError::ProtocolMismatch { .. }) => Err(McpRunError::AlreadyDiagnosed),
+        Err(_) => Err(McpRunError::StaticTag("poll_bridge_failed")),
+    }
+}
 
-    Ok(())
+fn build_spawn_config(
+    paths: RuntimePaths,
+    db_path: &std::path::Path,
+    client_version: &str,
+    min_protocol: u32,
+    max_protocol: u32,
+) -> SpawnUpgradeConfig {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rsvu"));
+    let daemon_args = vec![
+        "daemon".to_owned(),
+        "--runtime-dir".to_owned(),
+        paths.runtime_dir.to_string_lossy().into_owned(),
+        "--db".to_owned(),
+        db_path.to_string_lossy().into_owned(),
+        "--server-version".to_owned(),
+        client_version.to_owned(),
+        "--protocol-range".to_owned(),
+        format!("{min_protocol}:{max_protocol}"),
+    ];
+    SpawnUpgradeConfig {
+        runtime_paths: paths,
+        daemon_bin: exe,
+        daemon_args,
+    }
 }
 
 struct McpCliArgs {
@@ -83,8 +184,13 @@ struct McpCliArgs {
     session_id: SessionId,
     socket_path: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
+    spawn_db: Option<PathBuf>,
     connect_timeout_ms: u64,
+    reconnect_timeout_ms: u64,
     max_queue_bytes: Option<usize>,
+    client_version: String,
+    min_protocol: u32,
+    max_protocol: u32,
 }
 
 fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
@@ -93,8 +199,13 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
     let mut session: Option<String> = None;
     let mut socket_path: Option<PathBuf> = None;
     let mut runtime_dir: Option<PathBuf> = None;
+    let mut spawn_db: Option<PathBuf> = None;
     let mut connect_timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
+    let mut reconnect_timeout_ms = DEFAULT_RECONNECT_TIMEOUT_MS;
     let mut max_queue_bytes: Option<usize> = None;
+    let mut client_version = env!("CARGO_PKG_VERSION").to_owned();
+    let mut min_protocol = MIN_COMPAT_PROTOCOL_VERSION;
+    let mut max_protocol = IPC_PROTOCOL_VERSION;
 
     let mut i = 0_usize;
     while i < args.len() {
@@ -118,23 +229,40 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
                 let s = next.to_str().ok_or("non_utf8_session")?;
                 session = Some(s.to_owned());
             }
-            "--socket" => {
-                socket_path = Some(PathBuf::from(next));
-            }
-            "--runtime-dir" => {
-                runtime_dir = Some(PathBuf::from(next));
-            }
+            "--socket" => socket_path = Some(PathBuf::from(next)),
+            "--runtime-dir" => runtime_dir = Some(PathBuf::from(next)),
+            "--spawn-db" => spawn_db = Some(PathBuf::from(next)),
             "--connect-timeout-ms" => {
                 let s = next.to_str().ok_or("invalid_timeout_ms")?;
                 connect_timeout_ms = s.parse::<u64>().map_err(|_| "invalid_timeout_ms")?;
+            }
+            "--reconnect-timeout-ms" => {
+                let s = next.to_str().ok_or("invalid_reconnect_timeout_ms")?;
+                reconnect_timeout_ms = s
+                    .parse::<u64>()
+                    .map_err(|_| "invalid_reconnect_timeout_ms")?;
             }
             "--max-queue-bytes" => {
                 let s = next.to_str().ok_or("invalid_max_queue_bytes")?;
                 max_queue_bytes = Some(s.parse::<usize>().map_err(|_| "invalid_max_queue_bytes")?);
             }
-            _ => {
-                return Err("unknown_flag");
+            "--client-version" => {
+                let s = next.to_str().ok_or("invalid_client_version")?;
+                if s.is_empty() || s.len() > 32 {
+                    return Err("invalid_client_version");
+                }
+                client_version = s.to_owned();
             }
+            "--protocol-range" => {
+                let s = next.to_str().ok_or("invalid_protocol_range")?;
+                let (min_s, max_s) = s.split_once(':').ok_or("invalid_protocol_range")?;
+                min_protocol = min_s.parse::<u32>().map_err(|_| "invalid_protocol_range")?;
+                max_protocol = max_s.parse::<u32>().map_err(|_| "invalid_protocol_range")?;
+                if min_protocol == 0 || max_protocol < min_protocol {
+                    return Err("invalid_protocol_range");
+                }
+            }
+            _ => return Err("unknown_flag"),
         }
         i += 2;
     }
@@ -152,8 +280,13 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
         session_id,
         socket_path,
         runtime_dir,
+        spawn_db,
         connect_timeout_ms,
+        reconnect_timeout_ms,
         max_queue_bytes,
+        client_version,
+        min_protocol,
+        max_protocol,
     })
 }
 

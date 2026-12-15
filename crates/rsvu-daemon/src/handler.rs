@@ -43,7 +43,13 @@ impl HandlerState {
                 min_protocol,
                 max_protocol,
                 ..
-            } => handle_hello(min_protocol, max_protocol),
+            } => handle_hello(
+                &self.config.server_version,
+                self.config.min_protocol_version,
+                self.config.max_protocol_version,
+                min_protocol,
+                max_protocol,
+            ),
             IpcRequest::Ping => IpcResponse::Pong {
                 server_pid: std::process::id(),
                 events_received: self.metrics.events_received.load(Ordering::Relaxed),
@@ -121,8 +127,8 @@ impl HandlerState {
                     IpcResponse::Error(err)
                 } else {
                     IpcResponse::McpSessionAttached {
-                        server_version: env!("CARGO_PKG_VERSION").to_owned(),
-                        protocol_version: rsvu_ipc::IPC_PROTOCOL_VERSION,
+                        server_version: self.config.server_version.clone(),
+                        protocol_version: self.config.max_protocol_version,
                     }
                 }
             }
@@ -192,17 +198,25 @@ impl HandlerState {
                     max_context_chars: max_context_chars.max(64),
                     include_global_rules,
                 };
-                self.engine.query_project_with_conn(conn, &req)
+                self.engine.query_project_with_conn_audited(conn, &req)
             },
         );
         match read_res {
-            Ok(resp) => match serde_json::to_value(&resp) {
-                Ok(data) => IpcResponse::HookPrompt { data },
-                Err(_) => IpcResponse::Error(IpcError {
-                    code: IpcErrorCode::Internal,
-                    message: "failed to encode hook response".to_owned(),
-                }),
-            },
+            Ok((resp, req_audit)) => {
+                match (
+                    serde_json::to_value(&resp),
+                    serde_json::to_value(&req_audit),
+                ) {
+                    (Ok(data), Ok(audit)) => IpcResponse::HookPrompt {
+                        data,
+                        audit: Some(audit),
+                    },
+                    _ => IpcResponse::Error(IpcError {
+                        code: IpcErrorCode::Internal,
+                        message: "failed to encode hook response".to_owned(),
+                    }),
+                }
+            }
             Err(RsvuError::Cancelled) => {
                 self.metrics.reads_cancelled.fetch_add(1, Ordering::Relaxed);
                 IpcResponse::Error(map_rsvu_error(RsvuError::Cancelled))

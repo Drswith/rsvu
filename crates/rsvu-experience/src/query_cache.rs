@@ -156,6 +156,17 @@ impl ProjectExperienceEngine {
         conn: &Connection,
         req: &ProjectQueryRequest,
     ) -> Result<HookPromptResponse, RsvuError> {
+        self.query_project_with_conn_audited(conn, req)
+            .map(|(resp, _)| resp)
+    }
+
+    /// Queries active decisions on a read-only `Connection` and returns the exact per-request
+    /// `AuditSnapshot` (`0` on cache hit, `(1, rows_scanned)` on cache miss) without cross-request drift.
+    pub fn query_project_with_conn_audited(
+        &self,
+        conn: &Connection,
+        req: &ProjectQueryRequest,
+    ) -> Result<(HookPromptResponse, AuditSnapshot), RsvuError> {
         let scope = resolve_scope(&req.cwd)?;
         let normalized_q = format!(
             "mode={:?}|glob={}|max={}|chars={}|q={}",
@@ -203,7 +214,7 @@ impl ProjectExperienceEngine {
             if global_ok {
                 let mut out = hit.response.clone();
                 out.cache_hit = true;
-                return Ok(out);
+                return Ok((out, AuditSnapshot::default()));
             }
         }
 
@@ -211,6 +222,13 @@ impl ProjectExperienceEngine {
         let (candidates, rows_scanned) =
             load_scoped_active_decisions(conn, &scope, req.include_global_rules)?;
         self.audit.record_reload_and_scan(&audit_key, rows_scanned);
+        let mut req_audit = AuditSnapshot::default();
+        req_audit
+            .cache_reloads_by_project
+            .insert(audit_key.clone(), 1);
+        req_audit
+            .experience_rows_scanned
+            .insert(audit_key, rows_scanned);
 
         let response = rank_and_format_decisions(&scope, proj_ver, req, candidates);
 
@@ -232,7 +250,7 @@ impl ProjectExperienceEngine {
             );
         }
 
-        Ok(response)
+        Ok((response, req_audit))
     }
 }
 

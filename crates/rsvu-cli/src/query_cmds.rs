@@ -256,24 +256,86 @@ pub(crate) fn open_default_pool(db_path: &Path) -> Result<StoragePool, RsvuError
     )
 }
 
-pub(crate) fn parse_path_flag(args: &[OsString], flag: &str) -> Option<PathBuf> {
-    args.windows(2)
-        .find(|pair| pair[0].to_str() == Some(flag))
-        .map(|pair| PathBuf::from(&pair[1]))
+fn is_boolean_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--include-global" | "--verify-nomem-guard" | "--allow-cross-project" | "--log-stderr"
+    )
 }
 
-pub(crate) fn parse_str_flag(args: &[OsString], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0].to_str() == Some(flag))
-        .and_then(|pair| pair[1].to_str().map(str::to_owned))
+pub(crate) fn parse_path_flag(args: &[OsString], target: &str) -> Option<PathBuf> {
+    let mut i = 0_usize;
+    while i < args.len() {
+        let Some(tok) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if is_boolean_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            if tok == target {
+                return args.get(i + 1).map(PathBuf::from);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_str_flag(args: &[OsString], target: &str) -> Option<String> {
+    let mut i = 0_usize;
+    while i < args.len() {
+        let Some(tok) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if is_boolean_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            if tok == target {
+                return args.get(i + 1).and_then(|v| v.to_str().map(str::to_owned));
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_usize_flag(args: &[OsString], flag: &str) -> Option<usize> {
     parse_str_flag(args, flag).and_then(|s| s.parse::<usize>().ok())
 }
 
-pub(crate) fn has_flag(args: &[OsString], flag: &str) -> bool {
-    args.iter().any(|a| a.to_str() == Some(flag))
+pub(crate) fn has_flag(args: &[OsString], target: &str) -> bool {
+    let mut i = 0_usize;
+    while i < args.len() {
+        let Some(tok) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if is_boolean_flag(tok) {
+            if tok == target {
+                return true;
+            }
+            i += 1;
+        } else if tok.starts_with("--") {
+            // Skip `--flag <VALUE>` so a query/prompt value like `--include-global` is NEVER parsed as a flag.
+            if tok == target {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 pub(crate) fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), RsvuError> {
@@ -286,4 +348,46 @@ pub(crate) fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), RsvuError
         category: "stdout_write",
         detail: e.kind().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_scanner_never_treats_option_value_as_boolean_flag() {
+        let args: Vec<OsString> = [
+            "--cwd",
+            "/tmp",
+            "--prompt",
+            "--include-global",
+            "--host",
+            "codex",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert!(!has_flag(&args, "--include-global"));
+        assert_eq!(
+            parse_str_flag(&args, "--prompt").as_deref(),
+            Some("--include-global")
+        );
+        assert_eq!(parse_str_flag(&args, "--host").as_deref(), Some("codex"));
+
+        let args_enabled: Vec<OsString> = [
+            "--prompt",
+            "--include-global",
+            "--include-global",
+            "--host",
+            "codex",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert!(has_flag(&args_enabled, "--include-global"));
+        assert_eq!(
+            parse_str_flag(&args_enabled, "--host").as_deref(),
+            Some("codex")
+        );
+    }
 }

@@ -1,22 +1,26 @@
 //! Protocol version negotiation, sanitized error mapping, and slow-query test hook helpers.
 
 use rsvu_core::RsvuError;
-use rsvu_ipc::{
-    IPC_PROTOCOL_VERSION, IpcError, IpcErrorCode, IpcResponse, MIN_COMPAT_PROTOCOL_VERSION,
-};
+use rsvu_ipc::{IpcError, IpcErrorCode, IpcResponse};
 
-pub(crate) fn handle_hello(min_protocol: u32, max_protocol: u32) -> IpcResponse {
-    if max_protocol < MIN_COMPAT_PROTOCOL_VERSION || min_protocol > IPC_PROTOCOL_VERSION {
+pub(crate) fn handle_hello(
+    server_version: &str,
+    min_supported: u32,
+    max_supported: u32,
+    client_min: u32,
+    client_max: u32,
+) -> IpcResponse {
+    if max_supported < min_supported || client_max < min_supported || client_min > max_supported {
         return IpcResponse::Error(IpcError {
             code: IpcErrorCode::ProtocolMismatch,
             message: format!(
-                "supported protocol {MIN_COMPAT_PROTOCOL_VERSION}..={IPC_PROTOCOL_VERSION}, client requested {min_protocol}..={max_protocol}"
+                "supported protocol {min_supported}..={max_supported}, client requested {client_min}..={client_max}"
             ),
         });
     }
     IpcResponse::HelloAck {
-        server_version: env!("CARGO_PKG_VERSION").to_owned(),
-        protocol_version: IPC_PROTOCOL_VERSION.min(max_protocol),
+        server_version: server_version.to_owned(),
+        protocol_version: max_supported.min(client_max),
         server_pid: std::process::id(),
     }
 }

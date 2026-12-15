@@ -221,7 +221,7 @@ impl DaemonServer {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if !self.accepting.load(Ordering::Acquire) {
+                        if self.stop.load(Ordering::Acquire) {
                             drop(stream);
                             continue;
                         }
@@ -251,6 +251,9 @@ impl DaemonServer {
         self.writer_worker.shutdown_and_join();
         for j in conn_joins {
             let _ = j.join();
+        }
+        if let Some(block_ms) = self.config.test_block_drain_ms {
+            std::thread::sleep(Duration::from_millis(block_ms));
         }
         let _ = check_and_remove_socket(&self.config.runtime_paths.socket_path);
         let _ = fs::remove_file(&self.config.runtime_paths.pid_path);
