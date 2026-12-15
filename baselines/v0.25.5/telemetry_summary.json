@@ -1,0 +1,305 @@
+{
+  "schema_version": 1,
+  "measured_at": "2026-12-15T14:10:41Z",
+  "host_env": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "chip": "Apple M1 Pro",
+    "ram_gib": 32,
+    "dejavu_version": "v0.25.5",
+    "dejavu_version_output": "deja 0.25.5",
+    "dejavu_commit": "d3d33af",
+    "dejavu_sha256": "ccc7729a7004ce7eafb00e083710a1f7a4ca0ae16cd0468266e91c8513d93c78"
+  },
+  "corpus_verification": {
+    "corpus_id": "rsvu-frozen-private-v1",
+    "pre_run_sha256_ok": true,
+    "post_run_sha256_ok": true,
+    "public_tree_root_sha256": "053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd"
+  },
+  "scenarios": {
+    "S1_search": {
+      "runs": 20,
+      "wall_ms_p50": 890.0,
+      "wall_ms_p95": 5940.0,
+      "peak_footprint_mib_max": 468.282,
+      "cpu_user_ms_p50": 940.0,
+      "cpu_sys_ms_p50": 50.0
+    },
+    "S2_hook_cold": {
+      "runs": 20,
+      "wall_ms_p50": 800.0,
+      "wall_ms_p95": 830.0,
+      "peak_footprint_mib_max": 1838.33,
+      "cpu_user_ms_p50": 840.0,
+      "cpu_sys_ms_p50": 230.0
+    },
+    "S2_hook_warm": {
+      "runs": 20,
+      "wall_ms_p50": 250.0,
+      "wall_ms_p95": 250.0,
+      "peak_footprint_mib_max": 98.641,
+      "cpu_user_ms_p50": 290.0,
+      "cpu_sys_ms_p50": 30.0
+    },
+    "S3_cross_project_after_touch": {
+      "runs": 20,
+      "wall_ms_p50": 1130.0,
+      "wall_ms_p95": 1280.0,
+      "peak_footprint_mib_max": 1715.002,
+      "cpu_user_ms_p50": 1150.0,
+      "cpu_sys_ms_p50": 250.0,
+      "reloaded_unmodified_project": true
+    },
+    "S4_incr_index_with_exp": {
+      "runs": 20,
+      "wall_ms_p50": 3880.0,
+      "wall_ms_p95": 3970.0,
+      "wall_ms_max": 4010.0,
+      "peak_footprint_mib_max": 2647.315,
+      "cpu_user_ms_p50": 3140.0,
+      "cpu_sys_ms_p50": 970.0,
+      "disk_read_mib_p50": 376.16,
+      "disk_write_mib_p50": 323.37
+    },
+    "S4_incr_index_without_exp": {
+      "runs": 20,
+      "wall_ms_p50": 2860.0,
+      "wall_ms_p95": 2940.0,
+      "wall_ms_max": 2950.0,
+      "peak_footprint_mib_max": 221.47,
+      "cpu_user_ms_p50": 2180.0,
+      "cpu_sys_ms_p50": 620.0,
+      "disk_read_mib_p50": 57.33,
+      "disk_write_mib_p50": 4.54
+    },
+    "S5_17way_stdio_idle": {
+      "instances": 17,
+      "steady_window_sec": 60,
+      "combined_footprint_mib_max": 1518.75,
+      "idle_poll_cpu_pct_mean": 0.0
+    }
+  },
+  "attribution_919s": {
+    "cond_with_exp_wall_ms_p50": 3877.663,
+    "cond_no_exp_wall_ms_p50": 2772.646,
+    "probe_vs_official_with_exp_pct": -0.06,
+    "probe_vs_official_no_exp_pct": -3.05,
+    "calibration_gates": {
+      "probe_with_exp_within_5pct": true,
+      "probe_noexp_within_5pct": true,
+      "uncovered_within_5pct": true
+    },
+    "calibration_gates_passed": true,
+    "ingested_changed_files": 3,
+    "phases_wall_ms_p50": {
+      "P1_dir_walk": 776.333,
+      "P2_fingerprint": 205.856,
+      "P3_parse": 606.85,
+      "P4_redact": 2.95,
+      "P5_experience": 0.921,
+      "P6_fts_update": 1130.292,
+      "P7_flush_sync": 37.551
+    },
+    "phases_with_exp_wall_ms_p50": {
+      "P1_dir_walk": 781.943,
+      "P2_fingerprint": 204.445,
+      "P3_parse": 611.241,
+      "P4_redact": 3.043,
+      "P5_experience": 1085.734,
+      "P6_fts_update": 1132.006,
+      "P7_flush_sync": 37.694
+    },
+    "parallel_overlap_ms_p50": 0.0,
+    "uncovered_ms_p50": 13.657,
+    "uncovered_pct": 0.493,
+    "subphases_no_exp_ms_p50": {
+      "append_commands_sidecar": 139.613,
+      "append_fixes_receipts": 127.744,
+      "append_overlays_close": 838.937,
+      "append_parse": 606.85,
+      "append_records_tokenize": 23.024,
+      "append_write_manifest": 37.551,
+      "diff_and_plan": 102.592,
+      "ensure_listings_check": 74.425,
+      "exp_read_gob": 0.921,
+      "fresh_check": 0.09,
+      "post_denied_store_probe": 0.654,
+      "post_retention_due": 0.006,
+      "post_unreadable_excl_aliases": 0.038,
+      "post_warmup_status": 0.369,
+      "read_manifest": 26.951,
+      "redact_workers": 2.95,
+      "stat_files": 775.03,
+      "walk_stores": 0.331
+    },
+    "top_bottlenecks_ranked": [
+      {
+        "rank": 1,
+        "subphase": "append_overlays_close",
+        "p50_ms": 838.937,
+        "share_of_cond_noexp_pct": 30.26
+      },
+      {
+        "rank": 2,
+        "subphase": "stat_files",
+        "p50_ms": 775.03,
+        "share_of_cond_noexp_pct": 27.95
+      },
+      {
+        "rank": 3,
+        "subphase": "append_parse",
+        "p50_ms": 606.85,
+        "share_of_cond_noexp_pct": 21.89
+      },
+      {
+        "rank": 4,
+        "subphase": "append_commands_sidecar",
+        "p50_ms": 139.613,
+        "share_of_cond_noexp_pct": 5.04
+      },
+      {
+        "rank": 5,
+        "subphase": "append_fixes_receipts",
+        "p50_ms": 127.744,
+        "share_of_cond_noexp_pct": 4.61
+      },
+      {
+        "rank": 6,
+        "subphase": "diff_and_plan",
+        "p50_ms": 102.592,
+        "share_of_cond_noexp_pct": 3.7
+      },
+      {
+        "rank": 7,
+        "subphase": "ensure_listings_check",
+        "p50_ms": 74.425,
+        "share_of_cond_noexp_pct": 2.68
+      },
+      {
+        "rank": 8,
+        "subphase": "append_write_manifest",
+        "p50_ms": 37.551,
+        "share_of_cond_noexp_pct": 1.35
+      },
+      {
+        "rank": 9,
+        "subphase": "read_manifest",
+        "p50_ms": 26.951,
+        "share_of_cond_noexp_pct": 0.97
+      },
+      {
+        "rank": 10,
+        "subphase": "append_records_tokenize",
+        "p50_ms": 23.024,
+        "share_of_cond_noexp_pct": 0.83
+      }
+    ],
+    "xctrace_top_packages": [
+      {
+        "symbol_group": "runtime",
+        "weight": 1249000000,
+        "share_pct": 43.63
+      },
+      {
+        "symbol_group": "internal/filepathlite",
+        "weight": 298000000,
+        "share_pct": 10.41
+      },
+      {
+        "symbol_group": "regexp",
+        "weight": 266000000,
+        "share_pct": 9.29
+      },
+      {
+        "symbol_group": "encoding/json",
+        "weight": 238000000,
+        "share_pct": 8.31
+      },
+      {
+        "symbol_group": "stat",
+        "weight": 216000000,
+        "share_pct": 7.54
+      },
+      {
+        "symbol_group": "lstat",
+        "weight": 104000000,
+        "share_pct": 3.63
+      },
+      {
+        "symbol_group": "github.com/vshulcz/deja-vu/internal/sources",
+        "weight": 39000000,
+        "share_pct": 1.36
+      },
+      {
+        "symbol_group": "strings",
+        "weight": 35000000,
+        "share_pct": 1.22
+      },
+      {
+        "symbol_group": "syscall",
+        "weight": 32000000,
+        "share_pct": 1.12
+      },
+      {
+        "symbol_group": "internal/runtime/maps",
+        "weight": 29000000,
+        "share_pct": 1.01
+      },
+      {
+        "symbol_group": "__open",
+        "weight": 28000000,
+        "share_pct": 0.98
+      },
+      {
+        "symbol_group": "internal/bytealg",
+        "weight": 28000000,
+        "share_pct": 0.98
+      }
+    ]
+  },
+  "redaction_prefilter_benchmark": {
+    "total_messages_checked": 13670,
+    "output_mismatch_count": 0,
+    "canary_leak_count": 0,
+    "legacy_sparse_mib_per_sec": 7.14,
+    "prefilter_sparse_mib_per_sec": 13.79,
+    "legacy_dense_mib_per_sec": 4.87,
+    "prefilter_dense_mib_per_sec": 1.46,
+    "speedup_factor_sparse": 1.93,
+    "speedup_factor_dense": 0.3,
+    "automaton_heap_kib": 44
+  },
+  "locked_stage1_window_params": {
+    "N_turns": 8,
+    "B_tool_bytes": 4096,
+    "S_max_span": 5,
+    "B_window_total_max": 524288,
+    "status": "provisional",
+    "needs_recalibration_in": "DRS-199",
+    "caveat": "270/576 grid points feasible at minimal corner (N_turns=8, B_tool_bytes=4096) with 100% match and P95=0.005ms; synthetic corpus lacks parameter discrimination and full-recompute oracle shares logic with extractor (possible AGENTS.md 4.1 tautology). Must recalibrate in DRS-199 on real long sessions + independent manual ground truth."
+  },
+  "window_calib_selected_summary": {
+    "n_turns": 8,
+    "b_tool_bytes": 4096,
+    "s_max_span": 5,
+    "b_window_total_max": 524288,
+    "confirmed_match_pct": 100.0,
+    "inferred_match_pct": 100.0,
+    "residual_ban_count": 0,
+    "extract_merge_p95_ms": 0.006,
+    "working_set_peak_mib": 0.017,
+    "feasible": true,
+    "cost_product": 32768
+  },
+  "public_oracle_observations": {
+    "positive_total": 43,
+    "search_top5_concept_match_count": 39,
+    "hook_non_empty_count": 11,
+    "misjudgment_total": 13,
+    "negative_total": 110,
+    "negative_false_injections": 2,
+    "negative_false_injection_rate_pct": 1.82,
+    "negative_timeouts": 0
+  }
+}
