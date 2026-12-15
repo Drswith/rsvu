@@ -133,6 +133,7 @@ pub fn tighten_privacy_purge_path_prefix(
     let norm_prefix = excluded_rel_prefix.trim_start_matches("./");
     let escaped_prefix = escape_sql_like(norm_prefix);
     let subpath_pat = format!("{escaped_prefix}%");
+    let content_pat = format!("%{escaped_prefix}%");
     let topic_pat = format!("path:{escaped_prefix}%");
 
     pool.with_writer(|conn| {
@@ -165,18 +166,93 @@ pub fn tighten_privacy_purge_path_prefix(
                 delete_session_rows_and_collect_topics(&tx, &h, &s_id, &sid, &mut affected_topics)?;
         }
 
-        // Strip repo-wide path-anchored candidates/actions matching `excluded_rel_prefix`.
+        // Purge scoped root-subpath messages mentioning the excluded path from FTS and raw history
+        // so subsequent recomputation cannot regenerate deleted candidates.
+        type MsgRow = (i64, String, String, String, String, i64, String);
+        let matching_msgs: Vec<MsgRow> = {
+            let mut st = tx
+                .prepare(
+                    "SELECT id, host, source_id, session_id, message_id, byte_offset, redacted_content
+                     FROM messages
+                     WHERE repo_id = ?1 AND worktree_id = ?2
+                       AND redacted_content LIKE ?3 ESCAPE '\\'",
+                )
+                .map_err(map_tx_err)?;
+            let rows = st
+                .query_map(
+                    params![repo_id.as_str(), worktree_id.as_str(), content_pat],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .map_err(map_tx_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
+        };
+
+        for (rowid, h, s_id, sid, mid, off, old_text) in matching_msgs {
+            tx.execute(
+                "INSERT INTO fts_messages(fts_messages, rowid, redacted_content)
+                 VALUES ('delete', ?1, ?2)",
+                params![rowid, old_text],
+            )
+            .map_err(map_tx_err)?;
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![rowid])
+                .map_err(map_tx_err)?;
+            {
+                let mut cst = tx
+                    .prepare(
+                        "SELECT DISTINCT topic_key FROM experience_candidates
+                         WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                           AND repo_id = ?4 AND worktree_id = ?5 AND evidence_offset = ?6",
+                    )
+                    .map_err(map_tx_err)?;
+                let rows = cst
+                    .query_map(
+                        params![h, s_id, sid, repo_id.as_str(), worktree_id.as_str(), off],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .map_err(map_tx_err)?;
+                for tk in rows {
+                    affected_topics.insert(tk.map_err(map_tx_err)?);
+                }
+            }
+            tx.execute(
+                "DELETE FROM experience_candidates
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                   AND repo_id = ?4 AND worktree_id = ?5 AND evidence_offset = ?6",
+                params![h, s_id, sid, repo_id.as_str(), worktree_id.as_str(), off],
+            )
+            .map_err(map_tx_err)?;
+            tx.execute(
+                "DELETE FROM decision_evidence
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND message_id = ?4",
+                params![h, s_id, sid, mid],
+            )
+            .map_err(map_tx_err)?;
+            purged_total += 1;
+        }
+
+        // Strip only `(repo_id, worktree_id)` path-anchored candidates/actions matching `excluded_rel_prefix`.
         {
             let mut st = tx
                 .prepare(
                     "SELECT DISTINCT topic_key FROM experience_candidates
-                     WHERE repo_id = ?1 AND topic_key LIKE ?2 ESCAPE '\\'",
+                     WHERE repo_id = ?1 AND worktree_id = ?2 AND topic_key LIKE ?3 ESCAPE '\\'",
                 )
                 .map_err(map_tx_err)?;
             let rows = st
-                .query_map(params![repo_id.as_str(), topic_pat], |r| {
-                    r.get::<_, Option<String>>(0)
-                })
+                .query_map(
+                    params![repo_id.as_str(), worktree_id.as_str(), topic_pat],
+                    |r| r.get::<_, Option<String>>(0),
+                )
                 .map_err(map_tx_err)?;
             for tk in rows {
                 affected_topics.insert(tk.map_err(map_tx_err)?);
@@ -185,8 +261,8 @@ pub fn tighten_privacy_purge_path_prefix(
         purged_total += tx
             .execute(
                 "DELETE FROM experience_candidates
-                 WHERE repo_id = ?1 AND topic_key LIKE ?2 ESCAPE '\\'",
-                params![repo_id.as_str(), topic_pat],
+                 WHERE repo_id = ?1 AND worktree_id = ?2 AND topic_key LIKE ?3 ESCAPE '\\'",
+                params![repo_id.as_str(), worktree_id.as_str(), topic_pat],
             )
             .map_err(map_tx_err)?;
         purged_total += tx
@@ -198,12 +274,6 @@ pub fn tighten_privacy_purge_path_prefix(
             .map_err(map_tx_err)?;
 
         let _ = reconcile_affected_topics_in_tx(&tx, repo_id, worktree_id, &affected_topics)?;
-        tx.execute(
-            "DELETE FROM decisions
-             WHERE repo_id = ?1 AND topic_key LIKE ?2 ESCAPE '\\'",
-            params![repo_id.as_str(), topic_pat],
-        )
-        .map_err(map_tx_err)?;
         tx.execute(
             "DELETE FROM decisions
              WHERE NOT EXISTS (

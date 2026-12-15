@@ -137,11 +137,13 @@ fn reconcile_confirmed_repo_tier(
             valid_until,
             entry,
         )?;
-        milestones.push(ConfirmedMilestone {
-            decision_id: entry.0.clone(),
-            created_at: entry.1.created_at,
-            key: entry.1.chrono_key(),
-        });
+        for ev in &entry.2 {
+            milestones.push(ConfirmedMilestone {
+                decision_id: entry.0.clone(),
+                created_at: ev.created_at,
+                key: ev.chrono_key(),
+            });
+        }
     }
     Ok(milestones)
 }

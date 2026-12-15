@@ -211,6 +211,49 @@ pub fn commit_source_batch(
     Ok(report)
 }
 
+/// Atomically purges stale rows absent from the ID sets and writes `final_cursor` inside a caller
+/// transaction.
+///
+/// When `defer_version_bump` is `true`, the caller commits `worktree_versions` bumps once at the
+/// end of the combined transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_purge_source_rows_in_tx(
+    tx: &Transaction<'_>,
+    host: &str,
+    source_id: &SourceId,
+    keep_sessions: &HashSet<String>,
+    keep_messages: &HashSet<(String, String)>,
+    keep_actions: &HashSet<(String, String)>,
+    final_cursor: &SourceCursor,
+    now_unix: i64,
+    defer_version_bump: bool,
+) -> Result<(usize, BTreeSet<(String, String)>), RsvuError> {
+    let sess_ref: HashSet<(&str, &str)> = keep_sessions.iter().map(|s| (s.as_str(), "")).collect();
+    let msg_ref: HashSet<(&str, &str)> = keep_messages
+        .iter()
+        .map(|(s, m)| (s.as_str(), m.as_str()))
+        .collect();
+    let act_ref: HashSet<(&str, &str)> = keep_actions
+        .iter()
+        .map(|(s, a)| (s.as_str(), a.as_str()))
+        .collect();
+    let mut mutated_scopes = BTreeSet::new();
+    let deleted = purge_stale_rows_by_keys(
+        tx,
+        host,
+        source_id,
+        &sess_ref,
+        &msg_ref,
+        &act_ref,
+        &mut mutated_scopes,
+    )?;
+    if !defer_version_bump {
+        let _ = bump_mutated_scopes(tx, &mutated_scopes)?;
+    }
+    write_source_progress(tx, host, source_id, final_cursor, now_unix)?;
+    Ok((deleted, mutated_scopes))
+}
+
 /// Atomically purges stale rows absent from the ID sets and publishes the final `source_progress` cursor.
 ///
 /// Guarantees multi-batch full reconciliation never leaves an EOF cursor persisted before stale
@@ -229,27 +272,18 @@ pub fn purge_source_rows_except(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql_err)?;
-    let sess_ref: HashSet<(&str, &str)> = keep_sessions.iter().map(|s| (s.as_str(), "")).collect();
-    let msg_ref: HashSet<(&str, &str)> = keep_messages
-        .iter()
-        .map(|(s, m)| (s.as_str(), m.as_str()))
-        .collect();
-    let act_ref: HashSet<(&str, &str)> = keep_actions
-        .iter()
-        .map(|(s, a)| (s.as_str(), a.as_str()))
-        .collect();
-    let mut mutated_scopes = BTreeSet::new();
-    let deleted = purge_stale_rows_by_keys(
+    let (deleted, mutated_scopes) = apply_purge_source_rows_in_tx(
         &tx,
         host,
         source_id,
-        &sess_ref,
-        &msg_ref,
-        &act_ref,
-        &mut mutated_scopes,
+        keep_sessions,
+        keep_messages,
+        keep_actions,
+        final_cursor,
+        now_unix,
+        false,
     )?;
-    let bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
-    write_source_progress(&tx, host, source_id, final_cursor, now_unix)?;
+    let bumped = mutated_scopes.len();
     tx.commit().map_err(map_sql_err)?;
     Ok((deleted, bumped))
 }

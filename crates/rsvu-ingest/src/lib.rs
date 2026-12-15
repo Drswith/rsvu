@@ -12,9 +12,11 @@ pub mod fts_bench_frozen;
 pub mod redact;
 pub mod tokenizer;
 
+pub use codex_batch::IngestCommitHook;
 pub use codex_jsonl::{
     CODEX_PARSER_VERSION, FileIngestOutcome, IngestFaultHook, IngestOptions,
-    ingest_codex_jsonl_file, ingest_codex_jsonl_file_with_options,
+    ingest_codex_jsonl_file, ingest_codex_jsonl_file_with_hook,
+    ingest_codex_jsonl_file_with_options,
 };
 pub use exclusion::{ExclusionDecision, ExclusionPolicy};
 pub use fts_bench::{

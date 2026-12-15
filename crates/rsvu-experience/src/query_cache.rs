@@ -1,6 +1,6 @@
-//! Version-validated project experience cache and SQLite active-decision loader (`DRS-199`).
+//! Version-validated project experience cache and indexed SQLite active-decision loader (`DRS-199`).
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -19,6 +19,40 @@ use crate::rank_format::rank_and_format_decisions;
 
 const MAX_CACHE_ENTRIES: usize = 256;
 
+const SCOPED_ACTIVE_DECISIONS_LOCAL_SQL: &str = "
+    SELECT decision_id, scope_kind, topic_key, confirmation_state, summary_text, valid_from
+    FROM decisions
+    WHERE repo_id = ?1 AND scope_kind = 'repo' AND status = 'active' AND confirmation_state = 'confirmed'
+    UNION ALL
+    SELECT decision_id, scope_kind, topic_key, confirmation_state, summary_text, valid_from
+    FROM decisions
+    WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2 AND status = 'active'
+    ORDER BY valid_from DESC, decision_id ASC";
+
+const SCOPED_ACTIVE_DECISIONS_WITH_GLOBAL_SQL: &str = "
+    SELECT decision_id, scope_kind, topic_key, confirmation_state, summary_text, valid_from
+    FROM decisions
+    WHERE repo_id = ?1 AND scope_kind = 'repo' AND status = 'active' AND confirmation_state = 'confirmed'
+    UNION ALL
+    SELECT decision_id, scope_kind, topic_key, confirmation_state, summary_text, valid_from
+    FROM decisions
+    WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2 AND status = 'active'
+    UNION ALL
+    SELECT decision_id, scope_kind, topic_key, confirmation_state, summary_text, valid_from
+    FROM decisions
+    WHERE scope_kind = 'global' AND status = 'active' AND confirmation_state = 'confirmed'
+    ORDER BY valid_from DESC, decision_id ASC";
+
+/// Returns the indexed `UNION ALL` SQL used for scoped active-decision loading (test/plan audit).
+#[must_use]
+pub const fn scoped_active_decisions_sql(include_global: bool) -> &'static str {
+    if include_global {
+        SCOPED_ACTIVE_DECISIONS_WITH_GLOBAL_SQL
+    } else {
+        SCOPED_ACTIVE_DECISIONS_LOCAL_SQL
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     repo_id: RepoId,
@@ -33,7 +67,7 @@ struct CachedEntry {
     response: HookPromptResponse,
 }
 
-/// Stateful project experience engine wrapping `StoragePool` with versioned caching and read auditing.
+/// Stateful project experience engine wrapping `StoragePool` or a read-only `Connection`.
 pub struct ProjectExperienceEngine {
     cache: Mutex<HashMap<CacheKey, CachedEntry>>,
     last_privacy_version: Mutex<u64>,
@@ -68,7 +102,7 @@ impl ProjectExperienceEngine {
         self.audit.snapshot()
     }
 
-    /// Executes a `hook-prompt` request with fail-open degradation on busy/unresolvable scope (`AGENTS.md` §1.3).
+    /// Executes a `hook-prompt` request over a `StoragePool` with fail-open degradation.
     #[must_use]
     pub fn execute_hook_prompt_fail_open(
         &self,
@@ -77,23 +111,49 @@ impl ProjectExperienceEngine {
     ) -> HookPromptResponse {
         match self.query_project(pool, req) {
             Ok(resp) => resp,
-            Err(err) => HookPromptResponse {
-                repo_id: None,
-                worktree_id: None,
-                project_version: ProjectVersion::initial(),
-                cache_hit: false,
-                items: Vec::new(),
-                unanchored_conflicts: Vec::new(),
-                formatted_context: String::new(),
-                degraded_reason: Some(err.to_string()),
-            },
+            Err(err) => Self::degraded_response(err),
         }
     }
 
-    /// Queries active decisions strictly within `(RepoId, WorktreeId)` with composite version cache validation.
+    /// Executes a `hook-prompt` request over an already-opened read-only `Connection` with fail-open degradation.
+    #[must_use]
+    pub fn execute_hook_prompt_readonly_fail_open(
+        &self,
+        conn: &Connection,
+        req: &ProjectQueryRequest,
+    ) -> HookPromptResponse {
+        match self.query_project_with_conn(conn, req) {
+            Ok(resp) => resp,
+            Err(err) => Self::degraded_response(err),
+        }
+    }
+
+    fn degraded_response(err: RsvuError) -> HookPromptResponse {
+        HookPromptResponse {
+            repo_id: None,
+            worktree_id: None,
+            project_version: ProjectVersion::initial(),
+            cache_hit: false,
+            items: Vec::new(),
+            unanchored_conflicts: Vec::new(),
+            formatted_context: String::new(),
+            degraded_reason: Some(err.to_string()),
+        }
+    }
+
+    /// Queries active decisions via `StoragePool` strictly within `(RepoId, WorktreeId)`.
     pub fn query_project(
         &self,
         pool: &StoragePool,
+        req: &ProjectQueryRequest,
+    ) -> Result<HookPromptResponse, RsvuError> {
+        pool.with_reader(|r| self.query_project_with_conn(r, req))
+    }
+
+    /// Queries active decisions on a read-only `Connection` with composite version cache validation.
+    pub fn query_project_with_conn(
+        &self,
+        conn: &Connection,
         req: &ProjectQueryRequest,
     ) -> Result<HookPromptResponse, RsvuError> {
         let scope = resolve_scope(&req.cwd)?;
@@ -112,11 +172,8 @@ impl ProjectExperienceEngine {
             &normalized_q,
         );
 
-        let (global_ver, proj_ver) = pool.with_reader(|r| {
-            let gv = read_global_versions(r)?;
-            let pv = read_project_version(r, &scope.repo_id, &scope.worktree_id)?;
-            Ok((gv, pv))
-        })?;
+        let global_ver = read_global_versions(conn)?;
+        let proj_ver = read_project_version(conn, &scope.repo_id, &scope.worktree_id)?;
 
         if let Ok(mut last_pv) = self.last_privacy_version.lock() {
             if *last_pv != 0
@@ -151,8 +208,8 @@ impl ProjectExperienceEngine {
         }
 
         let audit_key = format!("{}:{}", scope.repo_id.as_str(), scope.worktree_id.as_str());
-        let (candidates, rows_scanned) = pool
-            .with_reader(|r| load_scoped_active_decisions(r, &scope, req.include_global_rules))?;
+        let (candidates, rows_scanned) =
+            load_scoped_active_decisions(conn, &scope, req.include_global_rules)?;
         self.audit.record_reload_and_scan(&audit_key, rows_scanned);
 
         let response = rank_and_format_decisions(&scope, proj_ver, req, candidates);
@@ -180,22 +237,12 @@ impl ProjectExperienceEngine {
 }
 
 fn load_scoped_active_decisions(
-    conn: &rusqlite::Connection,
+    conn: &Connection,
     scope: &ResolvedScope,
     include_global: bool,
 ) -> Result<(Vec<RecalledDecision>, u64), RsvuError> {
     let mut stmt = conn
-        .prepare(
-            "SELECT decision_id, scope_kind, topic_key, confirmation_state, summary_text
-             FROM decisions
-             WHERE status = 'active'
-               AND (
-                   (repo_id = ?1 AND scope_kind = 'repo' AND confirmation_state = 'confirmed')
-                   OR (repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2)
-                   OR (?3 = 1 AND scope_kind = 'global' AND confirmation_state = 'confirmed')
-               )
-             ORDER BY valid_from DESC, decision_id ASC",
-        )
+        .prepare(scoped_active_decisions_sql(include_global))
         .map_err(|e| RsvuError::Storage {
             category: "query_decisions",
             detail: e.to_string(),
@@ -203,11 +250,7 @@ fn load_scoped_active_decisions(
 
     let raw_rows = stmt
         .query_map(
-            params![
-                scope.repo_id.as_str(),
-                scope.worktree_id.as_str(),
-                i64::from(u8::from(include_global))
-            ],
+            params![scope.repo_id.as_str(), scope.worktree_id.as_str()],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,

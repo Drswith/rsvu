@@ -259,7 +259,7 @@ fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missin
     let repo = tmp.path().join("cli-repo");
     fs::create_dir_all(repo.join(".git"))?;
 
-    // Missing DB on `hook-prompt` must exit 0 with empty stdout and NEVER create a database file.
+    // Missing DB or empty 0-byte DB on `hook-prompt` must exit 0 with empty stdout and NEVER create/init a DB.
     let missing_db = tmp.path().join("never-create.db");
     let audit_missing = tmp.path().join("audit-missing.json");
     let hook_missing = Command::new(bin)
@@ -267,7 +267,15 @@ fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missin
         .arg(&missing_db)
         .arg("--cwd")
         .arg(&repo)
-        .args(["--prompt", "check rule", "--audit-json"])
+        .args([
+            "--host",
+            "codex",
+            "--session",
+            "s-cli",
+            "--prompt",
+            "check rule",
+            "--audit-json",
+        ])
         .arg(&audit_missing)
         .output()?;
     assert!(hook_missing.status.success());
@@ -275,6 +283,31 @@ fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missin
     assert!(!missing_db.exists());
     let missing_json: serde_json::Value = serde_json::from_slice(&fs::read(&audit_missing)?)?;
     assert_eq!(missing_json["degraded_reason"], "db_not_initialized");
+
+    let empty_db = tmp.path().join("empty-0byte.db");
+    fs::write(&empty_db, b"")?;
+    let audit_empty = tmp.path().join("audit-empty.json");
+    let hook_empty = Command::new(bin)
+        .args(["hook-prompt", "--db"])
+        .arg(&empty_db)
+        .arg("--cwd")
+        .arg(&repo)
+        .args([
+            "--host",
+            "codex",
+            "--session",
+            "s-cli",
+            "--prompt",
+            "check rule",
+            "--audit-json",
+        ])
+        .arg(&audit_empty)
+        .output()?;
+    assert!(hook_empty.status.success());
+    assert!(hook_empty.stdout.is_empty());
+    assert_eq!(fs::metadata(&empty_db)?.len(), 0);
+    let empty_json: serde_json::Value = serde_json::from_slice(&fs::read(&audit_empty)?)?;
+    assert_eq!(empty_json["degraded_reason"], "readonly_open_failed");
 
     let db_path = tmp.path().join("e2e.db");
     let jsonl = tmp.path().join("sess.jsonl");
@@ -318,12 +351,30 @@ fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missin
     assert_eq!(ingest_json["messages_upserted"], 1);
     assert_eq!(ingest_json["windows"][0]["candidates_inserted"], 1);
 
+    // Explicit `--host` & `--session` are mandatory for `query-project` and `hook-prompt`.
+    let q_missing_host = Command::new(bin)
+        .args(["query-project", "--db"])
+        .arg(&db_path)
+        .arg("--cwd")
+        .arg(&repo)
+        .output()?;
+    assert!(!q_missing_host.status.success());
+
     let q_out = Command::new(bin)
         .args(["query-project", "--db"])
         .arg(&db_path)
         .arg("--cwd")
         .arg(&repo)
-        .args(["--prompt", "修改订单资格校验 qual.rs", "--mode", "hook"])
+        .args([
+            "--host",
+            "codex",
+            "--session",
+            "s-cli",
+            "--prompt",
+            "修改订单资格校验 qual.rs",
+            "--mode",
+            "hook",
+        ])
         .output()?;
     assert!(q_out.status.success());
     let q_json: serde_json::Value = serde_json::from_slice(&q_out.stdout)?;
@@ -336,6 +387,10 @@ fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missin
         .arg("--cwd")
         .arg(&repo)
         .args([
+            "--host",
+            "codex",
+            "--session",
+            "s-cli",
             "--prompt",
             "修改订单资格校验 packages/order/src/qual.rs",
             "--audit-json",
@@ -346,7 +401,11 @@ fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missin
     let hook_stdout = String::from_utf8(hook_ok.stdout)?;
     assert!(hook_stdout.contains("CONFIRMED RULE"));
     assert!(hook_stdout.contains("后端返回为准"));
-    let audit_json: serde_json::Value = serde_json::from_slice(&fs::read(&audit_ok)?)?;
+    let audit_raw = fs::read_to_string(&audit_ok)?;
+    assert!(!audit_raw.contains("后端返回为准"));
+    assert!(!audit_raw.contains("packages/order/src/qual.rs"));
+    let audit_json: serde_json::Value = serde_json::from_str(&audit_raw)?;
     assert!(audit_json["degraded_reason"].is_null());
+    assert_eq!(audit_json["items_returned"], 1);
     Ok(())
 }

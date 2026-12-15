@@ -22,6 +22,107 @@ use crate::window_sql::{
 /// Active Stage 1 extractor rule version constant (`RuleVersion(1)`).
 pub const EXTRACTOR_RULE_VERSION: u32 = DEFAULT_RULE_VERSION_NUM;
 
+/// Runs staging, prefix-frozen experience extraction, cross-window `TopicKey` merge, and
+/// version bumps inside ONE caller-provided SQLite transaction.
+pub(crate) fn apply_ingest_and_experience_in_tx(
+    tx: &Transaction<'_>,
+    host: &str,
+    source_id: &SourceId,
+    batch: &SourceBatch<'_>,
+    mode: IngestExtractMode,
+    budget: WindowBudget,
+    rule_version: RuleVersion,
+) -> Result<(IngestCommitReport, Vec<WindowExtractReport>), RsvuError> {
+    let pre_topics = collect_source_candidate_topics(tx, host, source_id)?;
+    let session_order = collect_source_sessions(tx, host, source_id)?;
+    let (mut ingest_report, mut mutated_local_scopes) =
+        apply_source_batch_in_tx(tx, host, source_id, batch, true)?;
+
+    let mut touched_sessions: Vec<(RepoId, WorktreeId, SessionId, TurnSeq)> = Vec::new();
+    for msg in batch.messages {
+        push_touched_session(
+            &mut touched_sessions,
+            &msg.repo_id,
+            &msg.worktree_id,
+            &msg.session_id,
+            msg.turn_seq,
+        );
+    }
+    for act in batch.actions {
+        push_touched_session(
+            &mut touched_sessions,
+            &act.repo_id,
+            &act.worktree_id,
+            &act.session_id,
+            act.turn_seq,
+        );
+    }
+    for upd in batch.action_exit_updates {
+        if let Some((r, w, sid)) = session_order.iter().find(|(_, _, s)| s == &upd.session_id) {
+            push_touched_session(&mut touched_sessions, r, w, sid, TurnSeq::new(0));
+        }
+    }
+
+    let effective_mode = if batch.reconcile_full_source {
+        for (r, w, sid) in &session_order {
+            push_touched_session(&mut touched_sessions, r, w, sid, TurnSeq::new(0));
+        }
+        IngestExtractMode::PrefixPenetratingRecompute {
+            from_turn: TurnSeq::new(0),
+        }
+    } else {
+        mode
+    };
+
+    let mut shared_bumped_repos: BTreeSet<String> = BTreeSet::new();
+    let mut reports = Vec::with_capacity(touched_sessions.len());
+
+    for (repo_id, worktree_id, session_id, earliest_appended) in &touched_sessions {
+        let mut rep = recompute_session_experience_in_tx(
+            tx,
+            host,
+            source_id,
+            session_id,
+            repo_id,
+            worktree_id,
+            *earliest_appended,
+            effective_mode,
+            budget,
+            rule_version,
+        )?;
+        record_version_bumps(
+            &rep,
+            repo_id,
+            worktree_id,
+            &mut shared_bumped_repos,
+            &mut mutated_local_scopes,
+        );
+        if rep.local_version_bumped {
+            mutated_local_scopes
+                .insert((repo_id.as_str().to_owned(), worktree_id.as_str().to_owned()));
+        } else if mutated_local_scopes
+            .contains(&(repo_id.as_str().to_owned(), worktree_id.as_str().to_owned()))
+        {
+            rep.local_version_bumped = true;
+        }
+        reports.push(rep);
+    }
+
+    if (batch.reconcile_full_source || !pre_topics.is_empty()) && batch.reconcile_full_source {
+        reconcile_orphaned_topics_in_tx(
+            tx,
+            &pre_topics,
+            &mut shared_bumped_repos,
+            &mut mutated_local_scopes,
+        )?;
+    }
+
+    apply_version_bumps_in_tx(tx, &shared_bumped_repos, &mutated_local_scopes)?;
+    ingest_report.scopes_version_bumped = mutated_local_scopes.len();
+
+    Ok((ingest_report, reports))
+}
+
 /// Atomically commits messages, FTS5, actions, prefix-frozen experience candidates, cross-window
 /// `TopicKey` merged decisions, `project_versions`, and `source_progress` in ONE transaction.
 pub fn commit_ingest_and_experience_atomic(
@@ -38,100 +139,21 @@ pub fn commit_ingest_and_experience_atomic(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_tx_err)?;
-
-        let pre_topics = collect_source_candidate_topics(&tx, host, source_id)?;
-        let session_order = collect_source_sessions(&tx, host, source_id)?;
-        let (mut ingest_report, mut mutated_local_scopes) =
-            apply_source_batch_in_tx(&tx, host, source_id, batch, true)?;
-
-        let mut touched_sessions: Vec<(RepoId, WorktreeId, SessionId, TurnSeq)> = Vec::new();
-        for msg in batch.messages {
-            push_touched_session(
-                &mut touched_sessions,
-                &msg.repo_id,
-                &msg.worktree_id,
-                &msg.session_id,
-                msg.turn_seq,
-            );
-        }
-        for act in batch.actions {
-            push_touched_session(
-                &mut touched_sessions,
-                &act.repo_id,
-                &act.worktree_id,
-                &act.session_id,
-                act.turn_seq,
-            );
-        }
-        for upd in batch.action_exit_updates {
-            if let Some((r, w, sid)) = session_order.iter().find(|(_, _, s)| s == &upd.session_id) {
-                push_touched_session(&mut touched_sessions, r, w, sid, TurnSeq::new(0));
-            }
-        }
-
-        let effective_mode = if batch.reconcile_full_source {
-            for (r, w, sid) in &session_order {
-                push_touched_session(&mut touched_sessions, r, w, sid, TurnSeq::new(0));
-            }
-            IngestExtractMode::PrefixPenetratingRecompute {
-                from_turn: TurnSeq::new(0),
-            }
-        } else {
-            mode
-        };
-
-        let mut shared_bumped_repos: BTreeSet<String> = BTreeSet::new();
-        let mut reports = Vec::with_capacity(touched_sessions.len());
-
-        for (repo_id, worktree_id, session_id, earliest_appended) in &touched_sessions {
-            let mut rep = recompute_session_experience_in_tx(
-                &tx,
-                host,
-                source_id,
-                session_id,
-                repo_id,
-                worktree_id,
-                *earliest_appended,
-                effective_mode,
-                budget,
-                rule_version,
-            )?;
-            record_version_bumps(
-                &rep,
-                repo_id,
-                worktree_id,
-                &mut shared_bumped_repos,
-                &mut mutated_local_scopes,
-            );
-            if rep.local_version_bumped {
-                mutated_local_scopes
-                    .insert((repo_id.as_str().to_owned(), worktree_id.as_str().to_owned()));
-            } else if mutated_local_scopes
-                .contains(&(repo_id.as_str().to_owned(), worktree_id.as_str().to_owned()))
-            {
-                rep.local_version_bumped = true;
-            }
-            reports.push(rep);
-        }
-
-        if batch.reconcile_full_source && !pre_topics.is_empty() {
-            reconcile_orphaned_topics_in_tx(
-                &tx,
-                &pre_topics,
-                &mut shared_bumped_repos,
-                &mut mutated_local_scopes,
-            )?;
-        }
-
-        apply_version_bumps_in_tx(&tx, &shared_bumped_repos, &mutated_local_scopes)?;
-        ingest_report.scopes_version_bumped = mutated_local_scopes.len();
-
+        let res = apply_ingest_and_experience_in_tx(
+            &tx,
+            host,
+            source_id,
+            batch,
+            mode,
+            budget,
+            rule_version,
+        )?;
         tx.commit().map_err(map_tx_err)?;
-        Ok((ingest_report, reports))
+        Ok(res)
     })
 }
 
-/// Executes prefix-freeze tail recomputation and cross-window `TopicKey` merge for one session inside `tx`.
+/// Executes prefix-freeze tail recomputation and cross-window `TopicKey` merge for one scoped session.
 #[allow(clippy::too_many_arguments)]
 pub fn recompute_session_experience_in_tx(
     tx: &Transaction<'_>,
@@ -148,11 +170,19 @@ pub fn recompute_session_experience_in_tx(
     let raw_max_opt: Option<i64> = tx
         .query_row(
             "SELECT MAX(seq) FROM (
-                SELECT MAX(turn_seq) AS seq FROM messages WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                SELECT MAX(turn_seq) AS seq FROM messages
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND repo_id = ?4 AND worktree_id = ?5
                 UNION ALL
-                SELECT MAX(turn_seq) AS seq FROM actions WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                SELECT MAX(turn_seq) AS seq FROM actions
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND repo_id = ?4 AND worktree_id = ?5
              )",
-            params![host, source_id.as_str(), session_id.as_str()],
+            params![
+                host,
+                source_id.as_str(),
+                session_id.as_str(),
+                repo_id.as_str(),
+                worktree_id.as_str()
+            ],
             |r| r.get(0),
         )
         .optional()
@@ -169,6 +199,8 @@ pub fn recompute_session_experience_in_tx(
         host,
         source_id,
         session_id,
+        repo_id,
+        worktree_id,
         latest_seq,
         appended_min_seq,
         mode,
@@ -178,12 +210,15 @@ pub fn recompute_session_experience_in_tx(
     if mode == IngestExtractMode::OnlineAppend {
         let window_bytes: i64 = tx
             .query_row(
-                "SELECT COALESCE(SUM(LENGTH(redacted_content)), 0) FROM messages
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND turn_seq >= ?4",
+                "SELECT COALESCE(SUM(LENGTH(CAST(redacted_content AS BLOB))), 0) FROM messages
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                   AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6",
                 params![
                     host,
                     source_id.as_str(),
                     session_id.as_str(),
+                    repo_id.as_str(),
+                    worktree_id.as_str(),
                     window_start.to_sqlite_i64()
                 ],
                 |r| r.get(0),
@@ -204,22 +239,41 @@ pub fn recompute_session_experience_in_tx(
         }
     }
 
-    let mut affected_topics = collect_tail_topics(tx, host, source_id, session_id, window_start)?;
+    let mut affected_topics = collect_tail_topics(
+        tx,
+        host,
+        source_id,
+        session_id,
+        repo_id,
+        worktree_id,
+        window_start,
+    )?;
     let candidates_deleted = tx
         .execute(
             "DELETE FROM experience_candidates
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND turn_seq >= ?4",
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+               AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6",
             params![
                 host,
                 source_id.as_str(),
                 session_id.as_str(),
+                repo_id.as_str(),
+                worktree_id.as_str(),
                 window_start.to_sqlite_i64()
             ],
         )
         .map_err(map_tx_err)?;
 
     let load_from = window_start.window_start(budget.max_candidate_span_turns);
-    let turns = load_window_turns(tx, host, source_id, session_id, load_from)?;
+    let turns = load_window_turns(
+        tx,
+        host,
+        source_id,
+        session_id,
+        repo_id,
+        worktree_id,
+        load_from,
+    )?;
     let extracted = analyze_turn_slice(&turns, window_start, rule_version, budget);
 
     for cand in &extracted {

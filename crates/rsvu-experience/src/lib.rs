@@ -2,6 +2,7 @@
 //! and version-audited project / `hook-prompt` recall (`DRS-199`).
 #![forbid(unsafe_code)]
 
+pub(crate) mod action_eval;
 pub mod analyzer;
 pub(crate) mod anchor_extract;
 pub(crate) mod codex_extract;
@@ -23,7 +24,7 @@ pub use model::{
     UnanchoredConflict, WindowBudget, WindowExtractReport,
 };
 pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
-pub use query_cache::ProjectExperienceEngine;
+pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use window_tx::{
     EXTRACTOR_RULE_VERSION, commit_ingest_and_experience_atomic, recompute_session_experience_in_tx,
 };

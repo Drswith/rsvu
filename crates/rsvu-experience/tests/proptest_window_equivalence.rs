@@ -15,8 +15,8 @@ use rsvu_experience::{
 };
 use rsvu_ingest::fts5_code_zh_callback;
 use rsvu_storage::{
-    MemoryBudget, SourceBatch, SourceCursor, StagedMessage, StagedSession, StoragePool,
-    TokenizerKind,
+    MemoryBudget, SourceBatch, SourceCursor, StagedAction, StagedMessage, StagedSession,
+    StoragePool, TokenizerKind,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -27,6 +27,7 @@ enum TurnEventKind {
     InferredAbandon(usize),
     ConfirmedAdopt(usize),
     ConfirmedAbandon(usize),
+    CommandFailThenRetry,
 }
 
 const ANCHORS: &[&str] = &[
@@ -55,7 +56,52 @@ fn render_event_text(kind: TurnEventKind, seq: u32) -> String {
         TurnEventKind::ConfirmedAbandon(i) => {
             format!("以后严禁使用 {} 旧接口", ANCHORS[i % ANCHORS.len()])
         }
+        TurnEventKind::CommandFailThenRetry => {
+            format!("第 {seq} 轮执行命令并验证退出码结果")
+        }
     }
+}
+
+fn build_turn_actions(
+    kind: TurnEventKind,
+    scope: &ResolvedScope,
+    seq: u32,
+) -> Result<Vec<StagedAction>, TestCaseError> {
+    if !matches!(kind, TurnEventKind::CommandFailThenRetry) {
+        return Ok(Vec::new());
+    }
+    let sid = SessionId::parse("sess-prop").map_err(|e| TestCaseError::fail(e.to_string()))?;
+    let base_off = u64::from(seq) * 256;
+    Ok(vec![
+        StagedAction {
+            session_id: sid.clone(),
+            action_id: format!("cmd-fail-{seq}"),
+            repo_id: scope.repo_id.clone(),
+            worktree_id: scope.worktree_id.clone(),
+            turn_seq: TurnSeq::new(seq),
+            action_kind: "command".to_owned(),
+            rel_path: None,
+            command_name: Some("cargo test".to_owned()),
+            exit_code: Some(101),
+            reverted: false,
+            evidence_offset: ByteOffset::new(base_off + 1),
+            created_at: 1_700_100_000 + i64::from(seq),
+        },
+        StagedAction {
+            session_id: sid,
+            action_id: format!("cmd-ok-{seq}"),
+            repo_id: scope.repo_id.clone(),
+            worktree_id: scope.worktree_id.clone(),
+            turn_seq: TurnSeq::new(seq),
+            action_kind: "command".to_owned(),
+            rel_path: None,
+            command_name: Some("cargo test".to_owned()),
+            exit_code: Some(0),
+            reverted: false,
+            evidence_offset: ByteOffset::new(base_off + 2),
+            created_at: 1_700_100_000 + i64::from(seq),
+        },
+    ])
 }
 
 fn open_prop_pool(path: &Path) -> Result<StoragePool, TestCaseError> {
@@ -182,9 +228,10 @@ fn proptest_prefix_freeze_sliding_window_matches_full_recompute_exact()
         2 => (0_usize..5).prop_map(TurnEventKind::InferredAbandon),
         2 => (0_usize..5).prop_map(TurnEventKind::ConfirmedAdopt),
         2 => (0_usize..5).prop_map(TurnEventKind::ConfirmedAbandon),
+        1 => Just(TurnEventKind::CommandFailThenRetry),
     ];
     let seq_strat = prop::collection::vec(event_strat, 20..55);
-    let batch_step_strat = prop::collection::vec(1_usize..=3, 1..25);
+    let batch_step_strat = prop::collection::vec(1_usize..=12, 1..25);
     let window_turns_strat = 4_u32..=10_u32;
 
     let mut runner = TestRunner::new(Config::with_cases(64));
@@ -215,10 +262,12 @@ fn proptest_prefix_freeze_sliding_window_matches_full_recompute_exact()
             };
 
             let mut all_msgs = Vec::with_capacity(events.len());
+            let mut all_acts = Vec::new();
             for (idx, &ev) in events.iter().enumerate() {
                 let seq = u32::try_from(idx + 1).unwrap_or(1);
                 let txt = render_event_text(ev, seq);
                 all_msgs.push(build_staged_msg(&scope, seq, &txt)?);
+                all_acts.extend(build_turn_actions(ev, &scope, seq)?);
             }
 
             let pool_incr = open_prop_pool(&tmp.path().join("incr.db"))?;
@@ -228,6 +277,13 @@ fn proptest_prefix_freeze_sliding_window_matches_full_recompute_exact()
                 let step = batch_steps[step_idx % batch_steps.len()];
                 let end = (pos + step).min(all_msgs.len());
                 let slice = &all_msgs[pos..end];
+                let min_s = slice.first().map_or(0, |m| m.turn_seq.as_u32());
+                let max_s = slice.last().map_or(0, |m| m.turn_seq.as_u32());
+                let batch_acts: Vec<StagedAction> = all_acts
+                    .iter()
+                    .filter(|a| a.turn_seq.as_u32() >= min_s && a.turn_seq.as_u32() <= max_s)
+                    .cloned()
+                    .collect();
                 let cursor = SourceCursor {
                     file_identity: "prop:1".to_owned(),
                     byte_offset: ByteOffset::new((end as u64) * 256),
@@ -238,7 +294,7 @@ fn proptest_prefix_freeze_sliding_window_matches_full_recompute_exact()
                 let batch = SourceBatch {
                     sessions: std::slice::from_ref(&sess),
                     messages: slice,
-                    actions: &[],
+                    actions: &batch_acts,
                     action_exit_updates: &[],
                     new_cursor: &cursor,
                     now_unix: 1_700_200_000 + (end as i64),
@@ -274,7 +330,7 @@ fn proptest_prefix_freeze_sliding_window_matches_full_recompute_exact()
             let full_batch = SourceBatch {
                 sessions: std::slice::from_ref(&sess),
                 messages: &all_msgs,
-                actions: &[],
+                actions: &all_acts,
                 action_exit_updates: &[],
                 new_cursor: &full_cursor,
                 now_unix: 1_700_200_999,

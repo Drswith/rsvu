@@ -14,8 +14,8 @@ pub mod schema;
 
 pub use budget::{MemoryBudget, SelfCheckReport};
 pub use ingest_store::{
-    apply_source_batch_in_tx, commit_source_batch, load_source_cursor, load_source_resume_state,
-    purge_source_rows_except, verify_fts_integrity,
+    apply_purge_source_rows_in_tx, apply_source_batch_in_tx, commit_source_batch,
+    load_source_cursor, load_source_resume_state, purge_source_rows_except, verify_fts_integrity,
 };
 pub use ingest_types::{
     ActionExitUpdate, IngestCommitReport, PersistedIngestState, PersistedSessionState, SourceBatch,
@@ -23,7 +23,7 @@ pub use ingest_types::{
 };
 pub use nomem::{BatchCommitStats, commit_chunks_with_nomem_retry, is_sqlite_nomem};
 pub use pool::StoragePool;
-pub use pool_conn::CustomTokenizer;
+pub use pool_conn::{CustomTokenizer, open_readonly_query_connection};
 pub use schema::{
     GlobalMeta, GlobalPolicyVersions, SCHEMA_VERSION, TokenizerKind, bump_repo_shared_version,
     bump_worktree_local_version, ensure_fts_tokenizer, read_global_meta, read_global_versions,

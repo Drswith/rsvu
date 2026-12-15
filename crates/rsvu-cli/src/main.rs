@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod nomem_probe;
 
 use std::env;
 use std::ffi::OsString;

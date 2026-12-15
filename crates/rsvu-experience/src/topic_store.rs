@@ -336,34 +336,71 @@ pub(crate) fn snapshot_decisions_digest(
 ) -> Result<String, RsvuError> {
     let mut hasher = Sha256::new();
     let sql = if local_wt.is_some() {
-        "SELECT decision_id, status, COALESCE(superseded_by, ''), summary_text
-         FROM decisions
-         WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2
-         ORDER BY decision_id ASC"
+        "SELECT d.decision_id, d.status, COALESCE(d.superseded_by, ''), d.valid_from,
+                COALESCE(d.valid_until, -1), d.summary_text,
+                COALESCE(e.host, ''), COALESCE(e.source_id, ''), COALESCE(e.session_id, ''),
+                COALESCE(e.message_id, ''), COALESCE(e.evidence_offset, -1), COALESCE(e.created_at, -1)
+         FROM decisions d
+         LEFT JOIN decision_evidence e ON e.decision_id = d.decision_id
+         WHERE d.repo_id = ?1 AND d.scope_kind = 'worktree' AND d.worktree_id = ?2
+         ORDER BY d.decision_id ASC, e.created_at ASC, e.evidence_offset ASC"
     } else {
-        "SELECT decision_id, status, COALESCE(superseded_by, ''), summary_text
-         FROM decisions
-         WHERE repo_id = ?1 AND scope_kind = 'repo'
-         ORDER BY decision_id ASC"
+        "SELECT d.decision_id, d.status, COALESCE(d.superseded_by, ''), d.valid_from,
+                COALESCE(d.valid_until, -1), d.summary_text,
+                COALESCE(e.host, ''), COALESCE(e.source_id, ''), COALESCE(e.session_id, ''),
+                COALESCE(e.message_id, ''), COALESCE(e.evidence_offset, -1), COALESCE(e.created_at, -1)
+         FROM decisions d
+         LEFT JOIN decision_evidence e ON e.decision_id = d.decision_id
+         WHERE d.repo_id = ?1 AND d.scope_kind = 'repo'
+         ORDER BY d.decision_id ASC, e.created_at ASC, e.evidence_offset ASC"
     };
+    type DigRow = (
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+    );
     let mut st = tx.prepare(sql).map_err(map_tx_err)?;
-    let rows: Vec<(String, String, String, String)> = if let Some(wt) = local_wt {
-        st.query_map(params![repo_id.as_str(), wt.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .map_err(map_tx_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_tx_err)?
-    } else {
-        st.query_map(params![repo_id.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .map_err(map_tx_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_tx_err)?
+    let map_dig = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DigRow> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+            r.get(11)?,
+        ))
     };
-    for (a, b, c, d) in rows {
-        hasher.update(format!("{a}|{b}|{c}|{d}\n").as_bytes());
+    let rows: Vec<DigRow> = if let Some(wt) = local_wt {
+        st.query_map(params![repo_id.as_str(), wt.as_str()], map_dig)
+            .map_err(map_tx_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_tx_err)?
+    } else {
+        st.query_map(params![repo_id.as_str()], map_dig)
+            .map_err(map_tx_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_tx_err)?
+    };
+    for (did, st_s, sup, vf, vu, sum, eh, es, esess, emid, eoff, ets) in rows {
+        hasher.update(
+            format!("{did}|{st_s}|{sup}|{vf}|{vu}|{sum}|{eh}|{es}|{esess}|{emid}|{eoff}|{ets}\n")
+                .as_bytes(),
+        );
     }
     Ok(hex_sha256(hasher))
 }

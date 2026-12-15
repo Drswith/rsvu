@@ -1,4 +1,4 @@
-//! SQLite readers, orphan reconcilers, and version-bump helpers for sliding-window transactions.
+//! Scoped SQLite readers, orphan reconcilers, and version-bump helpers for sliding-window transactions.
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +17,8 @@ pub(crate) fn compute_window_start_seq(
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
     latest_seq: TurnSeq,
     appended_min_seq: TurnSeq,
     mode: IngestExtractMode,
@@ -39,9 +41,8 @@ pub(crate) fn compute_window_start_seq(
 
     let mut start = match mode {
         IngestExtractMode::PrefixPenetratingRecompute { from_turn } => from_turn,
-        IngestExtractMode::OfflineCatchup { segment_turns } => {
-            let lookback = segment_turns.max(budget.effective_lookback_turns());
-            latest_seq.window_start(lookback).min(appended_min_seq)
+        IngestExtractMode::OfflineCatchup { .. } => {
+            appended_min_seq.window_start(budget.max_candidate_span_turns)
         }
         IngestExtractMode::OnlineAppend => {
             let lookback = budget.effective_lookback_turns();
@@ -59,11 +60,14 @@ pub(crate) fn compute_window_start_seq(
             .query_row(
                 "SELECT MIN(turn_seq) FROM experience_candidates
                  WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-                   AND turn_seq < ?4 AND end_turn_seq >= ?4",
+                   AND repo_id = ?4 AND worktree_id = ?5
+                   AND turn_seq < ?6 AND end_turn_seq >= ?6",
                 params![
                     host,
                     source_id.as_str(),
                     session_id.as_str(),
+                    repo_id.as_str(),
+                    worktree_id.as_str(),
                     start.to_sqlite_i64()
                 ],
                 |r| r.get(0),
@@ -90,6 +94,8 @@ pub(crate) fn load_window_turns(
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
     window_start: TurnSeq,
 ) -> Result<Vec<TurnInput>, RsvuError> {
     let mut actions_by_seq: BTreeMap<u32, Vec<TurnActionInput>> = BTreeMap::new();
@@ -99,7 +105,8 @@ pub(crate) fn load_window_turns(
                 "SELECT turn_seq, action_id, action_kind, rel_path, command_name,
                         exit_code, reverted, evidence_offset, created_at
                  FROM actions
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND turn_seq >= ?4
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+                   AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6
                  ORDER BY turn_seq ASC, id ASC",
             )
             .map_err(map_tx_err)?;
@@ -109,6 +116,8 @@ pub(crate) fn load_window_turns(
                     host,
                     source_id.as_str(),
                     session_id.as_str(),
+                    repo_id.as_str(),
+                    worktree_id.as_str(),
                     window_start.to_sqlite_i64()
                 ],
                 |r| {
@@ -150,7 +159,8 @@ pub(crate) fn load_window_turns(
         .prepare(
             "SELECT message_id, turn_seq, role, redacted_content, byte_offset, created_at
              FROM messages
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND turn_seq >= ?4
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+               AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6
              ORDER BY turn_seq ASC, byte_offset ASC",
         )
         .map_err(map_tx_err)?;
@@ -160,6 +170,8 @@ pub(crate) fn load_window_turns(
                 host,
                 source_id.as_str(),
                 session_id.as_str(),
+                repo_id.as_str(),
+                worktree_id.as_str(),
                 window_start.to_sqlite_i64()
             ],
             |r| {
@@ -215,12 +227,15 @@ pub(crate) fn collect_tail_topics(
     host: &str,
     source_id: &SourceId,
     session_id: &SessionId,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
     window_start: TurnSeq,
 ) -> Result<BTreeSet<Option<String>>, RsvuError> {
     let mut pre_stmt = tx
         .prepare(
             "SELECT topic_key FROM experience_candidates
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND turn_seq >= ?4",
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+               AND repo_id = ?4 AND worktree_id = ?5 AND turn_seq >= ?6",
         )
         .map_err(map_tx_err)?;
     let rows = pre_stmt
@@ -229,6 +244,8 @@ pub(crate) fn collect_tail_topics(
                 host,
                 source_id.as_str(),
                 session_id.as_str(),
+                repo_id.as_str(),
+                worktree_id.as_str(),
                 window_start.to_sqlite_i64()
             ],
             |r| r.get::<_, Option<String>>(0),
@@ -327,26 +344,6 @@ pub(crate) fn reconcile_orphaned_topics_in_tx(
     Ok(())
 }
 
-pub(crate) fn infer_latest_window_anchor(
-    tx: &Transaction<'_>,
-    host: &str,
-    source_id: &SourceId,
-    session_id: &SessionId,
-    budget: WindowBudget,
-) -> Result<TurnSeq, RsvuError> {
-    let raw_max_opt: Option<i64> = tx
-        .query_row(
-            "SELECT MAX(turn_seq) FROM messages WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
-            params![host, source_id.as_str(), session_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(map_tx_err)?
-        .flatten();
-    let max_seq = raw_max_opt.map_or(Ok(TurnSeq::new(0)), TurnSeq::from_sqlite_i64)?;
-    Ok(max_seq.window_start(budget.effective_lookback_turns()))
-}
-
 pub(crate) fn push_touched_session(
     list: &mut Vec<(RepoId, WorktreeId, SessionId, TurnSeq)>,
     repo_id: &RepoId,
@@ -354,7 +351,10 @@ pub(crate) fn push_touched_session(
     session_id: &SessionId,
     turn_seq: TurnSeq,
 ) {
-    if let Some(entry) = list.iter_mut().find(|(_, _, s, _)| s == session_id) {
+    if let Some(entry) = list
+        .iter_mut()
+        .find(|(r, w, s, _)| r == repo_id && w == worktree_id && s == session_id)
+    {
         if turn_seq < entry.3 {
             entry.3 = turn_seq;
         }
