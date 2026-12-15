@@ -355,9 +355,8 @@ fn round7_nomem_halving_preserves_interleaved_per_session_state_and_exclusions()
             420,
             &IngestOptions {
                 batch_size: 8,
-                default_workdir: None,
-                path_prefix_remap: None,
                 fault_hook: IngestFaultHook::InjectSingleBatchNoMemOnce,
+                ..IngestOptions::default()
             },
         )?;
         assert_eq!(out1.commit.messages_upserted, 1);

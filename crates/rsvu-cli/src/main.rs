@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod daemon_cmd;
 mod nomem_probe;
 mod query_cmds;
 
@@ -15,7 +16,7 @@ fn main() -> ExitCode {
     let Some(first) = args.first() else {
         let _ = writeln!(
             io::stderr(),
-            "usage: rsvu <init-db|self-check|bench-fts|ingest-codex|query-project|search|forget-session|hook-prompt|mcp-stdio> [options]"
+            "usage: rsvu <init-db|self-check|bench-fts|ingest-codex|query-project|search|forget-session|hook-prompt|daemon|mcp-stdio> [options]"
         );
         return ExitCode::from(2);
     };
@@ -35,6 +36,10 @@ fn main() -> ExitCode {
 
     if subcmd == "hook-prompt" {
         return commands::run_hook_prompt(&args[1..]);
+    }
+
+    if subcmd == "daemon" {
+        return daemon_cmd::run_daemon(&args[1..]);
     }
 
     if subcmd == "bench-fts" {

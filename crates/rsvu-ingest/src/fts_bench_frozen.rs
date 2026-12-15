@@ -9,7 +9,7 @@ use std::time::Instant;
 use rsvu_core::{ResolvedScope, RsvuError, SourceId, resolve_scope};
 use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
 
-use crate::codex_jsonl::{IngestFaultHook, IngestOptions, ingest_codex_jsonl_file_with_options};
+use crate::codex_jsonl::{IngestOptions, ingest_codex_jsonl_file_with_options};
 use crate::fts_bench::{
     FROZEN_SCOPED_SEARCH_SQL, SliceHitSummary, TokenizerEvalMetrics, build_fair_or_query,
     compute_write_amp, execute_scoped_stmt, measure_fts_shadow_bytes, percentile,
@@ -128,10 +128,8 @@ pub fn evaluate_frozen_v1_corpus(
     let exclusion = ExclusionPolicy::with_standard_defaults();
     let redactor = Redactor::new_default()?;
     let opts = IngestOptions {
-        batch_size: 256,
-        default_workdir: None,
         path_prefix_remap: Some((topo.logical_root, ws_root)),
-        fault_hook: IngestFaultHook::None,
+        ..IngestOptions::default()
     };
 
     let candidates = [

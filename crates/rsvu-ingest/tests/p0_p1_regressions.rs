@@ -215,9 +215,8 @@ fn p0_2_multibatch_reconcile_crash_before_purge_recovers_completely()
             11,
             &IngestOptions {
                 batch_size: 2,
-                default_workdir: None,
-                path_prefix_remap: None,
                 fault_hook: hook,
+                ..IngestOptions::default()
             },
         );
         assert!(matches!(err, Err(RsvuError::Cancelled)));
@@ -434,9 +433,8 @@ fn p1_7_deterministic_nomem_halving_and_p2_2_external_content_corruption_detecti
         200,
         &IngestOptions {
             batch_size: 4,
-            default_workdir: None,
-            path_prefix_remap: None,
             fault_hook: IngestFaultHook::InjectSingleBatchNoMemOnce,
+            ..IngestOptions::default()
         },
     )?;
     assert_eq!(outcome.commit.messages_upserted, 4);

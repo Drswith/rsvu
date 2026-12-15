@@ -12,8 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 rsvu-core = { path = "../rsvu-core" }
+rsvu-daemon = { path = "../rsvu-daemon" }
 rsvu-experience = { path = "../rsvu-experience" }
 rsvu-ingest = { path = "../rsvu-ingest" }
+rsvu-ipc = { path = "../rsvu-ipc" }
 rsvu-sqlite-ffi = { path = "../rsvu-sqlite-ffi" }
 rsvu-storage = { path = "../rsvu-storage" }
 rusqlite.workspace = true
