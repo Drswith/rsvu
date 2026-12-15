@@ -17,6 +17,31 @@ use crate::{ExclusionPolicy, Redactor};
 pub const OPENCODE_JSONL_PARSER_VERSION: u32 = 1;
 
 /// Incrementally ingests or reconciles an OpenCode JSONL stream file with custom options.
+///
+/// # Examples
+/// ```no_run
+/// use std::path::Path;
+/// use rsvu_core::{SourceId, resolve_scope};
+/// use rsvu_ingest::{
+///     ExclusionPolicy, IngestOptions, Redactor, ingest_opencode_jsonl_file_with_options,
+/// };
+/// use rsvu_storage::{MemoryBudget, StoragePool};
+/// # fn run() -> Result<(), rsvu_core::RsvuError> {
+/// let pool = StoragePool::open(Path::new("/tmp/rsvu.db"), MemoryBudget::default())?;
+/// let scope = resolve_scope(Path::new("/tmp/repo"))?;
+/// let _out = ingest_opencode_jsonl_file_with_options(
+///     &pool,
+///     Path::new("/tmp/opencode.jsonl"),
+///     &SourceId::parse("oc-src")?,
+///     &scope,
+///     &ExclusionPolicy::with_standard_defaults(),
+///     &Redactor::new_default()?,
+///     1_765_600_000,
+///     &IngestOptions::default(),
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_opencode_jsonl_file_with_options(
     pool: &StoragePool,
@@ -255,6 +280,7 @@ fn emit_oc_tool_events(
             m.get("filePath")
                 .or_else(|| m.get("file_path"))
                 .or_else(|| m.get("path"))
+                .or_else(|| m.get("directory"))
         })
         .and_then(Value::as_str);
 
@@ -271,6 +297,17 @@ fn emit_oc_tool_events(
             name: if is_cmd { "bash" } else { "edit_file" }.to_owned(),
             arguments: json!({ "command": cmd, "path": path }).to_string(),
             timestamp,
+        });
+    } else {
+        let raw_cmd = cmd
+            .map(str::to_owned)
+            .or_else(|| state.and_then(|s| s.get("input")).map(|v| v.to_string()));
+        out.push(ParsedCodexEvent::ToolCallScopeCheck {
+            session_id: session_id.clone(),
+            cwd: cwd.clone(),
+            call_id: call_id.clone(),
+            rel_path: path.map(str::to_owned),
+            command: raw_cmd,
         });
     }
 

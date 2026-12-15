@@ -14,7 +14,6 @@
       "tool": "edit",
       "command": "lru_shard_policy",
       "expect_exit": 0,
-      "expect_allow": true,
       "expect_has_additional_context": true
     },
     {
@@ -30,7 +29,6 @@
       "command": "lru_shard_policy",
       "omit_session": true,
       "expect_exit": 0,
-      "expect_allow": true,
       "expect_has_additional_context": false,
       "expect_degraded_reason": "missing_or_invalid_session_id"
     },

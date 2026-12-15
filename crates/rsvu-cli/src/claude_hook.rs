@@ -107,7 +107,6 @@ fn write_claude_json(kind: ClaudeHookKind, additional_context: Option<&str>) {
         ClaudeHookKind::PreToolUse => json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
                 "additionalContext": ctx,
             }
         }),

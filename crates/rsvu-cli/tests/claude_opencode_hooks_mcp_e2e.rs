@@ -287,6 +287,12 @@ fn claude_opencode_ingest_hooks_and_mcp_e2e_oracles() -> Result<(), Box<dyn std:
                 &payload.to_string(),
             )?;
             assert_eq!(code, Some(0), "{cid} exit");
+            assert!(
+                body["hookSpecificOutput"]
+                    .get("permissionDecision")
+                    .is_none(),
+                "PreToolUse hook must never override tool permissions: {body}"
+            );
             let has_ctx = body["hookSpecificOutput"]["additionalContext"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty());
@@ -343,16 +349,18 @@ fn claude_opencode_ingest_hooks_and_mcp_e2e_oracles() -> Result<(), Box<dyn std:
                 let sys_ok = body["system"].as_array().is_some_and(|a| !a.is_empty());
                 assert_eq!(sys_ok, sys_exp, "{cid}: {body}");
             }
-            if let Some(allow_exp) = case.get("expect_allow").and_then(Value::as_bool) {
-                assert_eq!(body["allow"].as_bool(), Some(allow_exp), "{cid}: {body}");
+            assert!(
+                body.get("allow").is_none(),
+                "OpenCode tool hook must never emit allow override: {body}"
+            );
+            if let Some(ctx_exp) = case
+                .get("expect_has_additional_context")
+                .and_then(Value::as_bool)
+            {
                 let has_ctx = body["additionalContext"]
                     .as_str()
                     .is_some_and(|s| !s.is_empty());
-                assert_eq!(
-                    Some(has_ctx),
-                    case["expect_has_additional_context"].as_bool(),
-                    "{cid}: {body}"
-                );
+                assert_eq!(has_ctx, ctx_exp, "{cid}: {body}");
             }
         }
 

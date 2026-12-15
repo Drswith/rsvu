@@ -136,8 +136,8 @@ fn write_opencode_json(kind: OpencodeHookKind, additional_context: Option<&str>)
             None => json!({}),
         },
         OpencodeHookKind::ToolGate => match ctx {
-            Some(c) => json!({ "allow": true, "additionalContext": c }),
-            None => json!({ "allow": true }),
+            Some(c) => json!({ "additionalContext": c }),
+            None => json!({}),
         },
         OpencodeHookKind::PostNoop => json!({}),
     };

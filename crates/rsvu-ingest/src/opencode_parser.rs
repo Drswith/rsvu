@@ -1,6 +1,5 @@
-//! Pure safe OpenCode SQLite schema parser and fail-closed redaction staging (`DRS-206`).
+//! Pure safe OpenCode SQLite schema parser with session-ownership and exclusion metadata (`DRS-206`).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -49,43 +48,6 @@ pub struct OpencodeMessageMeta {
     pub created_at: Option<i64>,
 }
 
-/// Consistent metadata snapshot pre-loaded from OpenCode's `project`, `session`, and `message` tables.
-#[derive(Debug, Clone, Default)]
-pub struct OpencodeMetaSnapshot {
-    /// Map keyed by `project.id`.
-    pub projects: BTreeMap<String, OpencodeProjectMeta>,
-    /// Map keyed by `session.id`.
-    pub sessions: BTreeMap<String, OpencodeSessionMeta>,
-    /// Map keyed by `message.id`.
-    pub messages: BTreeMap<String, OpencodeMessageMeta>,
-}
-
-impl OpencodeMetaSnapshot {
-    /// Resolves the authoritative workspace directory for a session (`session.directory` then `project.worktree`).
-    #[must_use]
-    pub fn effective_session_workdir(&self, session_id: &str) -> Option<&Path> {
-        let sess = self.sessions.get(session_id)?;
-        if let Some(ref dir) = sess.directory {
-            return Some(dir.as_path());
-        }
-        sess.project_id
-            .as_deref()
-            .and_then(|pid| self.projects.get(pid))
-            .and_then(|p| p.worktree.as_deref())
-    }
-
-    /// Resolves the authoritative workspace directory for a part (`message.workdir` then session scope).
-    #[must_use]
-    pub fn resolve_part_workdir(&self, message_id: &str, session_id: &str) -> Option<&Path> {
-        if let Some(msg) = self.messages.get(message_id)
-            && let Some(ref cwd) = msg.workdir
-        {
-            return Some(cwd.as_path());
-        }
-        self.effective_session_workdir(session_id)
-    }
-}
-
 /// Parsed OpenCode `part` table row ready for exclusion checks and redaction staging.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedOpencodePart {
@@ -103,6 +65,8 @@ pub struct ParsedOpencodePart {
     pub raw_text: String,
     /// Optional workdir hint embedded on the part/message.
     pub workdir_hint: Option<PathBuf>,
+    /// Additional input paths/commands from non-action tool parts (e.g. `read`/`glob`/`grep`) checked against exclusions.
+    pub check_paths: Vec<String>,
     /// Extracted coding actions (commands/edits) from `"tool"` or `"patch"` parts.
     pub actions: Vec<ParsedCursorAction>,
 }
@@ -158,7 +122,27 @@ pub(crate) fn parse_opencode_message_meta(
     }
 }
 
-/// Parses an OpenCode `part` table row (`id`, `message_id`, `session_id`, `time_created`, `data`).
+/// Parses an OpenCode `part` table row (`id`, `message_id`, `session_id`, `time_created`, `data`),
+/// rejecting `msg_meta` if its `session_id` does not match `session_id_raw`.
+///
+/// # Examples
+/// ```
+/// use std::path::Path;
+/// use rsvu_ingest::parse_opencode_part_json;
+///
+/// let parsed = parse_opencode_part_json(
+///     "prt-1",
+///     "msg-1",
+///     "sess-1",
+///     Some(1_765_600_000),
+///     r#"{"type":"text","text":"Use WAL mode"}"#,
+///     None,
+///     Some(Path::new("/tmp/repo")),
+///     1_765_600_000,
+/// );
+/// assert!(parsed.is_some());
+/// ```
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn parse_opencode_part_json(
     part_id: &str,
@@ -166,7 +150,8 @@ pub fn parse_opencode_part_json(
     session_id_raw: &str,
     time_created_raw: Option<i64>,
     data_json: &str,
-    meta: &OpencodeMetaSnapshot,
+    msg_meta: Option<&OpencodeMessageMeta>,
+    session_workdir: Option<&Path>,
     now_unix: i64,
 ) -> Option<ParsedOpencodePart> {
     let session_id = SessionId::parse(session_id_raw).ok()?;
@@ -174,11 +159,14 @@ pub fn parse_opencode_part_json(
     let obj = val.as_object()?;
     let part_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
 
-    let msg_meta = meta.messages.get(message_id);
-    let workdir_hint = meta
-        .resolve_part_workdir(message_id, session_id.as_str())
+    // P1-2: Never trust message metadata whose session_id disagrees with this part's session_id.
+    let owned_msg =
+        msg_meta.filter(|m| m.session_id == session_id_raw && m.message_id == message_id);
+    let workdir_hint = owned_msg
+        .and_then(|m| m.workdir.as_deref())
+        .or(session_workdir)
         .map(Path::to_path_buf);
-    let created_at = msg_meta
+    let created_at = owned_msg
         .and_then(|m| m.created_at)
         .or_else(|| time_created_raw.map(normalize_unix_seconds))
         .unwrap_or(now_unix);
@@ -194,7 +182,7 @@ pub fn parse_opencode_part_json(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_owned();
-            let role = msg_meta.map_or_else(|| "assistant".to_owned(), |m| m.role.clone());
+            let role = owned_msg.map_or_else(|| "assistant".to_owned(), |m| m.role.clone());
             Some(ParsedOpencodePart {
                 part_id: part_id.to_owned(),
                 message_id: message_id.to_owned(),
@@ -203,6 +191,7 @@ pub fn parse_opencode_part_json(
                 created_at,
                 raw_text,
                 workdir_hint,
+                check_paths: Vec::new(),
                 actions: Vec::new(),
             })
         }
@@ -268,9 +257,18 @@ fn parse_opencode_tool_part(
             m.get("filePath")
                 .or_else(|| m.get("file_path"))
                 .or_else(|| m.get("path"))
+                .or_else(|| m.get("directory"))
         })
         .and_then(Value::as_str)
         .map(str::to_owned);
+
+    let mut check_paths = Vec::new();
+    if let Some(ref p) = file_path {
+        check_paths.push(p.clone());
+    }
+    if let Some(raw_in) = state.and_then(|s| s.get("input")) {
+        check_paths.push(raw_in.to_string());
+    }
 
     let is_cmd =
         matches!(tool.as_str(), "bash" | "shell" | "command" | "run_command") || command.is_some();
@@ -332,6 +330,7 @@ fn parse_opencode_tool_part(
         created_at,
         raw_text,
         workdir_hint,
+        check_paths,
         actions,
     })
 }
@@ -379,11 +378,14 @@ fn parse_opencode_patch_part(
         created_at,
         raw_text: format!("[patch] {}", files.join(", ")),
         workdir_hint,
+        check_paths: files,
         actions,
     })
 }
 
-pub(crate) const fn normalize_unix_seconds(raw: i64) -> i64 {
+/// Normalizes OpenCode Unix millisecond or second timestamps into seconds.
+#[must_use]
+pub const fn normalize_unix_seconds(raw: i64) -> i64 {
     if raw > 10_000_000_000 {
         raw / 1000
     } else {

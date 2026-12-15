@@ -11,6 +11,7 @@ use crate::codex_parser::{
     ParsedCodexEvent, build_compact_summary, extract_action_details, hash_message_fields,
     remap_cwd_path,
 };
+use crate::codex_scope::{apply_session_and_cwd, is_action_excluded};
 use crate::codex_state::{
     ActiveStreamState, EventStateDelta, is_excluded_call_id, record_excluded_call_id,
     record_excluded_inline_action,
@@ -376,6 +377,32 @@ pub(crate) fn apply_parsed_event(
             let _ = apply_session_and_cwd(session_id.as_deref(), cwd.as_deref(), ctx, state)?;
             set_state_delta(&mut delta, state, None);
         }
+        ParsedCodexEvent::ToolCallScopeCheck {
+            session_id,
+            cwd,
+            call_id,
+            rel_path,
+            command,
+        } => {
+            let Some(guard) =
+                apply_session_and_cwd(session_id.as_deref(), cwd.as_deref(), ctx, state)?
+            else {
+                let added = record_excluded_call_id(state, &call_id);
+                set_state_delta(&mut delta, state, added);
+                return Ok(delta);
+            };
+            if is_action_excluded(
+                ctx.exclusion,
+                guard.workdir.as_deref(),
+                rel_path.as_deref(),
+                command.as_deref(),
+            ) {
+                let added = record_excluded_call_id(state, &call_id);
+                set_state_delta(&mut delta, state, added);
+            } else {
+                set_state_delta(&mut delta, state, None);
+            }
+        }
         ParsedCodexEvent::Ignored => {}
     }
 
@@ -392,98 +419,4 @@ fn set_state_delta(
         active_context: state.active_context(),
         added_excluded_call_key,
     });
-}
-
-struct EventScopeGuard {
-    scope: ResolvedScope,
-    workdir: Option<PathBuf>,
-}
-
-fn apply_session_and_cwd(
-    session_id: Option<&str>,
-    cwd: Option<&str>,
-    ctx: &StageContext<'_>,
-    state: &mut ActiveStreamState,
-) -> Result<Option<EventScopeGuard>, RsvuError> {
-    let (_switched, was_known) = match session_id {
-        Some(s) => state.switch_to_session(
-            SessionId::parse(s)?,
-            ctx.default_scope,
-            ctx.default_workdir,
-            ctx.default_excluded,
-        ),
-        None => (false, true),
-    };
-
-    // Protect existing/re-entered excluded sessions regardless of inline `cwd`.
-    if was_known && state.excluded {
-        return Ok(None);
-    }
-
-    match cwd.filter(|s| !s.trim().is_empty()) {
-        Some(raw_cwd) => {
-            let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
-            if !mapped.is_absolute()
-                || matches!(
-                    ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
-                    ExclusionDecision::Excluded { .. }
-                )
-            {
-                state.excluded = true;
-                state.workdir = None;
-                state.save_active_session();
-                return Ok(None);
-            }
-            let Ok(resolved) = resolve_scope(&mapped) else {
-                state.excluded = true;
-                state.workdir = None;
-                state.save_active_session();
-                return Ok(None);
-            };
-            state.excluded = false;
-            state.scope = resolved.clone();
-            state.workdir = Some(mapped.clone());
-            state.save_active_session();
-            Ok(Some(EventScopeGuard {
-                scope: resolved,
-                workdir: Some(mapped),
-            }))
-        }
-        None => {
-            state.save_active_session();
-            if state.excluded {
-                return Ok(None);
-            }
-            Ok(Some(EventScopeGuard {
-                scope: state.scope.clone(),
-                workdir: state.workdir.clone(),
-            }))
-        }
-    }
-}
-
-fn is_action_excluded(
-    exclusion: &ExclusionPolicy,
-    base_dir: Option<&Path>,
-    rel_path: Option<&str>,
-    command: Option<&str>,
-) -> bool {
-    if let Some(p) = rel_path
-        && (exclusion
-            .evaluate_path_with_base(Path::new(p), base_dir)
-            .is_some()
-            || exclusion
-                .contains_excluded_path_reference_with_base(p, base_dir)
-                .is_some())
-    {
-        return true;
-    }
-    if let Some(cmd) = command
-        && exclusion
-            .contains_excluded_path_reference_with_base(cmd, base_dir)
-            .is_some()
-    {
-        return true;
-    }
-    false
 }

@@ -1,6 +1,7 @@
 //! Per-batch transactional apply and window recomputation helpers for OpenCode SQLite extraction (`DRS-206`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -8,7 +9,7 @@ use rsvu_core::{
     MessageId, RepoId, RsvuError, RuleVersion, SessionId, SourceId, TurnSeq, WorktreeId,
 };
 use rsvu_ingest::{
-    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, OpencodeMetaSnapshot, Redactor,
+    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, OpencodeMessageMeta, Redactor,
     parse_opencode_part_json, stage_opencode_part,
 };
 use rsvu_storage::{
@@ -39,7 +40,6 @@ pub(crate) fn apply_opencode_batch_on_conn(
     conn: &Connection,
     source_id: &SourceId,
     changes: &[ExternalRowChange],
-    meta: &OpencodeMetaSnapshot,
     next_seq_cache: &mut BTreeMap<String, u32>,
     opts: &OpencodeIngestOptions,
     exclusion: &ExclusionPolicy,
@@ -107,13 +107,17 @@ pub(crate) fn apply_opencode_batch_on_conn(
                     continue;
                 };
 
+                let owned_msg =
+                    lookup_owned_message_meta(conn, source_id, message_id, session_id_raw)?;
+                let sess_wd = lookup_session_effective_workdir(conn, source_id, session_id_raw)?;
                 let Some(parsed) = parse_opencode_part_json(
                     part_id,
                     message_id,
                     session_id_raw,
                     time_raw,
                     data_json,
-                    meta,
+                    owned_msg.as_ref(),
+                    sess_wd.as_deref(),
                     now_unix,
                 ) else {
                     purge_deleted_part(
@@ -237,6 +241,60 @@ pub(crate) fn apply_opencode_batch_on_conn(
         excluded_records: excluded_count,
         windows: batch_windows,
     })
+}
+
+fn lookup_owned_message_meta(
+    conn: &Connection,
+    source_id: &SourceId,
+    message_id: &str,
+    session_id: &str,
+) -> Result<Option<OpencodeMessageMeta>, RsvuError> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT role, workdir, created_at FROM opencode_stage_meta
+             WHERE host = ?1 AND source_id = ?2 AND kind = 'message'
+               AND key_id = ?3 AND parent_id = ?4",
+        )
+        .map_err(map_tx_err)?;
+    let row: Option<(String, Option<String>, Option<i64>)> = st
+        .query_row(
+            params![OPENCODE_HOST, source_id.as_str(), message_id, session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(map_tx_err)?;
+    Ok(row.map(|(role, wd, created_at)| OpencodeMessageMeta {
+        message_id: message_id.to_owned(),
+        session_id: session_id.to_owned(),
+        role,
+        workdir: wd.map(PathBuf::from),
+        created_at,
+    }))
+}
+
+fn lookup_session_effective_workdir(
+    conn: &Connection,
+    source_id: &SourceId,
+    session_id: &str,
+) -> Result<Option<PathBuf>, RsvuError> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT COALESCE(s.workdir, p.workdir)
+             FROM opencode_stage_meta s
+             LEFT JOIN opencode_stage_meta p
+               ON p.host = s.host AND p.source_id = s.source_id
+              AND p.kind = 'project' AND p.key_id = s.parent_id
+             WHERE s.host = ?1 AND s.source_id = ?2 AND s.kind = 'session' AND s.key_id = ?3",
+        )
+        .map_err(map_tx_err)?;
+    let wd: Option<Option<String>> = st
+        .query_row(
+            params![OPENCODE_HOST, source_id.as_str(), session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_tx_err)?;
+    Ok(wd.flatten().map(PathBuf::from))
 }
 
 fn purge_deleted_part(

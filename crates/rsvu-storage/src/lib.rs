@@ -31,7 +31,7 @@ pub use external_wal::{
     open_external_readonly, validate_sql_ident,
 };
 pub use external_wal_backup::BackupFallbackPolicy;
-pub use external_wal_read::{ExternalTableReadQuery, read_external_table_rows};
+pub use external_wal_read::{ExternalTableReadQuery, stream_external_table_pages};
 pub use external_wal_sync::{
     ExternalKvPrefixQuery, read_external_kv_prefix_rows, sync_external_sqlite_source,
 };

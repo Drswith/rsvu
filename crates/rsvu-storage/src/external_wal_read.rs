@@ -1,4 +1,4 @@
-//! Multi-column bounded short read-only table reader for external SQLite hosts (`DRS-206`).
+//! Streaming bounded-page short read-only table reader for external SQLite hosts (`DRS-206`).
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::params;
 use rsvu_core::RsvuError;
 
 use crate::external_wal::{
-    ExternalOpenConfig, ExternalRow, ExternalSqlErr, ExternalSyncDeferReason,
+    ExternalOpenConfig, ExternalRow, ExternalSqlErr, ExternalSyncDeferReason, ExternalSyncOutcome,
     ExternalSyncTelemetry, SqlKeyValue, classify_external_sql_err, open_external_readonly,
     validate_sql_ident,
 };
@@ -15,7 +15,7 @@ use crate::external_wal_backup::create_bounded_cold_snapshot;
 use crate::external_wal_tx::{collect_bounded_rows, run_short_read_tx};
 use crate::pool::StoragePool;
 
-/// Query specification for paginated read-only inspection of an external SQLite table.
+/// Query specification for streaming paginated read-only inspection of an external SQLite table.
 #[derive(Debug, Clone, Copy)]
 pub struct ExternalTableReadQuery<'a> {
     /// Target table name in the external SQLite database.
@@ -28,15 +28,48 @@ pub struct ExternalTableReadQuery<'a> {
     pub eq_filter: Option<(&'a str, &'a str)>,
 }
 
-/// Reads all matching rows from `query.table` using bounded short read-only transactions
-/// (with bounded cold-snapshot fallback for non-WAL hosts), propagating transient locks/budgets
-/// as `Ok(Err(reason))` without silently dropping rows.
-pub fn read_external_table_rows(
+/// Streams bounded pages of rows from `query.table` using short read-only transactions
+/// (with bounded cold-snapshot fallback for non-WAL hosts), invoking `on_page` incrementally
+/// without accumulating the full table in memory.
+///
+/// # Examples
+/// ```no_run
+/// use std::path::Path;
+/// use rsvu_storage::{
+///     ExternalOpenConfig, ExternalTableReadQuery, MemoryBudget, StoragePool,
+///     stream_external_table_pages,
+/// };
+/// # fn run() -> Result<(), rsvu_core::RsvuError> {
+/// let pool = StoragePool::open(Path::new("/tmp/local.db"), MemoryBudget::default())?;
+/// let query = ExternalTableReadQuery {
+///     table: "session",
+///     pk_col: "id",
+///     payload_cols: &["directory"],
+///     eq_filter: None,
+/// };
+/// let _outcome = stream_external_table_pages(
+///     &pool,
+///     Path::new("/tmp/opencode.db"),
+///     &query,
+///     &ExternalOpenConfig::default(),
+///     |page| {
+///         let _ = page.len();
+///         Ok(())
+///     },
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn stream_external_table_pages<F>(
     pool: &StoragePool,
     ext_db_path: &Path,
     query: &ExternalTableReadQuery<'_>,
     cfg: &ExternalOpenConfig,
-) -> Result<Result<Vec<ExternalRow>, ExternalSyncDeferReason>, RsvuError> {
+    mut on_page: F,
+) -> Result<ExternalSyncOutcome, RsvuError>
+where
+    F: FnMut(Vec<ExternalRow>) -> Result<(), RsvuError>,
+{
     validate_sql_ident("table", query.table)?;
     validate_sql_ident("pk_col", query.pk_col)?;
     for col in query.payload_cols {
@@ -83,7 +116,7 @@ pub fn read_external_table_rows(
         let (primary_conn, journal_mode) =
             match open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib) {
                 Ok(pair) => pair,
-                Err(reason) => return Ok(Err(reason)),
+                Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
             };
         let read_conn = if journal_mode.eq_ignore_ascii_case("wal") {
             primary_conn
@@ -94,7 +127,7 @@ pub fn read_external_table_rows(
                 &cfg.backup_policy,
             ) {
                 Ok(snap) => snap,
-                Err(reason) => return Ok(Err(reason)),
+                Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
             };
             drop(primary_conn);
             mem_snap
@@ -108,17 +141,16 @@ pub fn read_external_table_rows(
             Ok(_) => true,
             Err(rusqlite::Error::QueryReturnedNoRows) => false,
             Err(e) => match classify_external_sql_err(e) {
-                ExternalSqlErr::Defer(reason) => return Ok(Err(reason)),
+                ExternalSqlErr::Defer(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
                 ExternalSqlErr::Fatal(err) => return Err(err),
             },
         };
         if !table_exists {
-            return Ok(Ok(Vec::new()));
+            return Ok(ExternalSyncOutcome::Completed);
         }
 
         let batch_limit = i64::try_from(cfg.max_batch_rows.max(1)).unwrap_or(i64::MAX);
         let mut after_pk: Option<SqlKeyValue> = None;
-        let mut out = Vec::new();
         loop {
             let page = match run_short_read_tx(&read_conn, &mut telemetry, |c| {
                 match (query.eq_filter, &after_pk) {
@@ -161,20 +193,24 @@ pub fn read_external_table_rows(
                 }
             }) {
                 Ok(v) => v,
-                Err(ExternalSqlErr::Defer(reason)) => return Ok(Err(reason)),
+                Err(ExternalSqlErr::Defer(reason)) => {
+                    return Ok(ExternalSyncOutcome::Deferred(reason));
+                }
                 Err(ExternalSqlErr::Fatal(e)) => return Err(e),
             };
             let Some(last) = page.last() else {
                 break;
             };
             after_pk = Some(last.pk.clone());
-            out.extend(page);
+            on_page(page)?;
         }
-        Ok(Ok(out))
+        Ok(ExternalSyncOutcome::Completed)
     });
     match res {
-        Ok(inner) => Ok(inner),
-        Err(RsvuError::SqliteBusy) => Ok(Err(ExternalSyncDeferReason::Busy)),
+        Ok(outcome) => Ok(outcome),
+        Err(RsvuError::SqliteBusy) => {
+            Ok(ExternalSyncOutcome::Deferred(ExternalSyncDeferReason::Busy))
+        }
         Err(e) => Err(e),
     }
 }

@@ -5,6 +5,7 @@ pub mod claude_parser;
 pub(crate) mod codex_batch;
 pub mod codex_jsonl;
 pub(crate) mod codex_parser;
+pub(crate) mod codex_scope;
 pub(crate) mod codex_stage;
 pub(crate) mod codex_state;
 pub mod cursor_adapter;
@@ -46,16 +47,17 @@ pub use fts_bench::{
 };
 pub use fts_bench_frozen::evaluate_frozen_v1_corpus;
 pub use opencode_adapter::{
-    OpencodeIngestOptions, load_opencode_meta_short_tx, load_opencode_session_parts_short_tx,
-    stage_opencode_part,
+    OpencodeIngestOptions, stage_opencode_part, stream_opencode_messages_short_tx,
+    stream_opencode_projects_short_tx, stream_opencode_session_parts_short_tx,
+    stream_opencode_sessions_short_tx,
 };
 pub use opencode_jsonl::{
     OPENCODE_JSONL_PARSER_VERSION, ingest_opencode_jsonl_file_with_hook,
     ingest_opencode_jsonl_file_with_options,
 };
 pub use opencode_parser::{
-    OPENCODE_HOST, OpencodeMessageMeta, OpencodeMetaSnapshot, OpencodeProjectMeta,
-    OpencodeSessionMeta, ParsedOpencodePart, opencode_evidence_offset, parse_opencode_part_json,
+    OPENCODE_HOST, OpencodeMessageMeta, OpencodeProjectMeta, OpencodeSessionMeta,
+    ParsedOpencodePart, opencode_evidence_offset, parse_opencode_part_json,
 };
 pub use redact::{RedactionStats, Redactor};
 pub use tokenizer::{EmittedToken, fts5_code_zh_callback, tokenize_code_zh};

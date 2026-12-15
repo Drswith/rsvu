@@ -18,6 +18,31 @@ pub const CLAUDE_CODE_HOST: &str = "claude-code";
 pub const CLAUDE_CODE_PARSER_VERSION: u32 = 1;
 
 /// Incrementally ingests or reconciles a Claude Code JSONL transcript file with custom options.
+///
+/// # Examples
+/// ```no_run
+/// use std::path::Path;
+/// use rsvu_core::{SourceId, resolve_scope};
+/// use rsvu_ingest::{
+///     ExclusionPolicy, IngestOptions, Redactor, ingest_claude_code_jsonl_file_with_options,
+/// };
+/// use rsvu_storage::{MemoryBudget, StoragePool};
+/// # fn run() -> Result<(), rsvu_core::RsvuError> {
+/// let pool = StoragePool::open(Path::new("/tmp/rsvu.db"), MemoryBudget::default())?;
+/// let scope = resolve_scope(Path::new("/tmp/repo"))?;
+/// let _out = ingest_claude_code_jsonl_file_with_options(
+///     &pool,
+///     Path::new("/tmp/claude.jsonl"),
+///     &SourceId::parse("cc-src")?,
+///     &scope,
+///     &ExclusionPolicy::with_standard_defaults(),
+///     &Redactor::new_default()?,
+///     1_765_500_000,
+///     &IngestOptions::default(),
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_claude_code_jsonl_file_with_options(
     pool: &StoragePool,
@@ -184,8 +209,11 @@ pub(crate) fn parse_claude_code_line(
                 }
             }
 
-            // On `user` turns carrying both prior `tool_result` outputs and a new prompt,
-            // emit tool outputs before the user message so tool turns match the prior action turn.
+            // Run non-mutating tool scope checks before tool outputs so excluded calls block same-line results too.
+            let (checks, mut_calls): (Vec<_>, Vec<_>) = tool_calls
+                .into_iter()
+                .partition(|ev| matches!(ev, ParsedCodexEvent::ToolCallScopeCheck { .. }));
+            out.extend(checks);
             out.extend(tool_outputs);
             if !text_parts.is_empty() {
                 out.push(ParsedCodexEvent::Message {
@@ -199,7 +227,7 @@ pub(crate) fn parse_claude_code_line(
                     inline_action: None,
                 });
             }
-            out.extend(tool_calls);
+            out.extend(mut_calls);
         }
         _ => {}
     }
@@ -231,9 +259,6 @@ fn parse_cc_tool_use(
         norm.as_str(),
         "edit" | "write" | "multiedit" | "notebookedit" | "str_replace" | "patch" | "apply_patch"
     );
-    if !is_cmd && !is_edit {
-        return None;
-    }
 
     let call_id = bm
         .get("id")
@@ -241,7 +266,6 @@ fn parse_cc_tool_use(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| format!("cc-call-{line_offset}-{idx}"), str::to_owned);
-    let mapped_name = if is_cmd { "bash" } else { "edit_file" }.to_owned();
     let command = input
         .and_then(|m| m.get("command").or_else(|| m.get("cmd")))
         .and_then(Value::as_str);
@@ -250,9 +274,24 @@ fn parse_cc_tool_use(
             m.get("file_path")
                 .or_else(|| m.get("notebook_path"))
                 .or_else(|| m.get("path"))
+                .or_else(|| m.get("directory"))
         })
         .and_then(Value::as_str);
 
+    if !is_cmd && !is_edit {
+        let raw_input_cmd = command
+            .map(str::to_owned)
+            .or_else(|| bm.get("input").map(|v| v.to_string()));
+        return Some(ParsedCodexEvent::ToolCallScopeCheck {
+            session_id,
+            cwd,
+            call_id,
+            rel_path: path.map(str::to_owned),
+            command: raw_input_cmd,
+        });
+    }
+
+    let mapped_name = if is_cmd { "bash" } else { "edit_file" }.to_owned();
     let arguments = json!({
         "command": command,
         "path": path,

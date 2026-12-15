@@ -46,6 +46,13 @@ pub(crate) enum ParsedCodexEvent {
         session_id: Option<String>,
         cwd: Option<String>,
     },
+    ToolCallScopeCheck {
+        session_id: Option<String>,
+        cwd: Option<String>,
+        call_id: String,
+        rel_path: Option<String>,
+        command: Option<String>,
+    },
     Ignored,
 }
 

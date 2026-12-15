@@ -1,19 +1,19 @@
-//! OpenCode SQLite short-tx metadata/part readers and sync options (`DRS-206`).
+//! Streaming bounded-memory OpenCode SQLite readers and fail-closed part staging (`DRS-206`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rsvu_core::{MessageId, RsvuError, TurnSeq, resolve_scope};
 use rsvu_storage::{
-    BackupFallbackPolicy, ExternalOpenConfig, ExternalRow, ExternalSyncDeferReason,
+    BackupFallbackPolicy, ExternalOpenConfig, ExternalRow, ExternalSyncOutcome,
     ExternalTableReadQuery, ExternalTableSpec, SqlKeyValue, StagedAction, StagedMessage,
-    StoragePool, read_external_table_rows,
+    StoragePool, stream_external_table_pages,
 };
 
 use crate::codex_parser::{build_compact_summary, hash_message_fields, remap_cwd_path};
 use crate::cursor_parser::{decode_workspace_path, normalize_rel_path};
 use crate::opencode_parser::{
-    OpencodeMetaSnapshot, OpencodeProjectMeta, OpencodeSessionMeta, ParsedOpencodePart,
+    OpencodeMessageMeta, OpencodeProjectMeta, OpencodeSessionMeta, ParsedOpencodePart,
     normalize_unix_seconds, opencode_evidence_offset, parse_opencode_message_meta,
 };
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
@@ -58,19 +58,17 @@ impl Default for OpencodeIngestOptions {
     }
 }
 
-/// Loads `project`, `session`, and `message` metadata from an OpenCode SQLite DB using bounded
-/// short read-only transactions (with non-WAL cold snapshot fallback).
-///
-/// Propagates transient external lock or backup-budget defers as `Ok(Err(reason))` so extraction
-/// defers safely instead of misclassifying existing parts under empty metadata.
-pub fn load_opencode_meta_short_tx(
+/// Streams bounded pages of `project` rows from an OpenCode SQLite DB without full-table buffering.
+pub fn stream_opencode_projects_short_tx<F>(
     pool: &StoragePool,
     ext_db_path: &Path,
     cfg: &ExternalOpenConfig,
-) -> Result<Result<OpencodeMetaSnapshot, ExternalSyncDeferReason>, RsvuError> {
-    let mut snap = OpencodeMetaSnapshot::default();
-
-    let proj_rows = match read_external_table_rows(
+    mut on_page: F,
+) -> Result<ExternalSyncOutcome, RsvuError>
+where
+    F: FnMut(Vec<OpencodeProjectMeta>) -> Result<(), RsvuError>,
+{
+    stream_external_table_pages(
         pool,
         ext_db_path,
         &ExternalTableReadQuery {
@@ -80,29 +78,38 @@ pub fn load_opencode_meta_short_tx(
             eq_filter: None,
         },
         cfg,
-    )? {
-        Ok(r) => r,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    for row in proj_rows {
-        let SqlKeyValue::Text(pid) = row.pk else {
-            continue;
-        };
-        let worktree = row
-            .fields
-            .first()
-            .and_then(|v| v.as_deref())
-            .and_then(decode_workspace_path);
-        snap.projects.insert(
-            pid.clone(),
-            OpencodeProjectMeta {
-                project_id: pid,
-                worktree,
-            },
-        );
-    }
+        |rows| {
+            let mut page = Vec::with_capacity(rows.len());
+            for row in rows {
+                let SqlKeyValue::Text(pid) = row.pk else {
+                    continue;
+                };
+                let worktree = row
+                    .fields
+                    .first()
+                    .and_then(|v| v.as_deref())
+                    .and_then(decode_workspace_path);
+                page.push(OpencodeProjectMeta {
+                    project_id: pid,
+                    worktree,
+                });
+            }
+            on_page(page)
+        },
+    )
+}
 
-    let sess_rows = match read_external_table_rows(
+/// Streams bounded pages of `session` rows from an OpenCode SQLite DB without full-table buffering.
+pub fn stream_opencode_sessions_short_tx<F>(
+    pool: &StoragePool,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    mut on_page: F,
+) -> Result<ExternalSyncOutcome, RsvuError>
+where
+    F: FnMut(Vec<OpencodeSessionMeta>) -> Result<(), RsvuError>,
+{
+    stream_external_table_pages(
         pool,
         ext_db_path,
         &ExternalTableReadQuery {
@@ -112,43 +119,53 @@ pub fn load_opencode_meta_short_tx(
             eq_filter: None,
         },
         cfg,
-    )? {
-        Ok(r) => r,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    for row in sess_rows {
-        let SqlKeyValue::Text(sid) = row.pk else {
-            continue;
-        };
-        let project_id = row
-            .fields
-            .first()
-            .and_then(|v| v.as_deref())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        let directory = row
-            .fields
-            .get(1)
-            .and_then(|v| v.as_deref())
-            .and_then(decode_workspace_path);
-        let time_created = row
-            .fields
-            .get(2)
-            .and_then(|v| v.as_deref())
-            .and_then(|s| s.parse::<i64>().ok())
-            .map(normalize_unix_seconds);
-        snap.sessions.insert(
-            sid.clone(),
-            OpencodeSessionMeta {
-                session_id: sid,
-                project_id,
-                directory,
-                time_created,
-            },
-        );
-    }
+        |rows| {
+            let mut page = Vec::with_capacity(rows.len());
+            for row in rows {
+                let SqlKeyValue::Text(sid) = row.pk else {
+                    continue;
+                };
+                let project_id = row
+                    .fields
+                    .first()
+                    .and_then(|v| v.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+                let directory = row
+                    .fields
+                    .get(1)
+                    .and_then(|v| v.as_deref())
+                    .and_then(decode_workspace_path);
+                let time_created = row
+                    .fields
+                    .get(2)
+                    .and_then(|v| v.as_deref())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(normalize_unix_seconds);
+                page.push(OpencodeSessionMeta {
+                    session_id: sid,
+                    project_id,
+                    directory,
+                    time_created,
+                });
+            }
+            on_page(page)
+        },
+    )
+}
 
-    let msg_rows = match read_external_table_rows(
+/// Streams bounded pages of `message` metadata rows from an OpenCode SQLite DB without retaining
+/// all message records in RAM.
+pub fn stream_opencode_messages_short_tx<F>(
+    pool: &StoragePool,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    mut on_page: F,
+) -> Result<ExternalSyncOutcome, RsvuError>
+where
+    F: FnMut(Vec<OpencodeMessageMeta>) -> Result<(), RsvuError>,
+{
+    stream_external_table_pages(
         pool,
         ext_db_path,
         &ExternalTableReadQuery {
@@ -158,46 +175,51 @@ pub fn load_opencode_meta_short_tx(
             eq_filter: None,
         },
         cfg,
-    )? {
-        Ok(r) => r,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    for row in msg_rows {
-        let SqlKeyValue::Text(mid) = row.pk else {
-            continue;
-        };
-        let Some(sid) = row
-            .fields
-            .first()
-            .and_then(|v| v.as_deref())
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
-        let time_raw = row
-            .fields
-            .get(1)
-            .and_then(|v| v.as_deref())
-            .and_then(|s| s.parse::<i64>().ok());
-        let data = row.fields.get(2).and_then(|v| v.as_deref()).unwrap_or("{}");
-        snap.messages.insert(
-            mid.clone(),
-            parse_opencode_message_meta(mid, sid.to_owned(), time_raw, data),
-        );
-    }
-
-    Ok(Ok(snap))
+        |rows| {
+            let mut page = Vec::with_capacity(rows.len());
+            for row in rows {
+                let SqlKeyValue::Text(mid) = row.pk else {
+                    continue;
+                };
+                let Some(sid) = row
+                    .fields
+                    .first()
+                    .and_then(|v| v.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                let time_raw = row
+                    .fields
+                    .get(1)
+                    .and_then(|v| v.as_deref())
+                    .and_then(|s| s.parse::<i64>().ok());
+                let data = row.fields.get(2).and_then(|v| v.as_deref()).unwrap_or("{}");
+                page.push(parse_opencode_message_meta(
+                    mid,
+                    sid.to_owned(),
+                    time_raw,
+                    data,
+                ));
+            }
+            on_page(page)
+        },
+    )
 }
 
-/// Loads all `part` rows belonging to one mutated or scope-moved OpenCode session via bounded
-/// short read-only transactions, propagating lock/budget defers cleanly.
-pub fn load_opencode_session_parts_short_tx(
+/// Streams bounded pages of `part` rows belonging to one OpenCode session, propagating
+/// external lock or backup-budget defers cleanly.
+pub fn stream_opencode_session_parts_short_tx<F>(
     pool: &StoragePool,
     ext_db_path: &Path,
     cfg: &ExternalOpenConfig,
     session_id: &str,
-) -> Result<Result<Vec<ExternalRow>, ExternalSyncDeferReason>, RsvuError> {
-    read_external_table_rows(
+    on_page: F,
+) -> Result<ExternalSyncOutcome, RsvuError>
+where
+    F: FnMut(Vec<ExternalRow>) -> Result<(), RsvuError>,
+{
+    stream_external_table_pages(
         pool,
         ext_db_path,
         &ExternalTableReadQuery {
@@ -207,11 +229,12 @@ pub fn load_opencode_session_parts_short_tx(
             eq_filter: Some(("session_id", session_id)),
         },
         cfg,
+        on_page,
     )
 }
 
-/// Evaluates exclusion rules, resolves `(RepoId, WorktreeId)`, redacts credentials, and stages
-/// an OpenCode `part` into a [`StagedMessage`] + [`StagedAction`] batch (fail-closed on exclusion).
+/// Evaluates exclusion rules (including non-mutating read tool input paths), resolves
+/// `(RepoId, WorktreeId)`, redacts credentials, and stages an OpenCode `part`.
 pub fn stage_opencode_part(
     parsed: &ParsedOpencodePart,
     opts: &OpencodeIngestOptions,
@@ -244,6 +267,17 @@ pub fn stage_opencode_part(
         .is_some()
     {
         return Ok(None);
+    }
+    for candidate in &parsed.check_paths {
+        if exclusion
+            .evaluate_path_with_base(Path::new(candidate), base_dir)
+            .is_some()
+            || exclusion
+                .contains_excluded_path_reference_with_base(candidate, base_dir)
+                .is_some()
+        {
+            return Ok(None);
+        }
     }
     for act in &parsed.actions {
         if let Some(ref p) = act.rel_path

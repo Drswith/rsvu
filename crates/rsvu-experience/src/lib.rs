@@ -13,6 +13,7 @@ pub mod evidence;
 pub mod model;
 pub mod opencode_extract;
 pub(crate) mod opencode_extract_batch;
+pub(crate) mod opencode_extract_meta;
 pub mod privacy;
 pub mod query_cache;
 pub(crate) mod rank_format;
