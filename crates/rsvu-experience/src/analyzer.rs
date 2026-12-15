@@ -112,6 +112,7 @@ const CONFIRMED_CUE_MARKERS: &[&str] = &[
     "严禁",
     "正式",
     "确认",
+    "明确恢复",
 ];
 
 const ABANDON_MARKERS: &[&str] = &[

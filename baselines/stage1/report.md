@@ -1,6 +1,6 @@
 # DRS-198 阶段 1 最小闭环差分验收、2x/5x 扩展压测与性能 SLO 报告
 
-- **验收日期**：`2026-12-15T18:27:20Z`
+- **验收日期**：`2026-12-15T18:38:40Z`
 - **总门禁状态**：`all_gates_passed=True`（模型调用次数 = `0`）
 - **环境与隔离条件**：`macOS 27.2.1` (`arm64`)，严格隔离临时 `HOME` 与 APFS 工作区
 - **只读基准 SHA-256 校验**：`pre=True`, `post=True`, `tree_root_sha256=053431bbe41378f5b8ab1887c614497ebf5c025e3822198137459b7622b850cd`
@@ -9,10 +9,10 @@
 
 | 场景 | 阶段 1 SLO | rsvu P50 / P95 | rsvu Peak Footprint | rsvu User/Sys CPU | rsvu 磁盘写 / WAL / 块写 P50 | v0.25.5 P50 / P95 | v0.25.5 Peak Footprint | v0.25.5 写/块写 P50 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `S1_search` | P95 < 80 ms, < 50 MiB | 8.753 / 9.728 ms | 2.547 MiB | 0.0/0.0 ms | 0.0 blk | 20.0 / 20.0 ms | 17.094 MiB | - |
-| `S2_hook_cold` | P95 < 150 ms, < 100 MiB | 8.558 / 9.501 ms | 2.235 MiB | 0.0/0.0 ms | 0.0 blk | 60.0 / 60.0 ms | 21.688 MiB | - |
-| `S2_hook_warm_cli` | P95 < 30 ms | 8.287 / 9.4 ms | 2.25 MiB | 0.0/0.0 ms | 0.0 blk | 50.0 / 60.0 ms | 21.266 MiB | - |
-| `S4_incr_append` | P95 < 50 ms, < 200 MiB | 30.0 / 30.0 ms | 20.407 MiB | 20.0/0.0 ms | Δ0.0 KiB / WAL 7539.953 KiB / 0.0 blk | 230.0 / 240.0 ms | 66.047 MiB | Δ0.08 KiB / 0.0 blk |
+| `S1_search` | P95 < 80 ms, < 50 MiB | 10.049 / 10.898 ms | 2.625 MiB | 0.0/0.0 ms | 0.0 blk | 20.0 / 20.0 ms | 17.235 MiB | - |
+| `S2_hook_cold` | P95 < 150 ms, < 100 MiB | 9.663 / 10.43 ms | 2.297 MiB | 0.0/0.0 ms | 0.0 blk | 60.0 / 60.0 ms | 21.454 MiB | - |
+| `S2_hook_warm_cli` | P95 < 30 ms | 9.889 / 10.46 ms | 2.313 MiB | 0.0/0.0 ms | 0.0 blk | 60.0 / 60.0 ms | 21.016 MiB | - |
+| `S4_incr_append` | P95 < 50 ms, < 200 MiB | 30.0 / 30.0 ms | 20.375 MiB | 30.0/0.0 ms | Δ60.352 KiB / WAL 712.18 KiB / 0.0 blk | 230.0 / 240.0 ms | 67.813 MiB | Δ0.08 KiB / 0.0 blk |
 
 > 说明：`/usr/bin/time -l` 同步采集物理峰值内存（`peak memory footprint`）与块写操作数（`block output operations`）；`S4_incr_append` 分项披露 DB+WAL+SHM 文件字节增量、WAL 文件大小与内核块写次数（SQLite 复用既有 WAL 预分配帧时文件长度增量可为 `0.0 KiB`，实际页写入由 WAL 占用与 `block output operations` 反映）。
 
@@ -20,9 +20,9 @@
 
 | 倍率 | `messages` / `sessions` / `sources` | `S1_search` P50 / P95 | `S2_hook_cold` P50 / P95 | `S2_hook_cold` 扫描行数上限 | `S4_incr_append` P50 / P95 | `S4` Peak Footprint |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1x` | 978 / 10 / 10 | 8.753 / 9.728 ms | 8.558 / 9.501 ms | 18 | 30.0 / 30.0 ms | 20.407 MiB |
-| `2x` | 3458 / 13 / 13 | 8.835 / 9.5 ms | 8.153 / 9.431 ms | 18 | 30.0 / 30.0 ms | 7.625 MiB |
-| `5x` | 13043 / 25 / 25 | 8.422 / 8.988 ms | 7.683 / 8.416 ms | 18 | 30.0 / 30.0 ms | 5.328 MiB |
+| `1x` | 957 / 10 / 10 | 10.049 / 10.898 ms | 9.663 / 10.43 ms | 18 | 30.0 / 30.0 ms | 20.375 MiB |
+| `2x` | 3437 / 13 / 13 | 9.377 / 10.447 ms | 8.657 / 9.498 ms | 18 | 30.0 / 30.0 ms | 20.344 MiB |
+| `5x` | 13001 / 25 / 25 | 10.674 / 11.257 ms | 9.917 / 11.14 ms | 18 | 30.0 / 30.0 ms | 20.422 MiB |
 
 ## 3. 召回质量、已知误判、隐私遗忘与负样本误注入（Release CLI 端到端实测）
 

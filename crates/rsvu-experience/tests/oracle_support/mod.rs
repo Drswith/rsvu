@@ -119,24 +119,8 @@ pub fn evidence_matches_oracle(evidences: &[EvidencePointer], exp_ev: &serde_jso
     })
 }
 
-fn evidence_same_session_source(evidences: &[EvidencePointer], exp_ev: &serde_json::Value) -> bool {
-    let Some(exp_arr) = exp_ev.as_array() else {
-        return false;
-    };
-    exp_arr.iter().any(|ee| {
-        let host = ee["host"].as_str().unwrap_or("");
-        let sess = ee["session_id"].as_str().unwrap_or("");
-        let src_id = ee["source_id"].as_str();
-        evidences.iter().any(|ev| {
-            ev.host == host
-                && ev.session_id.as_str() == sess
-                && src_id.is_none_or(|sid| source_id_equiv(ev.source_id.as_str(), sid))
-        })
-    })
-}
-
 pub fn matches_expected(
-    topic_key: Option<&rsvu_core::TopicKey>,
+    _topic_key: Option<&rsvu_core::TopicKey>,
     summary: &str,
     confirmed: bool,
     req_conf: bool,
@@ -152,11 +136,6 @@ pub fn matches_expected(
                         .filter_map(serde_json::Value::as_str)
                         .all(|c| summary.contains(c))
             });
-            let ev_exact = evidence_matches_oracle(evidences, &exp["expected_evidence"]);
-            let topic_same_sess = exp["topic_key"]
-                .as_str()
-                .is_some_and(|et| topic_key.is_some_and(|tk| tk.as_str() == et))
-                && evidence_same_session_source(evidences, &exp["expected_evidence"]);
-            concepts_ok && (ev_exact || topic_same_sess)
+            concepts_ok && evidence_matches_oracle(evidences, &exp["expected_evidence"])
         })
 }

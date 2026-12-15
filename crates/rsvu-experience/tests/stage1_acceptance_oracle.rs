@@ -427,5 +427,31 @@ fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
     );
     assert!(t_rate <= 3.0, "Total {a_fp}+{b_fp}/110 = {t_rate:.2}% > 3%");
 
+    // P0-4 regression guard: same session/topic wrong-evidence substitution must fail oracle.
+    let pos1_expected = positives[0]["expected_top5_decisions"]
+        .as_array()
+        .ok_or("pos1 exp")?;
+    let wrong_ev = vec![EvidencePointer {
+        host: "codex".to_owned(),
+        source_id: SourceId::parse("sess_a_001_decisions.jsonl")?,
+        session_id: SessionId::parse("sess-a-001")?,
+        message_id: rsvu_core::MessageId::parse("msg-0003")?,
+        evidence_offset: rsvu_core::ByteOffset::new(821),
+        created_at: 1_700_000_000,
+    }];
+    assert!(
+        !matches_expected(
+            Some(&rsvu_core::TopicKey::from_persisted(
+                "path:packages/order-core/src/qualification.rs"
+            )?),
+            "确认规则：订单资格统一以后端返回为准，前端禁止本地覆盖",
+            true,
+            true,
+            &wrong_ev,
+            pos1_expected,
+        ),
+        "oracle matcher must reject same-session wrong-evidence substitution"
+    );
+
     Ok(())
 }

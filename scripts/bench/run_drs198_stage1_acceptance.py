@@ -202,19 +202,6 @@ def evidence_matches_oracle(evidences: list[dict[str, Any]], exp_ev: list[dict[s
     return False
 
 
-def evidence_same_session_source(evidences: list[dict[str, Any]], exp_ev: list[dict[str, Any]]) -> bool:
-    for ee in exp_ev:
-        src_exp = ee.get("source_id")
-        for ev in evidences:
-            if (
-                ev.get("host") == ee.get("host")
-                and ev.get("session_id") == ee.get("session_id")
-                and (src_exp is None or source_id_equiv(str(ev.get("source_id", "")), src_exp))
-            ):
-                return True
-    return False
-
-
 def matches_positive_hit(
     *,
     topic_key: str | None,
@@ -224,16 +211,14 @@ def matches_positive_hit(
     evidences: list[dict[str, Any]],
     expected_arr: list[dict[str, Any]],
 ) -> bool:
+    _ = topic_key
     if req_conf and not confirmed:
         return False
     for exp in expected_arr:
         concepts = exp.get("must_contain_concepts", [])
         if not concepts or not all(c in summary for c in concepts):
             continue
-        exp_ev = exp.get("expected_evidence", [])
-        if evidence_matches_oracle(evidences, exp_ev):
-            return True
-        if exp.get("topic_key") and topic_key == exp.get("topic_key") and evidence_same_session_source(evidences, exp_ev):
+        if evidence_matches_oracle(evidences, exp.get("expected_evidence", [])):
             return True
     return False
 
@@ -328,10 +313,10 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
         long_app = (frozen / "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl").read_text(encoding="utf-8")
         rsvu_long.write_text(long_base, encoding="utf-8")
 
-        def ingest_rsvu(src: Path, cwd: Path, source_id: str, mode: str = "offline") -> None:
+        def ingest_rsvu(src: Path, cwd: Path, source_id: str, mode: str = "offline", db_path: Path | None = None) -> None:
             subprocess.run(
                 [
-                    str(rsvu_bin), "ingest-codex", "--db", str(rsvu_db),
+                    str(rsvu_bin), "ingest-codex", "--db", str(db_path or rsvu_db),
                     "--file", str(src), "--cwd", str(cwd), "--source-id", source_id,
                     "--path-remap", f"/workspace={mat_root}", "--mode", mode,
                 ],
@@ -529,9 +514,19 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                             ok_m = False
                 if exp.get("must_not_emit_hook_reminder"):
                     q_hook = cli_hook_output(rsvu_bin, rsvu_db, c_dir, f"{mid}-rem", mc["raw_input_excerpt"], clean_env)
-                    for phrase in exp.get("forbidden_hook_phrases", []):
-                        if phrase in q_hook:
-                            ok_m = False
+                    if q_hook.strip():
+                        ok_m = False
+                    qp = subprocess.run(
+                        [
+                            str(rsvu_bin), "query-project", "--db", str(rsvu_db),
+                            "--cwd", str(c_dir), "--host", "codex", "--session", f"{mid}-remq",
+                            "--prompt", mc["raw_input_excerpt"], "--mode", "hook", "--max-items", "5",
+                        ],
+                        env=clean_env, capture_output=True, text=True, check=True,
+                    )
+                    q_data = json.loads(qp.stdout)
+                    if q_data.get("items") or q_data.get("unanchored_conflicts"):
+                        ok_m = False
                 if exp.get("active_topic_key"):
                     tk = exp["active_topic_key"]
                     row = conn_ro.execute(
@@ -607,13 +602,13 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                 if injected:
                     neg_b_fp += 1
 
-        def measure_alternating_1x(tag: str) -> dict[str, Any]:
+        def measure_alternating_1x(tag: str, db_path: Path, long_path: Path) -> dict[str, Any]:
             r_s1, d_s1, r_s2c, d_s2c, r_s2w, d_s2w, r_s4, d_s4 = [], [], [], [], [], [], [], []
             audit_json = tmp / f"audit-{tag}.json"
             order_cwd = ws_dirs["proj_a_main_order"]
             for i in range(runs + 1):
                 rc_r, _, m_r = run_timed(
-                    [str(rsvu_bin), "search", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s1-{i}", "--query", "订单资格 qualification.rs"],
+                    [str(rsvu_bin), "search", "--db", str(db_path), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s1-{i}", "--query", "订单资格 qualification.rs"],
                     env=clean_env,
                 )
                 rc_d, _, m_d = run_timed([deja_bin, "--json", "订单资格 qualification.rs"], env=deja_env, cwd=order_cwd)
@@ -626,7 +621,7 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                 clear_deja_hook_ephemeral(deja_idx)
                 hook_payload = json.dumps({"prompt": "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "session_id": f"s2c-{tag}-{i}", "cwd": str(order_cwd), "harness": "codex"}, ensure_ascii=False)
                 rc_r, _, m_r = run_timed(
-                    [str(rsvu_bin), "hook-prompt", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2c-{tag}-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "--audit-json", str(audit_json)],
+                    [str(rsvu_bin), "hook-prompt", "--db", str(db_path), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2c-{tag}-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "--audit-json", str(audit_json)],
                     env=clean_env,
                 )
                 m_r["rows_scanned"] = sum(json.loads(audit_json.read_text(encoding="utf-8")).get("audit", {}).get("experience_rows_scanned", {}).values())
@@ -638,7 +633,7 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                     d_s2c.append(m_d)
 
                 rc_r, _, m_r = run_timed(
-                    [str(rsvu_bin), "hook-prompt", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2c-{tag}-warm", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值"],
+                    [str(rsvu_bin), "hook-prompt", "--db", str(db_path), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2c-{tag}-warm", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值"],
                     env=clean_env,
                 )
                 rc_d, _, m_d = run_timed(
@@ -655,15 +650,15 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                     {"timestamp": f"2026-12-11T01:{i // 60:02d}:{i % 60:02d}Z", "type": "response_item", "payload": {"type": "message", "id": f"bench-{tag}-{i}", "role": "user", "content": [{"type": "input_text", "text": f"常规压测轮次 {tag}-{i}：继续保持模块化拆分"}]}},
                     ensure_ascii=False,
                 )
-                before_r_bytes = db_files_bytes(rsvu_db)
-                with rsvu_long.open("a", encoding="utf-8") as fh:
+                before_r_bytes = db_files_bytes(db_path)
+                with long_path.open("a", encoding="utf-8") as fh:
                     fh.write(turn_line + "\n")
                 rc_r, _, m_r = run_timed(
-                    [str(rsvu_bin), "ingest-codex", "--db", str(rsvu_db), "--file", str(rsvu_long), "--cwd", str(order_cwd), "--source-id", "sess_a_long.jsonl", "--path-remap", f"/workspace={mat_root}", "--mode", "online"],
+                    [str(rsvu_bin), "ingest-codex", "--db", str(db_path), "--file", str(long_path), "--cwd", str(order_cwd), "--source-id", "sess_a_long.jsonl", "--path-remap", f"/workspace={mat_root}", "--mode", "online"],
                     env=clean_env,
                 )
-                m_r["file_size_delta_kib"] = round(max(0, db_files_bytes(rsvu_db) - before_r_bytes) / 1024.0, 3)
-                m_r["wal_size_kib"] = wal_size_kib(rsvu_db)
+                m_r["file_size_delta_kib"] = round(max(0, db_files_bytes(db_path) - before_r_bytes) / 1024.0, 3)
+                m_r["wal_size_kib"] = wal_size_kib(db_path)
 
                 before_d_bytes = dir_size_bytes(deja_idx.parent)
                 with deja_long.open("a", encoding="utf-8") as fh:
@@ -683,17 +678,17 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                 "S4_incr_append": {"rsvu": summarize_samples(r_s4), "deja_v0_25_5": summarize_samples(d_s4)},
             }
 
-        def measure_rsvu_only(tag: str) -> dict[str, Any]:
+        def measure_rsvu_only(tag: str, db_path: Path, long_path: Path) -> dict[str, Any]:
             r_s1, r_s2c, r_s4 = [], [], []
             audit_json = tmp / f"audit-rsvu-{tag}.json"
             order_cwd = ws_dirs["proj_a_main_order"]
             for i in range(runs + 1):
                 rc1, _, m1 = run_timed(
-                    [str(rsvu_bin), "search", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s1-{tag}-{i}", "--query", "订单资格 qualification.rs"],
+                    [str(rsvu_bin), "search", "--db", str(db_path), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s1-{tag}-{i}", "--query", "订单资格 qualification.rs"],
                     env=clean_env,
                 )
                 rc2, _, m2 = run_timed(
-                    [str(rsvu_bin), "hook-prompt", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2-{tag}-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "--audit-json", str(audit_json)],
+                    [str(rsvu_bin), "hook-prompt", "--db", str(db_path), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2-{tag}-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "--audit-json", str(audit_json)],
                     env=clean_env,
                 )
                 m2["rows_scanned"] = sum(json.loads(audit_json.read_text(encoding="utf-8")).get("audit", {}).get("experience_rows_scanned", {}).values())
@@ -701,15 +696,15 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                     {"timestamp": f"2026-12-11T02:{i // 60:02d}:{i % 60:02d}Z", "type": "response_item", "payload": {"type": "message", "id": f"bench-{tag}-{i}", "role": "user", "content": [{"type": "input_text", "text": f"扩展压测轮次 {tag}-{i}：继续保持模块化拆分"}]}},
                     ensure_ascii=False,
                 )
-                before_b = db_files_bytes(rsvu_db)
-                with rsvu_long.open("a", encoding="utf-8") as fh:
+                before_b = db_files_bytes(db_path)
+                with long_path.open("a", encoding="utf-8") as fh:
                     fh.write(turn_line + "\n")
                 rc4, _, m4 = run_timed(
-                    [str(rsvu_bin), "ingest-codex", "--db", str(rsvu_db), "--file", str(rsvu_long), "--cwd", str(order_cwd), "--source-id", "sess_a_long.jsonl", "--path-remap", f"/workspace={mat_root}", "--mode", "online"],
+                    [str(rsvu_bin), "ingest-codex", "--db", str(db_path), "--file", str(long_path), "--cwd", str(order_cwd), "--source-id", "sess_a_long.jsonl", "--path-remap", f"/workspace={mat_root}", "--mode", "online"],
                     env=clean_env,
                 )
-                m4["file_size_delta_kib"] = round(max(0, db_files_bytes(rsvu_db) - before_b) / 1024.0, 3)
-                m4["wal_size_kib"] = wal_size_kib(rsvu_db)
+                m4["file_size_delta_kib"] = round(max(0, db_files_bytes(db_path) - before_b) / 1024.0, 3)
+                m4["wal_size_kib"] = wal_size_kib(db_path)
                 if rc1 != 0 or rc2 != 0 or rc4 != 0:
                     raise RuntimeError(f"Scale {tag} failed")
                 if i > 0:
@@ -722,20 +717,33 @@ def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
                 "S4_incr_append": summarize_samples(r_s4),
             }
 
-        scale_1x = measure_alternating_1x("1x")
         counts_1x = count_db_rows(rsvu_db)
+        tier_1x_db, tier_1x_long = tmp / "tier_1x.db", tmp / "tier_1x_long.jsonl"
+        clone_sqlite_db(rsvu_db, tier_1x_db)
+        shutil.copy2(rsvu_long, tier_1x_long)
+        scale_1x = measure_alternating_1x("1x", tier_1x_db, tier_1x_long)
 
+        base_2x_db = tmp / "base_2x.db"
+        clone_sqlite_db(rsvu_db, base_2x_db)
         for i in range(1, 4):
             rel = f"scale_noise/2x/noise_batch_{i:02d}.jsonl"
-            ingest_rsvu(frozen / "sources/codex" / rel, ws_dirs["proj_a_main_order"], rel)
-        counts_2x = count_db_rows(rsvu_db)
-        scale_2x = measure_rsvu_only("2x")
+            ingest_rsvu(frozen / "sources/codex" / rel, ws_dirs["proj_a_main_order"], rel, db_path=base_2x_db)
+        counts_2x = count_db_rows(base_2x_db)
+        tier_2x_db, tier_2x_long = tmp / "tier_2x.db", tmp / "tier_2x_long.jsonl"
+        clone_sqlite_db(base_2x_db, tier_2x_db)
+        shutil.copy2(rsvu_long, tier_2x_long)
+        scale_2x = measure_rsvu_only("2x", tier_2x_db, tier_2x_long)
 
+        base_5x_db = tmp / "base_5x.db"
+        clone_sqlite_db(base_2x_db, base_5x_db)
         for i in range(1, 13):
             rel = f"scale_noise/5x/noise_batch_{i:02d}.jsonl"
-            ingest_rsvu(frozen / "sources/codex" / rel, ws_dirs["proj_a_main_order"], rel)
-        counts_5x = count_db_rows(rsvu_db)
-        scale_5x = measure_rsvu_only("5x")
+            ingest_rsvu(frozen / "sources/codex" / rel, ws_dirs["proj_a_main_order"], rel, db_path=base_5x_db)
+        counts_5x = count_db_rows(base_5x_db)
+        tier_5x_db, tier_5x_long = tmp / "tier_5x.db", tmp / "tier_5x_long.jsonl"
+        clone_sqlite_db(base_5x_db, tier_5x_db)
+        shutil.copy2(rsvu_long, tier_5x_long)
+        scale_5x = measure_rsvu_only("5x", tier_5x_db, tier_5x_long)
 
     post_tree_sha = verify_frozen_public(repo_root)
     a_pct = round(100.0 * neg_a_fp / neg_a_tot, 2) if neg_a_tot else 0.0

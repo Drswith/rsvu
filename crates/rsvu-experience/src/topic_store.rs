@@ -52,24 +52,41 @@ impl StoredCandidateRow {
 
 pub(crate) type ChainEntry = (String, StoredCandidateRow, Vec<StoredCandidateRow>);
 
+fn is_supersession_override(claim: &str) -> bool {
+    ["正式推翻", "正式取代", "改为", "切换为"]
+        .iter()
+        .any(|m| claim.contains(m))
+}
+
 pub(crate) fn fold_candidate_chain(
     scope_kind: DecisionScope,
     cands: Vec<StoredCandidateRow>,
 ) -> Vec<ChainEntry> {
     let mut chain: Vec<ChainEntry> = Vec::new();
     for cand in cands {
-        let same_as_last = chain.last().is_some_and(|(_, head, _)| {
-            head.polarity == cand.polarity && head.claim_text == cand.claim_text
-        });
-        if same_as_last {
-            if let Some((_, _, ev_list)) = chain.last_mut() {
+        if let Some((_, head, ev_list)) = chain.last_mut() {
+            let exact_repeat = head.polarity == cand.polarity && head.claim_text == cand.claim_text;
+            let same_sess_reaffirm = head.polarity == cand.polarity
+                && head.host == cand.host
+                && head.source_id == cand.source_id
+                && head.session_id == cand.session_id
+                && ev_list
+                    .last()
+                    .is_some_and(|prev| cand.turn_seq.saturating_sub(prev.turn_seq) <= 2)
+                && !is_supersession_override(&cand.claim_text);
+            if exact_repeat {
                 ev_list.push(cand);
+                continue;
             }
-        } else {
-            let did = deterministic_decision_id(scope_kind, &cand);
-            let head = cand.clone();
-            chain.push((did, head, vec![cand]));
+            if same_sess_reaffirm {
+                ev_list.push(cand.clone());
+                *head = cand;
+                continue;
+            }
         }
+        let did = deterministic_decision_id(scope_kind, &cand);
+        let head = cand.clone();
+        chain.push((did, head, vec![cand]));
     }
     chain
 }

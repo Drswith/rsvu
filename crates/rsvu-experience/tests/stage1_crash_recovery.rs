@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rsvu_core::{RsvuError, SessionId, SourceId, resolve_scope};
 use rsvu_experience::{
-    IngestExtractMode, ScopedSearchRequest, WindowBudget, ingest_codex_file_and_extract,
+    IngestExtractMode, ScopedSearchRequest, SearchHit, WindowBudget, ingest_codex_file_and_extract,
     search_project_with_conn,
 };
 use rsvu_ingest::{
@@ -34,26 +34,31 @@ struct FullDbSnapshot {
     progress: Vec<(String, String, i64, String)>,
     messages: Vec<(String, String, u32, String)>,
     candidates: Vec<(String, String, String, String)>,
-    decisions: Vec<(Option<String>, String, String)>,
+    decisions: Vec<(Option<String>, String, String, String)>,
     evidence_offsets: Vec<(String, i64)>,
-    search_hit_count: usize,
-    top_search_topic: Option<String>,
+    decision_search_hits: Vec<SearchHit>,
+    fts_search_hits: Vec<SearchHit>,
 }
 
 fn capture_snapshot(pool: &StoragePool, repo: &Path) -> Result<FullDbSnapshot, RsvuError> {
-    let search_res = pool.with_reader(|r| {
-        search_project_with_conn(
-            r,
-            &ScopedSearchRequest {
-                cwd: repo.to_path_buf(),
-                host: "codex".to_owned(),
-                session_id: SessionId::parse("snap-q")?,
-                query: "rule:crash-b".to_owned(),
-                limit: 5,
-                include_global_rules: false,
-            },
-        )
-    })?;
+    let run_s = |query: &str, sid: &str| -> Result<Vec<SearchHit>, RsvuError> {
+        let resp = pool.with_reader(|r| {
+            search_project_with_conn(
+                r,
+                &ScopedSearchRequest {
+                    cwd: repo.to_path_buf(),
+                    host: "codex".to_owned(),
+                    session_id: SessionId::parse(sid)?,
+                    query: query.to_owned(),
+                    limit: 10,
+                    include_global_rules: false,
+                },
+            )
+        })?;
+        Ok(resp.hits)
+    };
+    let decision_search_hits = run_s("rule:crash-b", "snap-q-dec")?;
+    let fts_search_hits = run_s("事务", "snap-q-fts")?;
     pool.with_reader(|r| {
         let mut st_prog = r
             .prepare("SELECT host, source_id, byte_offset, fingerprint FROM source_progress ORDER BY host, source_id")
@@ -83,10 +88,10 @@ fn capture_snapshot(pool: &StoragePool, repo: &Path) -> Result<FullDbSnapshot, R
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
 
         let mut st_dec = r
-            .prepare("SELECT topic_key, status, confirmation_state FROM decisions ORDER BY topic_key, status")
+            .prepare("SELECT topic_key, status, confirmation_state, summary_text FROM decisions ORDER BY topic_key, status, decision_id")
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
         let decisions = st_dec
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
@@ -106,11 +111,8 @@ fn capture_snapshot(pool: &StoragePool, repo: &Path) -> Result<FullDbSnapshot, R
             candidates,
             decisions,
             evidence_offsets,
-            search_hit_count: search_res.hits.len(),
-            top_search_topic: search_res
-                .hits
-                .first()
-                .and_then(|h| h.topic_key.as_ref().map(|t| t.as_str().to_owned())),
+            decision_search_hits,
+            fts_search_hits,
         })
     })
 }
