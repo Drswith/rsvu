@@ -263,6 +263,7 @@ fn ingest_from_offset(
     let max_events_per_batch = batch_limit.saturating_mul(4);
     let mut pending_events: Vec<EventDelta> = Vec::with_capacity(batch_limit.min(256));
     let mut staged_msgs = 0_usize;
+    let mut committed_state = state.clone();
     let mut tracker = reconcile_full_source.then(ReconcileTracker::new);
     let mut total_commit = IngestCommitReport::default();
     let mut needs_final_purge = false;
@@ -320,6 +321,7 @@ fn ingest_from_offset(
                 source_id,
                 file_identity,
                 &pending_events,
+                &mut committed_state,
                 ctx.now_unix,
                 false,
                 reconcile_full_source,
@@ -353,6 +355,7 @@ fn ingest_from_offset(
             source_id,
             file_identity,
             &pending_events,
+            &mut committed_state,
             ctx.now_unix,
             single_shot_reconcile,
             reconcile_full_source && !single_shot_reconcile,

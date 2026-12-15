@@ -1,4 +1,4 @@
-//! Validated stream state management, per-session context persistence, and excluded call tracking.
+//! Validated stream state management, per-session context persistence, and O(1) state deltas.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,19 @@ use rsvu_storage::{PersistedIngestState, PersistedSessionState};
 use crate::codex_batch::CODEX_PARSER_VERSION;
 use crate::codex_parser::InlineAction;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionContext {
     pub scope: ResolvedScope,
     pub workdir: Option<PathBuf>,
     pub turn_seq: u32,
     pub excluded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EventStateDelta {
+    pub active_session_id: SessionId,
+    pub active_context: SessionContext,
+    pub added_excluded_call_key: Option<String>,
 }
 
 impl SessionContext {
@@ -34,6 +41,7 @@ impl SessionContext {
     }
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct ActiveStreamState {
     pub session_id: SessionId,
     pub scope: ResolvedScope,
@@ -57,19 +65,41 @@ impl ActiveStreamState {
         })
     }
 
+    pub fn active_context(&self) -> SessionContext {
+        SessionContext {
+            scope: self.scope.clone(),
+            workdir: self.workdir.clone(),
+            turn_seq: self.turn_seq,
+            excluded: self.excluded,
+        }
+    }
+
     pub fn save_active_session(&mut self) {
         if self.is_untouched_default() && !self.sessions.contains_key(self.session_id.as_str()) {
             return;
         }
-        self.sessions.insert(
-            self.session_id.as_str().to_owned(),
-            SessionContext {
-                scope: self.scope.clone(),
-                workdir: self.workdir.clone(),
-                turn_seq: self.turn_seq,
-                excluded: self.excluded,
-            },
-        );
+        self.sessions
+            .insert(self.session_id.as_str().to_owned(), self.active_context());
+    }
+
+    pub fn apply_state_delta(&mut self, delta: &EventStateDelta) {
+        if delta.active_session_id != self.session_id {
+            self.save_active_session();
+        }
+        self.session_id = delta.active_session_id.clone();
+        self.scope = delta.active_context.scope.clone();
+        self.workdir = delta.active_context.workdir.clone();
+        self.turn_seq = delta.active_context.turn_seq;
+        self.excluded = delta.active_context.excluded;
+        self.save_active_session();
+        if let Some(key) = &delta.added_excluded_call_key
+            && !self
+                .excluded_call_ids
+                .iter()
+                .any(|existing| existing == key)
+        {
+            self.excluded_call_ids.push(key.clone());
+        }
     }
 
     pub fn switch_to_session(
@@ -147,9 +177,12 @@ pub(crate) fn scoped_call_key(session_id: &SessionId, call_id: &str) -> String {
     format!("{}\x1f{call_id}", session_id.as_str())
 }
 
-pub(crate) fn record_excluded_call_id(state: &mut ActiveStreamState, call_id: &str) {
+pub(crate) fn record_excluded_call_id(
+    state: &mut ActiveStreamState,
+    call_id: &str,
+) -> Option<String> {
     if call_id.trim().is_empty() {
-        return;
+        return None;
     }
     let key = scoped_call_key(&state.session_id, call_id);
     if !state
@@ -157,8 +190,10 @@ pub(crate) fn record_excluded_call_id(state: &mut ActiveStreamState, call_id: &s
         .iter()
         .any(|existing| existing == &key)
     {
-        state.excluded_call_ids.push(key);
+        state.excluded_call_ids.push(key.clone());
+        return Some(key);
     }
+    None
 }
 
 pub(crate) fn is_excluded_call_id(state: &ActiveStreamState, call_id: &str) -> bool {
@@ -175,10 +210,10 @@ pub(crate) fn is_excluded_call_id(state: &ActiveStreamState, call_id: &str) -> b
 pub(crate) fn record_excluded_inline_action(
     state: &mut ActiveStreamState,
     inline_action: Option<&InlineAction>,
-) {
-    if let Some(id) = inline_action.and_then(|a| a.id.as_deref()) {
-        record_excluded_call_id(state, id);
-    }
+) -> Option<String> {
+    inline_action
+        .and_then(|a| a.id.as_deref())
+        .and_then(|id| record_excluded_call_id(state, id))
 }
 
 pub(crate) fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState> {
@@ -245,14 +280,44 @@ pub(crate) fn restore_active_state(
         );
     }
 
+    let active_sid = SessionId::parse(&p.active_session_id)?;
+    let active_scope = ResolvedScope {
+        repo_id: RepoId::parse(&p.active_repo_id)?,
+        worktree_id: WorktreeId::parse(&p.active_worktree_id)?,
+        subpath: p.active_subpath,
+        is_git: p.active_is_git,
+    };
+
+    match sessions.get(active_sid.as_str()) {
+        Some(sess) => {
+            if sess.scope != active_scope
+                || sess.workdir != workdir
+                || sess.turn_seq != p.active_turn_seq
+                || sess.excluded != p.active_excluded
+            {
+                return Err(RsvuError::Storage {
+                    category: "invalid_cursor",
+                    detail: "active cursor state disagrees with sessions entry".to_owned(),
+                });
+            }
+        }
+        None => {
+            if !(active_sid.as_str() == "codex-default"
+                && p.active_turn_seq == 0
+                && !p.active_excluded
+                && workdir.is_none())
+            {
+                return Err(RsvuError::Storage {
+                    category: "invalid_cursor",
+                    detail: "active session missing from sessions map".to_owned(),
+                });
+            }
+        }
+    }
+
     Ok(ActiveStreamState {
-        session_id: SessionId::parse(&p.active_session_id)?,
-        scope: ResolvedScope {
-            repo_id: RepoId::parse(&p.active_repo_id)?,
-            worktree_id: WorktreeId::parse(&p.active_worktree_id)?,
-            subpath: p.active_subpath,
-            is_git: p.active_is_git,
-        },
+        session_id: active_sid,
+        scope: active_scope,
         workdir,
         turn_seq: p.active_turn_seq,
         excluded: p.active_excluded,

@@ -10,9 +10,10 @@ use rsvu_storage::{
 };
 
 use crate::codex_stage::EventDelta;
+use crate::codex_state::ActiveStreamState;
 
 pub(crate) const CODEX_HOST: &str = "codex";
-pub(crate) const CODEX_PARSER_VERSION: u32 = 4;
+pub(crate) const CODEX_PARSER_VERSION: u32 = 5;
 pub(crate) const RECONCILING_FINGERPRINT: &str = "__reconciling__";
 
 pub(crate) struct FlushOutcome {
@@ -26,6 +27,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
     source_id: &SourceId,
     file_identity: &str,
     events: &[EventDelta],
+    committed_state: &mut ActiveStreamState,
     now_unix: i64,
     reconcile_full_source: bool,
     intermediate_reconciling_cursor: bool,
@@ -44,6 +46,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
     let mut actions = Vec::new();
     let mut action_exits = Vec::new();
 
+    let mut candidate_state = committed_state.clone();
     for ev in events {
         if let Some(s) = &ev.session {
             sessions.push(s.clone());
@@ -64,11 +67,13 @@ pub(crate) fn flush_events_with_nomem_shrink(
                 action_exits.push(upd.clone());
             }
         }
+        if let Some(sd) = &ev.state_delta {
+            candidate_state.apply_state_delta(sd);
+        }
     }
 
-    let mut snap = last.state_after.clone();
+    let snap = candidate_state.snapshot(intermediate_reconciling_cursor);
     let cursor = if intermediate_reconciling_cursor {
-        snap.reconciling = true;
         build_cursor(file_identity, 0, RECONCILING_FINGERPRINT.to_owned(), &snap)?
     } else if let Some((eof_off, eof_hash)) = eof_override {
         build_cursor(file_identity, eof_off, eof_hash.to_owned(), &snap)?
@@ -109,10 +114,13 @@ pub(crate) fn flush_events_with_nomem_shrink(
     };
 
     match res {
-        Ok(report) => Ok(FlushOutcome {
-            report,
-            needs_final_purge: intermediate_reconciling_cursor,
-        }),
+        Ok(report) => {
+            *committed_state = candidate_state;
+            Ok(FlushOutcome {
+                report,
+                needs_final_purge: intermediate_reconciling_cursor,
+            })
+        }
         Err(RsvuError::SqliteNoMem { .. }) => {
             let _ = release_reclaimable_memory(4 * 1024 * 1024);
             if events.len() > 1 {
@@ -123,6 +131,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                     source_id,
                     file_identity,
                     &events[..mid],
+                    committed_state,
                     now_unix,
                     false,
                     sub_intermediate,
@@ -134,6 +143,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                     source_id,
                     file_identity,
                     &events[mid..],
+                    committed_state,
                     now_unix,
                     false,
                     sub_intermediate,
@@ -164,6 +174,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                     },
                 )
             })?;
+            *committed_state = candidate_state;
             Ok(FlushOutcome {
                 report,
                 needs_final_purge: intermediate_reconciling_cursor,

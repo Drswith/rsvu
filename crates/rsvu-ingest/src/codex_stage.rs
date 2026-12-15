@@ -5,16 +5,15 @@ use std::path::{Path, PathBuf};
 use rsvu_core::{
     ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, TurnSeq, resolve_scope,
 };
-use rsvu_storage::{
-    ActionExitUpdate, PersistedIngestState, StagedAction, StagedMessage, StagedSession,
-};
+use rsvu_storage::{ActionExitUpdate, StagedAction, StagedMessage, StagedSession};
 
 use crate::codex_parser::{
     ParsedCodexEvent, build_compact_summary, extract_action_details, hash_message_fields,
     remap_cwd_path,
 };
 use crate::codex_state::{
-    ActiveStreamState, is_excluded_call_id, record_excluded_call_id, record_excluded_inline_action,
+    ActiveStreamState, EventStateDelta, is_excluded_call_id, record_excluded_call_id,
+    record_excluded_inline_action,
 };
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
@@ -23,7 +22,7 @@ pub(crate) struct EventDelta {
     pub message: Option<StagedMessage>,
     pub action: Option<StagedAction>,
     pub action_exit: Option<ActionExitUpdate>,
-    pub state_after: PersistedIngestState,
+    pub state_delta: Option<EventStateDelta>,
     pub end_offset: u64,
     pub end_hash_hex: String,
 }
@@ -51,7 +50,7 @@ pub(crate) fn apply_parsed_event(
         message: None,
         action: None,
         action_exit: None,
-        state_after: state.snapshot(false),
+        state_delta: None,
         end_offset,
         end_hash_hex,
     };
@@ -65,7 +64,7 @@ pub(crate) fn apply_parsed_event(
             let new_sid = SessionId::parse(&session_id)?;
             let (_switched, was_known) = state.switch_to_session(new_sid, ctx.default_scope);
             if was_known && state.excluded {
-                delta.state_after = state.snapshot(false);
+                set_state_delta(&mut delta, state, None);
                 return Ok(delta);
             }
 
@@ -81,7 +80,7 @@ pub(crate) fn apply_parsed_event(
                         state.excluded = true;
                         state.workdir = None;
                         state.save_active_session();
-                        delta.state_after = state.snapshot(false);
+                        set_state_delta(&mut delta, state, None);
                         return Ok(delta);
                     }
                     match resolve_scope(&mapped) {
@@ -94,7 +93,7 @@ pub(crate) fn apply_parsed_event(
                             state.excluded = true;
                             state.workdir = None;
                             state.save_active_session();
-                            delta.state_after = state.snapshot(false);
+                            set_state_delta(&mut delta, state, None);
                             return Ok(delta);
                         }
                     }
@@ -116,6 +115,7 @@ pub(crate) fn apply_parsed_event(
                 subpath: state.scope.subpath.clone(),
                 timestamp,
             });
+            set_state_delta(&mut delta, state, None);
         }
         ParsedCodexEvent::Message {
             session_id,
@@ -130,8 +130,8 @@ pub(crate) fn apply_parsed_event(
             let Some(guard) =
                 apply_session_and_cwd(session_id.as_deref(), cwd.as_deref(), ctx, state)?
             else {
-                record_excluded_inline_action(state, inline_action.as_ref());
-                delta.state_after = state.snapshot(false);
+                let added = record_excluded_inline_action(state, inline_action.as_ref());
+                set_state_delta(&mut delta, state, added);
                 return Ok(delta);
             };
             let sid = state.session_id.clone();
@@ -142,8 +142,8 @@ pub(crate) fn apply_parsed_event(
                 .contains_excluded_path_reference_with_base(&content, active_base)
                 .is_some()
             {
-                record_excluded_inline_action(state, inline_action.as_ref());
-                delta.state_after = state.snapshot(false);
+                let added = record_excluded_inline_action(state, inline_action.as_ref());
+                set_state_delta(&mut delta, state, added);
                 return Ok(delta);
             }
             if let Some(act) = &inline_action
@@ -154,8 +154,8 @@ pub(crate) fn apply_parsed_event(
                     act.command.as_deref(),
                 )
             {
-                record_excluded_inline_action(state, inline_action.as_ref());
-                delta.state_after = state.snapshot(false);
+                let added = record_excluded_inline_action(state, inline_action.as_ref());
+                set_state_delta(&mut delta, state, added);
                 return Ok(delta);
             }
 
@@ -214,6 +214,7 @@ pub(crate) fn apply_parsed_event(
                 redacted_content,
                 summary,
             });
+            set_state_delta(&mut delta, state, None);
         }
         ParsedCodexEvent::FunctionCall {
             session_id,
@@ -226,8 +227,8 @@ pub(crate) fn apply_parsed_event(
             let Some(guard) =
                 apply_session_and_cwd(session_id.as_deref(), cwd.as_deref(), ctx, state)?
             else {
-                record_excluded_call_id(state, &call_id);
-                delta.state_after = state.snapshot(false);
+                let added = record_excluded_call_id(state, &call_id);
+                set_state_delta(&mut delta, state, added);
                 return Ok(delta);
             };
             let base = guard.workdir.as_deref();
@@ -236,14 +237,14 @@ pub(crate) fn apply_parsed_event(
                 .contains_excluded_path_reference_with_base(&arguments, base)
                 .is_some()
             {
-                record_excluded_call_id(state, &call_id);
-                delta.state_after = state.snapshot(false);
+                let added = record_excluded_call_id(state, &call_id);
+                set_state_delta(&mut delta, state, added);
                 return Ok(delta);
             }
             let (kind, rel_path, cmd_raw) = extract_action_details(&name, &arguments);
             if is_action_excluded(ctx.exclusion, base, rel_path.as_deref(), cmd_raw.as_deref()) {
-                record_excluded_call_id(state, &call_id);
-                delta.state_after = state.snapshot(false);
+                let added = record_excluded_call_id(state, &call_id);
+                set_state_delta(&mut delta, state, added);
                 return Ok(delta);
             }
             if state.turn_seq == 0 {
@@ -265,6 +266,7 @@ pub(crate) fn apply_parsed_event(
                 evidence_offset: ByteOffset::new(line_offset),
                 created_at: timestamp.unwrap_or(ctx.now_unix),
             });
+            set_state_delta(&mut delta, state, None);
         }
         ParsedCodexEvent::FunctionCallOutput {
             session_id,
@@ -278,7 +280,7 @@ pub(crate) fn apply_parsed_event(
             let Some(guard) =
                 apply_session_and_cwd(session_id.as_deref(), cwd.as_deref(), ctx, state)?
             else {
-                delta.state_after = state.snapshot(false);
+                set_state_delta(&mut delta, state, None);
                 return Ok(delta);
             };
             if is_excluded_call_id(state, &call_id)
@@ -287,7 +289,7 @@ pub(crate) fn apply_parsed_event(
                     .contains_excluded_path_reference_with_base(&output, guard.workdir.as_deref())
                     .is_some()
             {
-                delta.state_after = state.snapshot(false);
+                set_state_delta(&mut delta, state, None);
                 return Ok(delta);
             }
             if state.turn_seq == 0 {
@@ -323,12 +325,24 @@ pub(crate) fn apply_parsed_event(
                 redacted_content,
                 summary,
             });
+            set_state_delta(&mut delta, state, None);
         }
         ParsedCodexEvent::Ignored => {}
     }
 
-    delta.state_after = state.snapshot(false);
     Ok(delta)
+}
+
+fn set_state_delta(
+    delta: &mut EventDelta,
+    state: &ActiveStreamState,
+    added_excluded_call_key: Option<String>,
+) {
+    delta.state_delta = Some(EventStateDelta {
+        active_session_id: state.session_id.clone(),
+        active_context: state.active_context(),
+        added_excluded_call_key,
+    });
 }
 
 struct EventScopeGuard {
@@ -342,10 +356,9 @@ fn apply_session_and_cwd(
     ctx: &StageContext<'_>,
     state: &mut ActiveStreamState,
 ) -> Result<Option<EventScopeGuard>, RsvuError> {
-    let (switched_session, was_known) = match session_id {
-        Some(s) => state.switch_to_session(SessionId::parse(s)?, ctx.default_scope),
-        None => (false, true),
-    };
+    if let Some(s) = session_id {
+        let _ = state.switch_to_session(SessionId::parse(s)?, ctx.default_scope);
+    }
 
     // Protect both active excluded sessions and re-entered excluded sessions regardless of inline `cwd`.
     if state.excluded {
@@ -361,19 +374,15 @@ fn apply_session_and_cwd(
                     ExclusionDecision::Excluded { .. }
                 )
             {
-                if switched_session && !was_known {
-                    state.excluded = true;
-                    state.workdir = None;
-                    state.save_active_session();
-                }
+                state.excluded = true;
+                state.workdir = None;
+                state.save_active_session();
                 return Ok(None);
             }
             let Ok(resolved) = resolve_scope(&mapped) else {
-                if switched_session && !was_known {
-                    state.excluded = true;
-                    state.workdir = None;
-                    state.save_active_session();
-                }
+                state.excluded = true;
+                state.workdir = None;
+                state.save_active_session();
                 return Ok(None);
             };
             state.excluded = false;
