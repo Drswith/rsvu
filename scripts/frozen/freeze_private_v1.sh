@@ -68,30 +68,32 @@ if [ ! -d "$PARENT_DIR" ]; then
   mkdir -p "$PARENT_DIR"
 fi
 
-# Atomically claim PRIVATE_ROOT via mkdir (fails if raced or already exists)
-if ! mkdir -m 0700 "$PRIVATE_ROOT" 2>/dev/null; then
-  echo "ERROR: Could not exclusively create target directory (already exists or permission denied): $PRIVATE_ROOT" >&2
+# Fail fast if target already exists (non-destructive; final publish uses atomic RENAME_EXCL)
+if [ -e "$PRIVATE_ROOT" ] || [ -L "$PRIVATE_ROOT" ]; then
+  echo "ERROR: Target already exists (refusing overwrite): $PRIVATE_ROOT" >&2
   exit 1
 fi
 
+STAGE_DIR="$(mktemp -d "$PARENT_DIR/.rsvu-private-stage.XXXXXX")"
+chmod 0700 "$STAGE_DIR"
+STAGE_IDENTITY="$(python3 -c 'import os, sys; st = os.lstat(sys.argv[1]); print(f"{st.st_dev}:{st.st_ino}")' "$STAGE_DIR")"
+
 PUBLISHED=0
-STAGE_DIR=""
 cleanup() {
-  if [ -n "${STAGE_DIR:-}" ] && [ -e "$STAGE_DIR" ]; then
-    find "$STAGE_DIR" -type d -exec chmod u+rwx {} + 2>/dev/null || true
-    find "$STAGE_DIR" -type f -exec chmod u+rw {} + 2>/dev/null || true
-    rm -rf "$STAGE_DIR"
-  fi
-  if [ "$PUBLISHED" -eq 0 ] && [ -d "$PRIVATE_ROOT" ]; then
-    find "$PRIVATE_ROOT" -type d -exec chmod u+rwx {} + 2>/dev/null || true
-    find "$PRIVATE_ROOT" -type f -exec chmod u+rw {} + 2>/dev/null || true
-    rmdir "$PRIVATE_ROOT" 2>/dev/null || rm -rf "$PRIVATE_ROOT"
+  if [ "$PUBLISHED" -eq 0 ] && [ -n "${STAGE_DIR:-}" ] && { [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; }; then
+    CUR_IDENTITY="$(python3 -c 'import os, sys
+try:
+    st = os.lstat(sys.argv[1])
+    print(f"{st.st_dev}:{st.st_ino}")
+except OSError:
+    pass' "$STAGE_DIR")"
+    if [ -n "$CUR_IDENTITY" ] && [ "$CUR_IDENTITY" = "$STAGE_IDENTITY" ]; then
+      find "$STAGE_DIR" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+      rm -rf "$STAGE_DIR"
+    fi
   fi
 }
 trap cleanup EXIT
-
-STAGE_DIR="$(mktemp -d "$PARENT_DIR/.rsvu-private-stage.XXXXXX")"
-chmod 0700 "$STAGE_DIR"
 
 # 2. Pre/post full enumeration + identity/size/mtime check for DEJA_SRC and its sidecars
 DEJA_PARENT="$(dirname "$DEJA_SRC")"
@@ -215,20 +217,44 @@ HOST_PATH_PATTERNS = [
     (re.compile(r"/Users/[A-Za-z0-9._-]+"), "/workspace/redacted_home"),
     (re.compile(r"/home/[A-Za-z0-9._-]+"), "/workspace/redacted_home"),
 ]
-SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:^|[_-])(password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|auth[_-]?header|cookie|credential|bearer)$"
+SENSITIVE_CAMEL_RE_1 = re.compile(r"([a-z0-9])([A-Z])")
+SENSITIVE_CAMEL_RE_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+INLINE_KV_SECRET_RE = re.compile(
+    r'(?i)("?(?:password|passwd|passphrase|secret|api_?key|access_?key|access_?token|refresh_?token|client_?secret|private_?key|auth_?header|authorization)"?\s*[:=]\s*")(?!\[REDACTED)([^"\r\n\\]{1,256})(")'
 )
 REDACTED_PLACEHOLDER_RE = re.compile(r"^\[REDACTED(?:_[A-Z0-9]+)*\]$")
-POST_SECRET_CHECK = [
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"gh[pousr]_[A-Za-z0-9_]{16,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
-    re.compile(r"(?i)Bearer\s+(?!\[REDACTED_BEARER\])[A-Za-z0-9._-]{16,}"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"/Users/[A-Za-z0-9._-]+"),
-    re.compile(r"/home/[A-Za-z0-9._-]+"),
-]
+
+SINGLE_SENSITIVE_WORDS = {
+    "password", "passwd", "passphrase", "secret", "secrets",
+    "apikey", "cookie", "cookies", "credential", "credentials",
+    "bearer", "authorization",
+}
+PAIR_SENSITIVE_WORDS = {
+    ("api", "key"), ("api", "keys"),
+    ("access", "key"), ("access", "keys"),
+    ("private", "key"), ("private", "keys"),
+    ("secret", "key"), ("secret", "keys"),
+    ("signing", "key"), ("encryption", "key"),
+    ("auth", "key"), ("auth", "header"), ("auth", "token"),
+    ("client", "secret"),
+}
+
+def split_normalized_key(key: str) -> list[str]:
+    step1 = SENSITIVE_CAMEL_RE_2.sub(r"\1_\2", key)
+    step2 = SENSITIVE_CAMEL_RE_1.sub(r"\1_\2", step1)
+    return [tok for tok in re.split(r"[^A-Za-z0-9]+", step2.lower()) if tok]
+
+def is_sensitive_key(key: str) -> bool:
+    parts = split_normalized_key(key)
+    if not parts:
+        return False
+    if any(p in SINGLE_SENSITIVE_WORDS for p in parts):
+        return True
+    if any((parts[i], parts[i + 1]) in PAIR_SENSITIVE_WORDS for i in range(len(parts) - 1)):
+        return True
+    if parts[-1] == "token":
+        return True
+    return False
 
 def is_excluded(p: Path) -> bool:
     parts = {part.lower() for part in p.parts}
@@ -238,15 +264,22 @@ def sanitize_str(s: str, counts: dict[str, int]) -> str:
     for pat, repl in SECRET_PATTERNS:
         s, n = pat.subn(repl, s)
         counts["secrets"] += n
+    s, n_kv = INLINE_KV_SECRET_RE.subn(r"\1[REDACTED_FIELD]\3", s)
+    counts["fields"] += n_kv
     for pat, repl in HOST_PATH_PATTERNS:
         s, n = pat.subn(repl, s)
         counts["paths"] += n
     return s
 
 def redact_sensitive_value(val: object, counts: dict[str, int]) -> object:
+    if val is None:
+        return None
     if isinstance(val, str):
         if val == "" or REDACTED_PLACEHOLDER_RE.fullmatch(val):
             return val
+        counts["fields"] += 1
+        return "[REDACTED_FIELD]"
+    if isinstance(val, (bool, int, float)):
         counts["fields"] += 1
         return "[REDACTED_FIELD]"
     if isinstance(val, list):
@@ -256,66 +289,113 @@ def redact_sensitive_value(val: object, counts: dict[str, int]) -> object:
             (sanitize_str(k, counts) if isinstance(k, str) else k): redact_sensitive_value(v, counts)
             for k, v in val.items()
         }
-    return val
+    counts["fields"] += 1
+    return "[REDACTED_FIELD]"
 
-def sanitize_obj(obj: object, counts: dict[str, int]) -> object:
+def sanitize_obj(obj: object, counts: dict[str, int], json_depth: int = 0) -> object:
     if isinstance(obj, str):
+        stripped = obj.strip()
+        if (
+            json_depth < 6
+            and len(stripped) >= 2
+            and ((stripped[0] == "{" and stripped[-1] == "}") or (stripped[0] == "[" and stripped[-1] == "]"))
+        ):
+            try:
+                parsed = json.loads(obj)
+                if isinstance(parsed, (dict, list)):
+                    return json.dumps(
+                        sanitize_obj(parsed, counts, json_depth + 1),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+            except json.JSONDecodeError:
+                pass
         return sanitize_str(obj, counts)
     if isinstance(obj, list):
-        return [sanitize_obj(v, counts) for v in obj]
+        return [sanitize_obj(v, counts, json_depth) for v in obj]
     if isinstance(obj, dict):
         out: dict[object, object] = {}
         for k, v in obj.items():
             clean_k = sanitize_str(k, counts) if isinstance(k, str) else k
-            if isinstance(k, str) and SENSITIVE_KEY_RE.search(k):
+            if isinstance(k, str) and is_sensitive_key(k):
                 out[clean_k] = redact_sensitive_value(v, counts)
             else:
-                out[clean_k] = sanitize_obj(v, counts)
-        for sub_field in ("arguments", "input", "output"):
-            if isinstance(out.get(sub_field), str):
-                try:
-                    parsed_sub = json.loads(out[sub_field])
-                    if isinstance(parsed_sub, (dict, list)):
-                        out[sub_field] = json.dumps(
-                            sanitize_obj(parsed_sub, counts), ensure_ascii=False, separators=(",", ":")
-                        )
-                except json.JSONDecodeError:
-                    pass
+                out[clean_k] = sanitize_obj(v, counts, json_depth)
         return out
     return obj
 
-def verify_field_policy(obj: object) -> None:
+AUDIT_KEY_NORM_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^A-Za-z0-9]+")
+AUDIT_SENSITIVE_KEY_EXPR = re.compile(
+    r"^(?:.*_)?(?:password|passwd|passphrase|secrets?|apikey|cookies?|credentials?|bearer|authorization)(?:_.*)?$"
+    r"|^(?:.*_)?(?:api|access|private|secret|signing|encryption|auth)_keys?$"
+    r"|^(?:.*_)?auth_(?:header|token)$"
+    r"|^(?:.*_)?client_secret$"
+    r"|^(?:.*_)?token$"
+)
+AUDIT_REDACTED_RE = re.compile(r"^\[REDACTED(?:_[A-Z0-9]+)*\]$")
+AUDIT_TEXT_CHECK = [
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9_]{16,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
+    re.compile(r"(?i)Bearer\s+(?!\[REDACTED_BEARER\])[A-Za-z0-9._-]{16,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"/Users/[A-Za-z0-9._-]+"),
+    re.compile(r"/home/[A-Za-z0-9._-]+"),
+    re.compile(
+        r'(?i)"?(?:password|passwd|passphrase|secret|api_?key|access_?key|access_?token|refresh_?token|client_?secret|private_?key|auth_?header|authorization)"?\s*[:=]\s*"(?!\[REDACTED)[^"\r\n\\]{1,256}"'
+    ),
+]
+
+def _audit_is_sensitive_key(k: str) -> bool:
+    norm = "_".join(tok for tok in AUDIT_KEY_NORM_RE.split(k) if tok).lower()
+    return bool(norm and AUDIT_SENSITIVE_KEY_EXPR.fullmatch(norm))
+
+def _audit_sensitive_value(val: object) -> None:
+    if val is None or val == "":
+        return
+    if isinstance(val, list):
+        for item in val:
+            _audit_sensitive_value(item)
+        return
+    if isinstance(val, dict):
+        for v in val.values():
+            _audit_sensitive_value(v)
+        return
+    if not isinstance(val, str) or not AUDIT_REDACTED_RE.fullmatch(val):
+        raise SystemExit(
+            f"ERROR: Independent post-redaction audit failed (unredacted scalar type={type(val).__name__})"
+        )
+
+def _audit_obj(obj: object, depth: int = 0) -> None:
+    if isinstance(obj, str):
+        s = obj.strip()
+        if depth < 6 and len(s) >= 2 and ((s[0] == "{" and s[-1] == "}") or (s[0] == "[" and s[-1] == "]")):
+            try:
+                parsed = json.loads(obj)
+                if isinstance(parsed, (dict, list)):
+                    _audit_obj(parsed, depth + 1)
+            except json.JSONDecodeError:
+                pass
+        return
     if isinstance(obj, list):
         for item in obj:
-            verify_field_policy(item)
-    elif isinstance(obj, dict):
+            _audit_obj(item, depth)
+        return
+    if isinstance(obj, dict):
         for k, v in obj.items():
-            if isinstance(k, str) and SENSITIVE_KEY_RE.search(k):
-                if isinstance(v, str) and v != "" and not REDACTED_PLACEHOLDER_RE.fullmatch(v):
-                    raise SystemExit("ERROR: Post-sanitization field policy violation")
-                if isinstance(v, (list, dict)):
-                    verify_sensitive_leaves(v)
+            if isinstance(k, str) and _audit_is_sensitive_key(k):
+                _audit_sensitive_value(v)
             else:
-                verify_field_policy(v)
-        for sub_field in ("arguments", "input", "output"):
-            if isinstance(obj.get(sub_field), str):
-                try:
-                    parsed = json.loads(obj[sub_field])
-                    if isinstance(parsed, (dict, list)):
-                        verify_field_policy(parsed)
-                except json.JSONDecodeError:
-                    pass
+                _audit_obj(v, depth)
 
-def verify_sensitive_leaves(val: object) -> None:
-    if isinstance(val, str):
-        if val != "" and not REDACTED_PLACEHOLDER_RE.fullmatch(val):
-            raise SystemExit("ERROR: Post-sanitization nested sensitive field violation")
-    elif isinstance(val, list):
-        for x in val:
-            verify_sensitive_leaves(x)
-    elif isinstance(val, dict):
-        for x in val.values():
-            verify_sensitive_leaves(x)
+def independent_post_redaction_audit(sanitized_lines: list[bytes]) -> None:
+    joined = b"".join(sanitized_lines).decode("utf-8")
+    for pat_idx, pat in enumerate(AUDIT_TEXT_CHECK):
+        if pat.search(joined) is not None:
+            raise SystemExit(f"ERROR: Independent post-redaction text audit failed (rule_index={pat_idx})")
+    for raw in sanitized_lines:
+        _audit_obj(json.loads(raw.decode("utf-8")))
 
 VALID_RESPONSE_TYPES = {
     "message",
@@ -330,10 +410,39 @@ VALID_RESPONSE_TYPES = {
 def _nonempty_str(v: object) -> bool:
     return isinstance(v, str) and bool(v)
 
+def _valid_content_block(c: object) -> bool:
+    if not isinstance(c, dict):
+        return False
+    btype = c.get("type")
+    if not _nonempty_str(btype):
+        return False
+    if btype in ("input_text", "output_text", "text", "summary_text"):
+        return isinstance(c.get("text"), str)
+    if btype in ("input_image", "image_url"):
+        img = c.get("image_url")
+        return _nonempty_str(img) or (isinstance(img, dict) and _nonempty_str(img.get("url")))
+    if btype == "refusal":
+        return isinstance(c.get("refusal"), str)
+    if btype == "encrypted_content":
+        return _nonempty_str(c.get("encrypted_content"))
+    return False
+
+def _block_has_meaningful_body(c: dict[object, object]) -> bool:
+    btype = c.get("type")
+    if btype in ("input_text", "output_text", "text", "summary_text"):
+        return isinstance(c.get("text"), str) and len(c["text"].strip()) > 0
+    if btype in ("input_image", "image_url"):
+        return True
+    if btype == "refusal":
+        return isinstance(c.get("refusal"), str) and len(c["refusal"].strip()) > 0
+    if btype == "encrypted_content":
+        return _nonempty_str(c.get("encrypted_content"))
+    return False
+
 def _valid_output_field(out: object) -> bool:
     if isinstance(out, str):
         return True
-    return isinstance(out, list) and all(isinstance(c, dict) for c in out)
+    return isinstance(out, list) and bool(out) and all(_valid_content_block(c) for c in out)
 
 def is_valid_response_payload(pl: object) -> bool:
     if not isinstance(pl, dict):
@@ -346,13 +455,9 @@ def is_valid_response_payload(pl: object) -> bool:
             return False
         if not isinstance(content, list) or not content:
             return False
-        if not all(isinstance(c, dict) for c in content):
+        if not all(_valid_content_block(c) for c in content):
             return False
-        return any(
-            (isinstance(c.get("text"), str) and len(c["text"].strip()) > 0)
-            or _nonempty_str(c.get("image_url"))
-            for c in content
-        )
+        return any(_block_has_meaningful_body(c) for c in content)
     if ptype == "function_call":
         return (
             _nonempty_str(pl.get("name"))
@@ -376,17 +481,21 @@ def is_valid_response_payload(pl: object) -> bool:
             and _valid_output_field(pl.get("output"))
         )
     if ptype == "reasoning":
-        return (
-            isinstance(pl.get("summary"), list)
-            or isinstance(pl.get("encrypted_content"), str)
-            or isinstance(pl.get("content"), list)
-        )
+        summary = pl.get("summary")
+        content = pl.get("content")
+        enc = pl.get("encrypted_content")
+        if summary is not None and (not isinstance(summary, list) or not all(_valid_content_block(c) for c in summary)):
+            return False
+        if content is not None and (not isinstance(content, list) or not all(_valid_content_block(c) for c in content)):
+            return False
+        if enc is not None and not isinstance(enc, str):
+            return False
+        return bool(summary) or bool(content) or _nonempty_str(enc)
     if ptype == "agent_message":
         content = pl.get("content")
-        return bool(content) and (
-            isinstance(content, str)
-            or (isinstance(content, list) and all(isinstance(c, dict) for c in content))
-        )
+        if isinstance(content, str):
+            return len(content.strip()) > 0
+        return isinstance(content, list) and bool(content) and all(_valid_content_block(c) for c in content)
     return False
 
 def validate_and_sanitize(path: Path) -> tuple[list[bytes], dict[str, int]] | None:
@@ -455,13 +564,8 @@ def validate_and_sanitize(path: Path) -> tuple[list[bytes], dict[str, int]] | No
     if not has_meta or valid_msgs == 0:
         return None
 
-    # Independent post-sanitization verification (both regex patterns and semantic field policy)
-    joined = b"".join(sanitized_lines).decode("utf-8")
-    for pat_idx, pat in enumerate(POST_SECRET_CHECK):
-        if pat.search(joined) is not None:
-            raise SystemExit(f"ERROR: Post-sanitization leak check failed (rule_index={pat_idx})")
-    for enc in sanitized_lines:
-        verify_field_policy(json.loads(enc.decode("utf-8")))
+    # Independent post-sanitization verification (completely decoupled from sanitization regexes/helpers)
+    independent_post_redaction_audit(sanitized_lines)
 
     counts["orig_bytes"] = len(raw_bytes)
     counts["valid_messages"] = valid_msgs
@@ -487,29 +591,49 @@ in_band = sorted([c for c in all_files if min_long_bytes <= c[0] <= max_long_byt
 others = sorted([c for c in all_files if c[0] < min_long_bytes or c[0] > max_long_bytes], reverse=True)
 ordered = in_band + others
 
-picked_meta: list[dict[str, object]] = []
-has_long = False
-total_secrets = 0
-total_paths = 0
-total_fields = 0
+long_candidates: list[tuple[bytes, dict[str, int]]] = []
+other_candidates: list[tuple[bytes, dict[str, int]]] = []
+saw_any_valid = False
 
 for _, p in ordered:
-    if len(picked_meta) >= 3:
+    if len(long_candidates) >= 3:
         break
     res = validate_and_sanitize(p)
     if res is None:
         continue
+    saw_any_valid = True
     sanitized_lines, counts = res
-    idx = len(picked_meta) + 1
-    out_file = dst_root / f"session_{idx:02d}.jsonl"
     payload_bytes = b"".join(sanitized_lines)
+    published_bytes = len(payload_bytes)
+    is_long = (
+        min_long_bytes <= published_bytes <= max_long_bytes
+        and counts["valid_response_item_bytes"] >= min_long_bytes
+    )
+    if is_long:
+        long_candidates.append((payload_bytes, counts))
+    elif len(other_candidates) < 2:
+        other_candidates.append((payload_bytes, counts))
+
+if not saw_any_valid:
+    raise SystemExit("ERROR: No valid UTF-8 Codex JSONL sessions passed structural validation")
+if not long_candidates:
+    raise SystemExit(
+        f"ERROR: No valid published long Codex session in [{min_long_bytes}, {max_long_bytes}] bytes"
+    )
+
+selected = (long_candidates + other_candidates)[:3]
+picked_meta: list[dict[str, object]] = []
+total_secrets = 0
+total_paths = 0
+total_fields = 0
+
+for idx, (payload_bytes, counts) in enumerate(selected, start=1):
+    out_file = dst_root / f"session_{idx:02d}.jsonl"
     out_file.write_bytes(payload_bytes)
     published_bytes = out_file.stat().st_size
     total_secrets += counts["secrets"]
     total_paths += counts["paths"]
     total_fields += counts["fields"]
-    if min_long_bytes <= published_bytes <= max_long_bytes and counts["valid_response_item_bytes"] >= min_long_bytes:
-        has_long = True
     picked_meta.append({
         "rel_path": f"real_codex_sessions/session_{idx:02d}.jsonl",
         "orig_bytes": counts["orig_bytes"],
@@ -519,13 +643,6 @@ for _, p in ordered:
         "published_bytes": published_bytes,
         "sanitized": True,
     })
-
-if not picked_meta:
-    raise SystemExit("ERROR: No valid UTF-8 Codex JSONL sessions passed structural validation")
-if not has_long:
-    raise SystemExit(
-        f"ERROR: No valid published long Codex session in [{min_long_bytes}, {max_long_bytes}] bytes"
-    )
 
 meta_out.write_text(json.dumps({
     "sessions": picked_meta,
@@ -634,26 +751,32 @@ if len(sum_files) != len(entries) + 1:
 print(f"Private snapshot manifest ready: files={len(entries)}, tree_root_sha256={manifest['tree_root_sha256']}")
 PY
 
-# 6. Verify checksums & publish into exclusively claimed PRIVATE_ROOT, then lock 0500/0400
+# 6. Verify checksums, lock 0500/0400 inside staging dir, then atomically publish via RENAME_EXCL
 (cd "$STAGE_DIR" && LC_ALL=C shasum -a 256 -c SHA256SUMS >/dev/null)
-python3 - "$STAGE_DIR" "$PRIVATE_ROOT" <<'PY'
-import os, shutil, sys
-from pathlib import Path
 
-stage = Path(sys.argv[1])
-target = Path(sys.argv[2])
-for item in stage.iterdir():
-    shutil.move(str(item), str(target / item.name))
-stage.rmdir()
-PY
-STAGE_DIR=""
-
-chmod -R go-rwx "$PRIVATE_ROOT"
-find "$PRIVATE_ROOT" -type f -exec chmod 0400 {} +
-if [ -f "$PRIVATE_ROOT/workspaces/materialize_git_skeleton.sh" ]; then
-  chmod 0500 "$PRIVATE_ROOT/workspaces/materialize_git_skeleton.sh"
+chmod -R go-rwx "$STAGE_DIR"
+find "$STAGE_DIR" -type f -exec chmod 0400 {} +
+if [ -f "$STAGE_DIR/workspaces/materialize_git_skeleton.sh" ]; then
+  chmod 0500 "$STAGE_DIR/workspaces/materialize_git_skeleton.sh"
 fi
-find "$PRIVATE_ROOT" -type d -exec chmod 0500 {} +
+find "$STAGE_DIR" -type d -exec chmod 0500 {} +
+
+python3 - "$STAGE_DIR" "$PRIVATE_ROOT" <<'PY'
+import ctypes, errno, os, sys
+
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+renamex_np = libc.renamex_np
+renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+renamex_np.restype = ctypes.c_int
+RENAME_EXCL = 0x00000004
+
+rc = renamex_np(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), RENAME_EXCL)
+if rc != 0:
+    err = ctypes.get_errno()
+    raise SystemExit(f"ERROR: Atomic exclusive publish (RENAME_EXCL) failed for {sys.argv[2]}: {os.strerror(err)} ({err})")
+PY
+
 PUBLISHED=1
+STAGE_DIR=""
 
 echo "Frozen private snapshot published (0500/0400): $PRIVATE_ROOT"

@@ -13,6 +13,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2738,23 +2740,78 @@ def parse_args() -> argparse.Namespace:
 def is_recognized_frozen_corpus(target: Path, verifier_script: Path) -> bool:
     import subprocess
 
+    try:
+        root_st = os.lstat(target)
+    except OSError:
+        return False
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        return False
+
     manifest_file = target / "manifest.sha256.json"
     sums_file = target / "SHA256SUMS"
-    if not manifest_file.is_file() or not sums_file.is_file():
+    try:
+        m_st = os.lstat(manifest_file)
+        s_st = os.lstat(sums_file)
+    except OSError:
         return False
-    # Refuse any symlink anywhere inside target before replacement
-    for p in target.rglob("*"):
-        if p.is_symlink():
-            return False
+    if not (stat.S_ISREG(m_st.st_mode) and stat.S_ISREG(s_st.st_mode)):
+        return False
+
+    walk_failed = False
+
+    def _on_walk_error(_exc: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(
+            target, topdown=True, onerror=_on_walk_error, followlinks=False
+        ):
+            if walk_failed:
+                return False
+            dpath = Path(dirpath)
+            for dname in dirnames:
+                try:
+                    st_d = os.lstat(dpath / dname)
+                except OSError:
+                    return False
+                if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                    return False
+            for fname in filenames:
+                try:
+                    st_f = os.lstat(dpath / fname)
+                except OSError:
+                    return False
+                if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+                    return False
+                if st_f.st_nlink != 1:
+                    return False
+    except OSError:
+        return False
+    if walk_failed:
+        return False
+
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    if data.get("corpus_id") != "rsvu-frozen-public-v1":
+    if data.get("manifest_version") != 1 or data.get("corpus_id") != "rsvu-frozen-public-v1":
         return False
-    # Verify complete integrity (hashes, exact file set, zero extra files) before allowing replacement
+    entries = data.get("files")
+    if not isinstance(entries, list) or not entries:
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        rel = entry.get("rel_path")
+        if not isinstance(rel, str) or ".." in Path(rel).parts:
+            return False
+        if not rel.startswith(("oracles/", "sources/", "workspaces/")):
+            return False
+
+    # Pure read-only complete verification (never executes target's materialize_git_skeleton.sh)
     res = subprocess.run(
-        ["python3", str(verifier_script), "--root", str(target)],
+        ["python3", "-B", str(verifier_script), "--root", str(target), "--skip-materialize"],
         capture_output=True,
         text=True,
     )
@@ -2820,7 +2877,7 @@ def main() -> None:
             if not is_recognized_frozen_corpus(out_root, verifier_script):
                 raise SystemExit(
                     f"Refusing --force on unverified/unrecognized directory: {out_root} "
-                    "(must pass full rsvu-frozen-public-v1 integrity check with zero extra files or symlinks)"
+                    "(must pass pure read-only rsvu-frozen-public-v1 integrity check with no symlinks, special files, extra files, or hardlinks)"
                 )
 
         out_root.parent.mkdir(parents=True, exist_ok=True)
@@ -2831,7 +2888,7 @@ def main() -> None:
         try:
             corpus_stats, oracle_summary, tree_root_sha256 = generate_into(stage_root)
             os.chmod(stage_root, 0o755)
-            subprocess.run(["python3", str(verifier_script), "--root", str(stage_root)], check=True)
+            subprocess.run(["python3", "-B", str(verifier_script), "--root", str(stage_root)], check=True)
 
             if out_root.exists():
                 backup_holder = Path(tempfile.mkdtemp(prefix=".rsvu_pub_bak_", dir=out_root.parent))
@@ -2840,13 +2897,6 @@ def main() -> None:
 
             stage_root.rename(out_root)
             swapped = True
-
-            if backup_old is not None and backup_old.exists():
-                for dirpath, _, filenames in os.walk(backup_old):
-                    os.chmod(dirpath, 0o755)
-                    for fn in filenames:
-                        os.chmod(Path(dirpath) / fn, 0o644)
-                shutil.rmtree(backup_holder)
         except Exception:
             if not swapped and backup_old is not None and backup_old.exists() and not out_root.exists():
                 backup_old.rename(out_root)
@@ -2855,6 +2905,18 @@ def main() -> None:
             if stage_root.exists():
                 shutil.rmtree(stage_root, ignore_errors=True)
             raise
+
+        if backup_holder is not None and backup_holder.exists():
+            try:
+                # Only restore write permission on directories (never chmod backed-up file inodes)
+                for dirpath, _, _ in os.walk(backup_holder):
+                    os.chmod(dirpath, 0o700)
+                shutil.rmtree(backup_holder)
+            except OSError as exc:
+                print(
+                    f"WARNING: New corpus published at {out_root}, but backup cleanup failed ({backup_holder}): {exc}",
+                    file=sys.stderr,
+                )
 
     print(f"Generated {out_root}")
     print(f"tree_root_sha256={tree_root_sha256}")
