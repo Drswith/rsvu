@@ -131,16 +131,11 @@ pub(crate) fn parse_codex_line(
                 })?;
             let top_ts = ev.timestamp.as_ref().and_then(parse_timestamp_value);
             let pl = ev.payload.as_ref().and_then(Value::as_object);
-            let session_id = pl
-                .and_then(|m| m.get("session_id").or_else(|| m.get("id")))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("codex-default")
-                .to_owned();
-            let cwd = pl
-                .and_then(|m| m.get("cwd"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let session_id = obj_str(pl, "session_id")
+                .or_else(|| obj_str(pl, "id"))
+                .or_else(|| non_empty_owned(ev.session_id.as_deref()))
+                .unwrap_or_else(|| "codex-default".to_owned());
+            let cwd = obj_str(pl, "cwd").or_else(|| non_empty_owned(ev.cwd.as_deref()));
             let ts = pl
                 .and_then(|m| m.get("timestamp"))
                 .and_then(parse_timestamp_value)
@@ -162,19 +157,10 @@ pub(crate) fn parse_codex_line(
             let Some(pl) = ev.payload.as_ref().and_then(Value::as_object) else {
                 return Ok(ParsedCodexEvent::Ignored);
             };
-            let resolved_session_id =
-                ev.session_id.filter(|s| !s.trim().is_empty()).or_else(|| {
-                    pl.get("session_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                });
-            let resolved_cwd = ev.cwd.filter(|s| !s.trim().is_empty()).or_else(|| {
-                pl.get("cwd")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-            });
+            let resolved_session_id = non_empty_owned(ev.session_id.as_deref())
+                .or_else(|| obj_str(Some(pl), "session_id"));
+            let resolved_cwd =
+                non_empty_owned(ev.cwd.as_deref()).or_else(|| obj_str(Some(pl), "cwd"));
             match pl.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     let role = pl
@@ -271,29 +257,10 @@ pub(crate) fn parse_codex_line(
                     category: "jsonl_parse",
                     detail: format!("malformed turn_context at byte offset {line_offset}"),
                 })?;
+            let top = val.as_object();
             let pl = val.get("payload").and_then(Value::as_object);
-            let session_id = val
-                .get("session_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    pl.and_then(|m| m.get("session_id"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                });
-            let cwd = val
-                .get("cwd")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    pl.and_then(|m| m.get("cwd"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                });
+            let session_id = obj_str(top, "session_id").or_else(|| obj_str(pl, "session_id"));
+            let cwd = obj_str(top, "cwd").or_else(|| obj_str(pl, "cwd"));
             if session_id.is_none() && cwd.is_none() {
                 Ok(ParsedCodexEvent::Ignored)
             } else {
@@ -402,6 +369,14 @@ pub(crate) fn hex_digest(hasher: Sha256) -> String {
         out.push(char::from(LUT[usize::from(b & 0x0f)]));
     }
     out
+}
+
+fn non_empty_owned(opt: Option<&str>) -> Option<String> {
+    opt.filter(|s| !s.trim().is_empty()).map(str::to_owned)
+}
+
+fn obj_str(obj: Option<&serde_json::Map<String, Value>>, key: &str) -> Option<String> {
+    non_empty_owned(obj.and_then(|m| m.get(key)).and_then(Value::as_str))
 }
 
 fn extract_content_text(val: &Value) -> String {

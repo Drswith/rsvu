@@ -8,6 +8,7 @@ use rsvu_storage::{PersistedIngestState, PersistedSessionState};
 
 use crate::codex_batch::CODEX_PARSER_VERSION;
 use crate::codex_parser::InlineAction;
+use crate::{ExclusionDecision, ExclusionPolicy};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionContext {
@@ -49,11 +50,15 @@ pub(crate) struct ActiveStreamState {
     pub turn_seq: u32,
     pub excluded: bool,
     pub sessions: BTreeMap<String, SessionContext>,
+    pub exclusion_fingerprint: String,
     pub excluded_call_ids: Vec<String>,
 }
 
 impl ActiveStreamState {
-    pub fn fresh(default_scope: &ResolvedScope) -> Result<Self, RsvuError> {
+    pub fn fresh(
+        default_scope: &ResolvedScope,
+        exclusion_fingerprint: String,
+    ) -> Result<Self, RsvuError> {
         Ok(Self {
             session_id: SessionId::parse("codex-default")?,
             scope: default_scope.clone(),
@@ -61,6 +66,7 @@ impl ActiveStreamState {
             turn_seq: 0,
             excluded: false,
             sessions: BTreeMap::new(),
+            exclusion_fingerprint,
             excluded_call_ids: Vec::new(),
         })
     }
@@ -160,6 +166,7 @@ impl ActiveStreamState {
             active_turn_seq: self.turn_seq,
             active_excluded: self.excluded,
             sessions,
+            exclusion_fingerprint: self.exclusion_fingerprint.clone(),
             excluded_call_ids: self.excluded_call_ids.clone(),
             reconciling,
         }
@@ -222,6 +229,7 @@ pub(crate) fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState
     if !obj.contains_key("active_workdir")
         || !obj.contains_key("excluded_call_ids")
         || !obj.contains_key("sessions")
+        || !obj.contains_key("exclusion_fingerprint")
     {
         return None;
     }
@@ -242,8 +250,27 @@ pub(crate) fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState
 pub(crate) fn restore_active_state(
     p: PersistedIngestState,
     default_scope: &ResolvedScope,
+    exclusion: &ExclusionPolicy,
 ) -> Result<ActiveStreamState, RsvuError> {
+    if p.exclusion_fingerprint != exclusion.policy_fingerprint() {
+        return Err(RsvuError::Storage {
+            category: "invalid_cursor",
+            detail: "exclusion policy changed since cursor commit".to_owned(),
+        });
+    }
     let workdir = validate_optional_abs_path(p.active_workdir, "persisted active_workdir")?;
+    if !p.active_excluded
+        && let Some(wd) = &workdir
+        && matches!(
+            exclusion.evaluate(Path::new(""), Some(wd)),
+            ExclusionDecision::Excluded { .. }
+        )
+    {
+        return Err(RsvuError::Storage {
+            category: "invalid_cursor",
+            detail: "restored active workdir is now excluded".to_owned(),
+        });
+    }
     for entry in &p.excluded_call_ids {
         let Some((sid, cid)) = entry.split_once('\x1f') else {
             return Err(RsvuError::Storage {
@@ -270,6 +297,18 @@ pub(crate) fn restore_active_state(
             is_git: ps.is_git,
         };
         let sess_workdir = validate_optional_abs_path(ps.workdir, "persisted session workdir")?;
+        if !ps.excluded
+            && let Some(wd) = &sess_workdir
+            && matches!(
+                exclusion.evaluate(Path::new(""), Some(wd)),
+                ExclusionDecision::Excluded { .. }
+            )
+        {
+            return Err(RsvuError::Storage {
+                category: "invalid_cursor",
+                detail: "restored session workdir is now excluded".to_owned(),
+            });
+        }
         sessions.insert(
             sid.as_str().to_owned(),
             SessionContext {
@@ -325,6 +364,7 @@ pub(crate) fn restore_active_state(
         turn_seq: p.active_turn_seq,
         excluded: p.active_excluded,
         sessions,
+        exclusion_fingerprint: p.exclusion_fingerprint,
         excluded_call_ids: p.excluded_call_ids,
     })
 }

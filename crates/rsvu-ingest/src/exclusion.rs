@@ -73,6 +73,42 @@ impl ExclusionPolicy {
             .push((rule_id.into(), component.into()));
     }
 
+    /// Deterministic SHA-256 hex digest over sorted exclusion rules for cursor invalidation.
+    #[must_use]
+    pub fn policy_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut prefixes: Vec<(&str, String)> = self
+            .excluded_prefixes
+            .iter()
+            .map(|(id, p)| (id.as_str(), p.to_string_lossy().into_owned()))
+            .collect();
+        prefixes.sort();
+        let mut comps: Vec<(&str, &str)> = self
+            .excluded_components
+            .iter()
+            .map(|(id, c)| (id.as_str(), c.as_str()))
+            .collect();
+        comps.sort();
+
+        let mut hasher = Sha256::new();
+        hasher.update((prefixes.len() as u64).to_le_bytes());
+        for (id, p) in prefixes {
+            hasher.update((id.len() as u64).to_le_bytes());
+            hasher.update(id.as_bytes());
+            hasher.update((p.len() as u64).to_le_bytes());
+            hasher.update(p.as_bytes());
+        }
+        hasher.update((comps.len() as u64).to_le_bytes());
+        for (id, c) in comps {
+            hasher.update((id.len() as u64).to_le_bytes());
+            hasher.update(id.as_bytes());
+            hasher.update((c.len() as u64).to_le_bytes());
+            hasher.update(c.as_bytes());
+        }
+        crate::codex_parser::hex_digest(hasher)
+    }
+
     /// Evaluates both the history source path and optional session working directory (with symlink resolution).
     #[must_use]
     pub fn evaluate(&self, source_path: &Path, session_cwd: Option<&Path>) -> ExclusionDecision {

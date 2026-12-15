@@ -134,6 +134,8 @@ pub struct PersistedIngestState {
     pub active_excluded: bool,
     /// Established per-session contexts keyed by `session_id` for interleaved re-entry.
     pub sessions: BTreeMap<String, PersistedSessionState>,
+    /// SHA-256 hex digest of the active `ExclusionPolicy` rules when this cursor was committed.
+    pub exclusion_fingerprint: String,
     /// Scoped `<session_id>\x1f<call_id>` keys for excluded calls whose outputs must be suppressed.
     pub excluded_call_ids: Vec<String>,
     /// True while a multi-batch full reconciliation is still awaiting final stale-row purge.
