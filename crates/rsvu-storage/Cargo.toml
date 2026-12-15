@@ -11,6 +11,8 @@ rsvu-core = { path = "../rsvu-core" }
 rsvu-sqlite-ffi = { path = "../rsvu-sqlite-ffi" }
 rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
