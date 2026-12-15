@@ -13,7 +13,7 @@ use crate::codex_stage::EventDelta;
 use crate::codex_state::ActiveStreamState;
 
 pub(crate) const CODEX_HOST: &str = "codex";
-pub(crate) const CODEX_PARSER_VERSION: u32 = 7;
+pub(crate) const CODEX_PARSER_VERSION: u32 = 8;
 pub(crate) const RECONCILING_FINGERPRINT: &str = "__reconciling__";
 
 pub(crate) struct FlushOutcome {

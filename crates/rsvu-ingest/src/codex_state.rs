@@ -57,18 +57,29 @@ pub(crate) struct ActiveStreamState {
 impl ActiveStreamState {
     pub fn fresh(
         default_scope: &ResolvedScope,
+        default_workdir: Option<&Path>,
+        default_excluded: bool,
         exclusion_fingerprint: String,
     ) -> Result<Self, RsvuError> {
         Ok(Self {
             session_id: SessionId::parse("codex-default")?,
             scope: default_scope.clone(),
-            workdir: None,
+            workdir: default_workdir.map(Path::to_path_buf),
             turn_seq: 0,
-            excluded: false,
+            excluded: default_excluded,
             sessions: BTreeMap::new(),
             exclusion_fingerprint,
             excluded_call_ids: Vec::new(),
         })
+    }
+
+    pub fn excluded_source(
+        default_scope: &ResolvedScope,
+        exclusion_fingerprint: String,
+    ) -> Result<Self, RsvuError> {
+        let mut s = Self::fresh(default_scope, None, true, exclusion_fingerprint)?;
+        s.save_active_session();
+        Ok(s)
     }
 
     pub fn active_context(&self) -> SessionContext {
@@ -112,6 +123,8 @@ impl ActiveStreamState {
         &mut self,
         next_sid: SessionId,
         default_scope: &ResolvedScope,
+        default_workdir: Option<&Path>,
+        default_excluded: bool,
     ) -> (bool, bool) {
         if next_sid == self.session_id {
             return (false, true);
@@ -127,9 +140,9 @@ impl ActiveStreamState {
         } else {
             self.session_id = next_sid;
             self.scope = default_scope.clone();
-            self.workdir = None;
+            self.workdir = default_workdir.map(Path::to_path_buf);
             self.turn_seq = 0;
-            self.excluded = false;
+            self.excluded = default_excluded;
             (true, false)
         }
     }
@@ -250,6 +263,8 @@ pub(crate) fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState
 pub(crate) fn restore_active_state(
     p: PersistedIngestState,
     default_scope: &ResolvedScope,
+    default_workdir: Option<&Path>,
+    default_excluded: bool,
     exclusion: &ExclusionPolicy,
 ) -> Result<ActiveStreamState, RsvuError> {
     if p.exclusion_fingerprint != exclusion.policy_fingerprint() {
@@ -260,11 +275,13 @@ pub(crate) fn restore_active_state(
     }
     let workdir = validate_optional_abs_path(p.active_workdir, "persisted active_workdir")?;
     if !p.active_excluded
-        && let Some(wd) = &workdir
-        && matches!(
-            exclusion.evaluate(Path::new(""), Some(wd)),
-            ExclusionDecision::Excluded { .. }
-        )
+        && (workdir.is_none() && default_excluded
+            || workdir.as_ref().is_some_and(|wd| {
+                matches!(
+                    exclusion.evaluate(Path::new(""), Some(wd)),
+                    ExclusionDecision::Excluded { .. }
+                )
+            }))
     {
         return Err(RsvuError::Storage {
             category: "invalid_cursor",
@@ -298,11 +315,13 @@ pub(crate) fn restore_active_state(
         };
         let sess_workdir = validate_optional_abs_path(ps.workdir, "persisted session workdir")?;
         if !ps.excluded
-            && let Some(wd) = &sess_workdir
-            && matches!(
-                exclusion.evaluate(Path::new(""), Some(wd)),
-                ExclusionDecision::Excluded { .. }
-            )
+            && (sess_workdir.is_none() && default_excluded
+                || sess_workdir.as_ref().is_some_and(|wd| {
+                    matches!(
+                        exclusion.evaluate(Path::new(""), Some(wd)),
+                        ExclusionDecision::Excluded { .. }
+                    )
+                }))
         {
             return Err(RsvuError::Storage {
                 category: "invalid_cursor",
@@ -344,9 +363,9 @@ pub(crate) fn restore_active_state(
         None => {
             if !(active_sid.as_str() == "codex-default"
                 && active_scope == *default_scope
-                && p.active_turn_seq == 0
-                && !p.active_excluded
-                && workdir.is_none())
+                && workdir.as_deref() == default_workdir
+                && p.active_excluded == default_excluded
+                && p.active_turn_seq == 0)
             {
                 return Err(RsvuError::Storage {
                     category: "invalid_cursor",

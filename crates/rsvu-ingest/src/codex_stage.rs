@@ -29,6 +29,8 @@ pub(crate) struct EventDelta {
 
 pub(crate) struct StageContext<'a> {
     pub default_scope: &'a ResolvedScope,
+    pub default_workdir: Option<&'a Path>,
+    pub default_excluded: bool,
     pub exclusion: &'a ExclusionPolicy,
     pub redactor: &'a Redactor,
     pub now_unix: i64,
@@ -62,7 +64,12 @@ pub(crate) fn apply_parsed_event(
             timestamp,
         } => {
             let new_sid = SessionId::parse(&session_id)?;
-            let (_switched, was_known) = state.switch_to_session(new_sid, ctx.default_scope);
+            let (_switched, was_known) = state.switch_to_session(
+                new_sid,
+                ctx.default_scope,
+                ctx.default_workdir,
+                ctx.default_excluded,
+            );
             if was_known && state.excluded {
                 set_state_delta(&mut delta, state, None);
                 return Ok(delta);
@@ -99,10 +106,10 @@ pub(crate) fn apply_parsed_event(
                     }
                 }
                 None => {
-                    if !was_known {
-                        state.scope = ctx.default_scope.clone();
-                        state.workdir = None;
-                        state.excluded = false;
+                    if state.excluded {
+                        state.save_active_session();
+                        set_state_delta(&mut delta, state, None);
+                        return Ok(delta);
                     }
                 }
             }
@@ -360,12 +367,18 @@ fn apply_session_and_cwd(
     ctx: &StageContext<'_>,
     state: &mut ActiveStreamState,
 ) -> Result<Option<EventScopeGuard>, RsvuError> {
-    if let Some(s) = session_id {
-        let _ = state.switch_to_session(SessionId::parse(s)?, ctx.default_scope);
-    }
+    let (_switched, was_known) = match session_id {
+        Some(s) => state.switch_to_session(
+            SessionId::parse(s)?,
+            ctx.default_scope,
+            ctx.default_workdir,
+            ctx.default_excluded,
+        ),
+        None => (false, true),
+    };
 
-    // Protect both active excluded sessions and re-entered excluded sessions regardless of inline `cwd`.
-    if state.excluded {
+    // Protect existing/re-entered excluded sessions regardless of inline `cwd`.
+    if was_known && state.excluded {
         return Ok(None);
     }
 
@@ -400,6 +413,9 @@ fn apply_session_and_cwd(
         }
         None => {
             state.save_active_session();
+            if state.excluded {
+                return Ok(None);
+            }
             Ok(Some(EventScopeGuard {
                 scope: state.scope.clone(),
                 workdir: state.workdir.clone(),

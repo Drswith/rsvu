@@ -1,6 +1,5 @@
 //! Read-only `fixtures/frozen/v1` 43-query benchmark comparing `unicode61`, `trigram`, and `rsvu_code_zh`.
 
-use rusqlite::params;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -12,7 +11,8 @@ use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
 
 use crate::codex_jsonl::{IngestFaultHook, IngestOptions, ingest_codex_jsonl_file_with_options};
 use crate::fts_bench::{
-    SliceHitSummary, TokenizerEvalMetrics, compute_write_amp, measure_fts_shadow_bytes, percentile,
+    FROZEN_SCOPED_SEARCH_SQL, SliceHitSummary, TokenizerEvalMetrics, build_fair_or_query,
+    compute_write_amp, execute_scoped_stmt, measure_fts_shadow_bytes, percentile,
 };
 use crate::{ExclusionPolicy, Redactor, fts5_code_zh_callback};
 
@@ -68,77 +68,6 @@ struct ExpectedDecision {
 struct ExpectedEvidence {
     session_id: String,
     message_id: String,
-}
-
-const FROZEN_SCOPED_SEARCH_SQL: &str = "
-    SELECT m.session_id, m.message_id
-    FROM fts_messages f
-    JOIN messages m ON m.id = f.rowid
-    WHERE fts_messages MATCH ?1
-      AND m.repo_id = ?2
-      AND (
-          m.worktree_id = ?3
-          OR (
-              ?4 = 1
-              AND m.worktree_id = ?5
-              AND (
-                  m.redacted_content LIKE '%确认%'
-                  OR m.redacted_content LIKE '%拍板%'
-              )
-          )
-      )
-    ORDER BY bm25(fts_messages)
-    LIMIT 5";
-
-/// Executes the scoped BM25 Top-5 search used by the frozen benchmark (`P2-1`).
-pub fn search_frozen_scope_top5(
-    conn: &rusqlite::Connection,
-    scope: &ResolvedScope,
-    main_wt_id: &str,
-    requires_confirmed: bool,
-    prompt: &str,
-) -> Result<Vec<(String, String)>, RsvuError> {
-    let mut stmt = conn
-        .prepare(FROZEN_SCOPED_SEARCH_SQL)
-        .map_err(|e| RsvuError::Storage {
-            category: "frozen_query_prep",
-            detail: e.to_string(),
-        })?;
-    let allow_shared_main = i64::from(u8::from(requires_confirmed));
-    let fts_expr = build_fair_or_query(prompt);
-    execute_scoped_stmt(&mut stmt, &fts_expr, scope, allow_shared_main, main_wt_id)
-}
-
-fn execute_scoped_stmt(
-    stmt: &mut rusqlite::Statement<'_>,
-    fts_expr: &str,
-    scope: &ResolvedScope,
-    allow_shared_main: i64,
-    main_wt_id: &str,
-) -> Result<Vec<(String, String)>, RsvuError> {
-    let mut top5 = Vec::new();
-    let rows = stmt
-        .query_map(
-            params![
-                fts_expr,
-                scope.repo_id.as_str(),
-                scope.worktree_id.as_str(),
-                allow_shared_main,
-                main_wt_id,
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .map_err(|e| RsvuError::Storage {
-            category: "frozen_query_exec",
-            detail: e.to_string(),
-        })?;
-    for r in rows {
-        top5.push(r.map_err(|e| RsvuError::Storage {
-            category: "frozen_query_row",
-            detail: e.to_string(),
-        })?);
-    }
-    Ok(top5)
 }
 
 /// Evaluates all 3 FTS5 tokenizers across the full read-only `fixtures/frozen/v1` corpus and 43 positive queries.
@@ -200,6 +129,7 @@ pub fn evaluate_frozen_v1_corpus(
     let redactor = Redactor::new_default()?;
     let opts = IngestOptions {
         batch_size: 256,
+        default_workdir: None,
         path_prefix_remap: Some((topo.logical_root, ws_root)),
         fault_hook: IngestFaultHook::None,
     };
@@ -425,73 +355,4 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RsvuErr
         }
     }
     Ok(())
-}
-
-/// Builds a tokenizer-agnostic FTS5 `OR` expression from ASCII symbols/paths and CJK bigrams.
-fn build_fair_or_query(prompt: &str) -> String {
-    let mut terms: Vec<String> = Vec::new();
-    let mut ascii_buf = String::new();
-    let mut han_buf: Vec<char> = Vec::new();
-
-    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
-        if buf.len() >= 2 {
-            out.push(format!("\"{}\"", buf.replace('"', "\"\"")));
-        }
-        buf.clear();
-    };
-    let flush_han = |buf: &mut Vec<char>, out: &mut Vec<String>| {
-        for win in buf.windows(2) {
-            let mut s = String::with_capacity(8);
-            s.push(win[0]);
-            s.push(win[1]);
-            if !is_zh_stop_bigram(&s) {
-                out.push(format!("\"{s}\""));
-            }
-        }
-        buf.clear();
-    };
-
-    for ch in prompt.chars() {
-        if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
-            flush_ascii(&mut ascii_buf, &mut terms);
-            han_buf.push(ch);
-        } else if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | '.' | '=') {
-            flush_han(&mut han_buf, &mut terms);
-            ascii_buf.push(ch);
-        } else {
-            flush_ascii(&mut ascii_buf, &mut terms);
-            flush_han(&mut han_buf, &mut terms);
-        }
-    }
-    flush_ascii(&mut ascii_buf, &mut terms);
-    flush_han(&mut han_buf, &mut terms);
-
-    if terms.is_empty() {
-        "\"\"".to_owned()
-    } else {
-        terms.join(" OR ")
-    }
-}
-
-fn is_zh_stop_bigram(s: &str) -> bool {
-    matches!(
-        s,
-        "什么"
-            | "怎么"
-            | "如何"
-            | "是否"
-            | "能否"
-            | "可以"
-            | "不能"
-            | "时候"
-            | "里面"
-            | "现在"
-            | "已经"
-            | "还是"
-            | "因为"
-            | "所以"
-            | "为什么"
-            | "哪些"
-            | "哪个"
-    )
 }

@@ -19,7 +19,8 @@ pub use codex_jsonl::{
 pub use exclusion::{ExclusionDecision, ExclusionPolicy};
 pub use fts_bench::{
     EvalQueryCase, SliceHitSummary, TokenizerEvalMetrics, evaluate_fts_tokenizers,
+    search_frozen_scope_top5,
 };
-pub use fts_bench_frozen::{evaluate_frozen_v1_corpus, search_frozen_scope_top5};
+pub use fts_bench_frozen::evaluate_frozen_v1_corpus;
 pub use redact::{RedactionStats, Redactor};
 pub use tokenizer::{EmittedToken, fts5_code_zh_callback, tokenize_code_zh};

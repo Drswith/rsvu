@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, SourceId};
+use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, SourceId, resolve_scope};
 use rsvu_storage::{
     IngestCommitReport, SourceBatch, StoragePool, commit_source_batch, load_source_cursor,
     purge_source_rows_except,
@@ -45,6 +45,8 @@ pub enum IngestFaultHook {
 pub struct IngestOptions {
     /// Maximum complete messages staged before flushing an atomic transaction batch.
     pub batch_size: usize,
+    /// Optional explicit workspace directory associated with `default_scope` for cwd-less sessions.
+    pub default_workdir: Option<PathBuf>,
     /// Optional `(logical_prefix, physical_prefix)` remap applied to record `cwd` before scope resolution.
     pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
     /// Crash/OOM simulation hook (defaults to [`IngestFaultHook::None`]).
@@ -55,6 +57,7 @@ impl Default for IngestOptions {
     fn default() -> Self {
         Self {
             batch_size: 256,
+            default_workdir: None,
             path_prefix_remap: None,
             fault_hook: IngestFaultHook::None,
         }
@@ -150,6 +153,42 @@ pub fn ingest_codex_jsonl_file_with_options(
         exclusion.evaluate(jsonl_path, None),
         ExclusionDecision::Excluded { .. }
     ) {
+        let prev_cursor = pool.with_reader(|r| load_source_cursor(r, CODEX_HOST, source_id))?;
+        if prev_cursor.is_some() {
+            let excluded_state =
+                ActiveStreamState::excluded_source(default_scope, exclusion.policy_fingerprint())?;
+            let cleared_cursor = build_cursor(
+                "excluded-source",
+                0,
+                "__excluded__".to_owned(),
+                &excluded_state.snapshot(false),
+            )?;
+            let empty_sessions = HashSet::new();
+            let empty_pairs = HashSet::new();
+            let (deleted, bumped) = pool.with_writer(|w| {
+                purge_source_rows_except(
+                    w,
+                    CODEX_HOST,
+                    source_id,
+                    &empty_sessions,
+                    &empty_pairs,
+                    &empty_pairs,
+                    &cleared_cursor,
+                    now_unix,
+                )
+            })?;
+            return Ok(FileIngestOutcome {
+                excluded: true,
+                reconciled: true,
+                committed_offset: ByteOffset::new(0),
+                pending_incomplete_bytes: 0,
+                commit: IngestCommitReport {
+                    messages_deleted: deleted,
+                    scopes_version_bumped: bumped,
+                    ..IngestCommitReport::default()
+                },
+            });
+        }
         return Ok(FileIngestOutcome {
             excluded: true,
             reconciled: false,
@@ -158,6 +197,25 @@ pub fn ingest_codex_jsonl_file_with_options(
             commit: IngestCommitReport::default(),
         });
     }
+
+    let (default_workdir_opt, default_excluded) = match opts.default_workdir.as_deref() {
+        Some(wd) => {
+            if !wd.is_absolute()
+                || matches!(
+                    exclusion.evaluate(Path::new(""), Some(wd)),
+                    ExclusionDecision::Excluded { .. }
+                )
+            {
+                (None, true)
+            } else {
+                match resolve_scope(wd) {
+                    Ok(resolved) if resolved == *default_scope => (Some(wd.to_path_buf()), false),
+                    _ => (None, true),
+                }
+            }
+        }
+        None => (None, false),
+    };
 
     let meta = fs::metadata(jsonl_path).map_err(|e| RsvuError::Storage {
         category: "jsonl_stat",
@@ -175,6 +233,8 @@ pub fn ingest_codex_jsonl_file_with_options(
 
     let stage_ctx = StageContext {
         default_scope,
+        default_workdir: default_workdir_opt.as_deref(),
+        default_excluded,
         exclusion,
         redactor,
         now_unix,
@@ -190,7 +250,13 @@ pub fn ingest_codex_jsonl_file_with_options(
             && prev.file_identity == file_identity
             && prev.parser_version == CODEX_PARSER_VERSION
             && file_len >= prev.byte_offset.as_u64()
-            && let Ok(active_state) = restore_active_state(persisted, default_scope, exclusion)
+            && let Ok(active_state) = restore_active_state(
+                persisted,
+                default_scope,
+                default_workdir_opt.as_deref(),
+                default_excluded,
+                exclusion,
+            )
         {
             let prev_pos = prev.byte_offset.as_u64();
             let (prefix_hash, hasher_at_cursor) = hash_prefix(&mut file, prev_pos)?;
@@ -220,7 +286,12 @@ pub fn ingest_codex_jsonl_file_with_options(
         }
     }
 
-    let fresh_state = ActiveStreamState::fresh(default_scope, exclusion.policy_fingerprint())?;
+    let fresh_state = ActiveStreamState::fresh(
+        default_scope,
+        default_workdir_opt.as_deref(),
+        default_excluded,
+        exclusion.policy_fingerprint(),
+    )?;
     ingest_from_offset(
         pool,
         &mut file,

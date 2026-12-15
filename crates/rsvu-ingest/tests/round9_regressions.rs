@@ -241,19 +241,19 @@ fn round9_json_and_escaped_json_credentials_are_redacted_before_storage_and_fts(
             "timestamp": "2026-12-10T15:20:01Z",
             "role": "user",
             "id": "m-pos-1",
-            "content": r#"config: {"password":"abcdefghijklmnop","api_key": "secret_value_123456"} and 'passwd': 'my_super_secret_pw99'"#
+            "content": r#"config: {"password":"Abcd!234567890xyz","api_key": "secret_value_123456"} and 'passwd': 'my_super_secret_pw99'"#
         }),
         serde_json::json!({
             "timestamp": "2026-12-10T15:20:02Z",
             "role": "tool",
             "id": "m-pos-2",
-            "content": r#"{\"access_token\":\"tok_abcdef1234567890\"}"#
+            "content": r#"{\"access_token\":\"tok!@#$12345678\"}"#
         }),
         serde_json::json!({
             "timestamp": "2026-12-10T15:20:03Z",
             "role": "user",
             "id": "m-neg",
-            "content": r#"benign config {"password":"short","password_hint":"abcdefghijklmnop"}"#
+            "content": r#"benign config {"password":"short","password_hint":"hint_benign_123456"} and {\"password\":\"tiny\",\"long_benign_key\":\"long_benign_value_999\"}"#
         }),
     ];
     fs::write(
@@ -274,7 +274,7 @@ fn round9_json_and_escaped_json_credentials_are_redacted_before_storage_and_fts(
     pool.with_reader(|r| {
         let leaked_raw: i64 = r
             .query_row(
-                "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'secret_value_123456 OR my_super_secret_pw99 OR tok_abcdef1234567890'",
+                "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'Abcd OR 234567890xyz OR secret_value_123456 OR my_super_secret_pw99 OR tok OR 12345678'",
                 [],
                 |row| row.get(0),
             )
@@ -302,12 +302,14 @@ fn round9_json_and_escaped_json_credentials_are_redacted_before_storage_and_fts(
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
         assert_eq!(leaked_raw, 0);
         assert!(pos1_body.contains("[REDACTED:GENERIC_SECRET_ASSIGN]"));
+        assert!(!pos1_body.contains("Abcd!234567890xyz"));
         assert!(!pos1_body.contains("secret_value_123456"));
         assert!(!pos1_body.contains("my_super_secret_pw99"));
         assert!(pos2_body.contains("[REDACTED:GENERIC_SECRET_ASSIGN]"));
-        assert!(!pos2_body.contains("tok_abcdef1234567890"));
+        assert!(!pos2_body.contains("tok!@#$12345678"));
         assert!(neg_body.contains(r#""password":"short""#));
-        assert!(neg_body.contains(r#""password_hint":"abcdefghijklmnop""#));
+        assert!(neg_body.contains(r#""password_hint":"hint_benign_123456""#));
+        assert!(neg_body.contains(r#"\"long_benign_key\":\"long_benign_value_999\""#));
         Ok(())
     })?;
     Ok(())

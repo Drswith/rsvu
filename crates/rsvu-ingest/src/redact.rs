@@ -89,7 +89,7 @@ const DEFAULT_RULES: &[RuleSpec] = &[
     RuleSpec {
         name: "GENERIC_SECRET_ASSIGN",
         required_literals: &[],
-        pattern: r#"(?i)(?:\\?['"])?\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|password|passwd)\b(?:\\?['"])?\s*[:=]\s*(?:\\?['"])?[A-Za-z0-9_\-\./+]{12,}(?:\\?['"])?"#,
+        pattern: r#"(?i)(?:\\?['"])?\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|password|passwd)\b(?:\\?['"])?\s*[:=]\s*(?:\\"[^"\\\r\n]{12,}\\"|\\'[^'\\\r\n]{12,}\\'|"[^"\r\n]{12,}"|'[^'\r\n]{12,}'|[A-Za-z0-9_\-\./+]{12,})"#,
     },
 ];
 
