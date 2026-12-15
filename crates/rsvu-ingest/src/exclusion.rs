@@ -124,13 +124,15 @@ impl ExclusionPolicy {
                 if let Some(rule_id) = self.match_path_with_base(Path::new(&normalized), base_dir) {
                     return Some(rule_id);
                 }
-            } else if let Some(base) = base_dir {
-                // Single-component token (e.g., `cat alias` where `alias -> ../.ssh`).
-                let candidate = base.join(&normalized);
-                if fs::symlink_metadata(&candidate).is_ok()
-                    && let Some(rule_id) = self.match_path_with_base(&candidate, None)
-                {
-                    return Some(rule_id);
+            } else {
+                if let Some(base) = base_dir.filter(|b| b.is_absolute()) {
+                    // Single-component token (e.g., `cat alias` where `alias -> ../.ssh`).
+                    let candidate = base.join(&normalized);
+                    if fs::symlink_metadata(&candidate).is_ok()
+                        && let Some(rule_id) = self.match_path_with_base(&candidate, None)
+                    {
+                        return Some(rule_id);
+                    }
                 }
                 if let Some(rule_id) = self.match_lexical(Path::new(&normalized)) {
                     return Some(rule_id);
@@ -150,11 +152,11 @@ impl ExclusionPolicy {
         if let Some(id) = self.match_lexical(path) {
             return Some(id);
         }
-        // Only canonicalize when the path is absolute or anchored to an explicit `base_dir`.
+        // Only canonicalize when the path is absolute or anchored to an explicit absolute `base_dir`.
         let anchored: PathBuf = if path.is_absolute() {
             path.to_path_buf()
         } else {
-            base_dir?.join(path)
+            base_dir.filter(|b| b.is_absolute())?.join(path)
         };
         if let Some(id) = self.match_lexical(&anchored) {
             return Some(id);

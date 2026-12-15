@@ -111,6 +111,8 @@ pub struct PersistedIngestState {
     pub active_turn_seq: u32,
     /// True when the active session/cwd is excluded by privacy rules so subsequent records skip safely.
     pub active_excluded: bool,
+    /// Scoped `<session_id>\x1f<call_id>` keys for excluded calls whose outputs must be suppressed.
+    pub excluded_call_ids: Vec<String>,
     /// True while a multi-batch full reconciliation is still awaiting final stale-row purge.
     pub reconciling: bool,
 }

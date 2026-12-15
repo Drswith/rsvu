@@ -21,6 +21,7 @@ pub(crate) struct ActiveStreamState {
     pub workdir: Option<PathBuf>,
     pub turn_seq: u32,
     pub excluded: bool,
+    pub excluded_call_ids: Vec<String>,
 }
 
 impl ActiveStreamState {
@@ -38,6 +39,7 @@ impl ActiveStreamState {
                 .map(|p| p.to_string_lossy().into_owned()),
             active_turn_seq: self.turn_seq,
             active_excluded: self.excluded,
+            excluded_call_ids: self.excluded_call_ids.clone(),
             reconciling,
         }
     }
@@ -88,15 +90,20 @@ pub(crate) fn apply_parsed_event(
             timestamp,
         } => {
             state.session_id = SessionId::parse(&session_id)?;
+            state.scope = ctx.default_scope.clone();
+            state.workdir = None;
             state.turn_seq = 0;
+            state.excluded = false;
 
             match cwd.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(raw_cwd) => {
                     let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
-                    if matches!(
-                        ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
-                        ExclusionDecision::Excluded { .. }
-                    ) {
+                    if !mapped.is_absolute()
+                        || matches!(
+                            ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
+                            ExclusionDecision::Excluded { .. }
+                        )
+                    {
                         state.excluded = true;
                         state.workdir = None;
                         delta.state_after = state.snapshot(false);
@@ -147,8 +154,10 @@ pub(crate) fn apply_parsed_event(
                     let diff = parsed_sid != state.session_id;
                     if diff {
                         state.session_id = parsed_sid;
+                        state.scope = ctx.default_scope.clone();
                         state.turn_seq = 0;
                         state.workdir = None;
+                        state.excluded = false;
                     }
                     diff
                 }
@@ -166,10 +175,12 @@ pub(crate) fn apply_parsed_event(
             {
                 Some(raw_cwd) => {
                     let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
-                    if matches!(
-                        ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
-                        ExclusionDecision::Excluded { .. }
-                    ) {
+                    if !mapped.is_absolute()
+                        || matches!(
+                            ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
+                            ExclusionDecision::Excluded { .. }
+                        )
+                    {
                         if switched_session {
                             state.excluded = true;
                             state.workdir = None;
@@ -214,6 +225,9 @@ pub(crate) fn apply_parsed_event(
                     act.command.as_deref(),
                 )
             {
+                if let Some(id) = act.id.as_deref() {
+                    record_excluded_call_id(state, id);
+                }
                 delta.state_after = state.snapshot(false);
                 return Ok(delta);
             }
@@ -240,6 +254,7 @@ pub(crate) fn apply_parsed_event(
 
             if let Some(act) = inline_action {
                 let action_id = act.id.unwrap_or_else(|| format!("act-{line_offset}"));
+                let clean_rel_path = act.rel_path.map(|p| ctx.redactor.redact(&p).0.into_owned());
                 let clean_cmd = act.command.map(|c| ctx.redactor.redact(&c).0.into_owned());
                 delta.action = Some(StagedAction {
                     session_id: sid.clone(),
@@ -248,7 +263,7 @@ pub(crate) fn apply_parsed_event(
                     worktree_id: record_scope.worktree_id.clone(),
                     turn_seq: turn,
                     action_kind: act.kind,
-                    rel_path: act.rel_path,
+                    rel_path: clean_rel_path,
                     command_name: clean_cmd,
                     exit_code: act.exit_code,
                     reverted: act.reverted,
@@ -286,17 +301,20 @@ pub(crate) fn apply_parsed_event(
                     .contains_excluded_path_reference_with_base(&arguments, base)
                     .is_some()
             {
+                record_excluded_call_id(state, &call_id);
                 delta.state_after = state.snapshot(false);
                 return Ok(delta);
             }
             let (kind, rel_path, cmd_raw) = extract_action_details(&name, &arguments);
             if is_action_excluded(ctx.exclusion, base, rel_path.as_deref(), cmd_raw.as_deref()) {
+                record_excluded_call_id(state, &call_id);
                 delta.state_after = state.snapshot(false);
                 return Ok(delta);
             }
             if state.turn_seq == 0 {
                 state.turn_seq = 1;
             }
+            let clean_rel_path = rel_path.map(|p| ctx.redactor.redact(&p).0.into_owned());
             let command_name = cmd_raw.map(|c| ctx.redactor.redact(&c).0.into_owned());
             delta.action = Some(StagedAction {
                 session_id: state.session_id.clone(),
@@ -305,7 +323,7 @@ pub(crate) fn apply_parsed_event(
                 worktree_id: state.scope.worktree_id.clone(),
                 turn_seq: TurnSeq::new(state.turn_seq),
                 action_kind: kind,
-                rel_path,
+                rel_path: clean_rel_path,
                 command_name,
                 exit_code: None,
                 reverted: false,
@@ -321,6 +339,7 @@ pub(crate) fn apply_parsed_event(
             timestamp,
         } => {
             if state.excluded
+                || is_excluded_call_id(state, &call_id)
                 || ctx
                     .exclusion
                     .contains_excluded_path_reference_with_base(&output, state.workdir.as_deref())
@@ -368,6 +387,35 @@ pub(crate) fn apply_parsed_event(
 
     delta.state_after = state.snapshot(false);
     Ok(delta)
+}
+
+fn scoped_call_key(session_id: &SessionId, call_id: &str) -> String {
+    format!("{}\x1f{call_id}", session_id.as_str())
+}
+
+fn record_excluded_call_id(state: &mut ActiveStreamState, call_id: &str) {
+    if call_id.trim().is_empty() {
+        return;
+    }
+    let key = scoped_call_key(&state.session_id, call_id);
+    if !state
+        .excluded_call_ids
+        .iter()
+        .any(|existing| existing == &key)
+    {
+        state.excluded_call_ids.push(key);
+    }
+}
+
+fn is_excluded_call_id(state: &ActiveStreamState, call_id: &str) -> bool {
+    if call_id.trim().is_empty() {
+        return false;
+    }
+    let key = scoped_call_key(&state.session_id, call_id);
+    state
+        .excluded_call_ids
+        .iter()
+        .any(|existing| existing == &key)
 }
 
 fn is_action_excluded(

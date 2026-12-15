@@ -226,6 +226,7 @@ pub fn ingest_codex_jsonl_file_with_options(
         workdir: None,
         turn_seq: 0,
         excluded: false,
+        excluded_call_ids: Vec::new(),
     };
     ingest_from_offset(
         pool,
@@ -244,7 +245,7 @@ pub fn ingest_codex_jsonl_file_with_options(
 fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState> {
     let val: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = val.as_object()?;
-    if !obj.contains_key("active_workdir") {
+    if !obj.contains_key("active_workdir") || !obj.contains_key("excluded_call_ids") {
         return None;
     }
     let state: PersistedIngestState = serde_json::from_value(val).ok()?;
@@ -255,6 +256,33 @@ fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState> {
 }
 
 fn restore_active_state(p: PersistedIngestState) -> Result<ActiveStreamState, RsvuError> {
+    let workdir = match p.active_workdir {
+        Some(raw) => {
+            let path = PathBuf::from(&raw);
+            if raw.trim().is_empty() || !path.is_absolute() {
+                return Err(RsvuError::Storage {
+                    category: "invalid_cursor",
+                    detail: "persisted active_workdir must be absolute".to_owned(),
+                });
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    for entry in &p.excluded_call_ids {
+        let Some((sid, cid)) = entry.split_once('\x1f') else {
+            return Err(RsvuError::Storage {
+                category: "invalid_cursor",
+                detail: "malformed excluded_call_ids entry".to_owned(),
+            });
+        };
+        if sid.trim().is_empty() || cid.trim().is_empty() {
+            return Err(RsvuError::Storage {
+                category: "invalid_cursor",
+                detail: "empty session or call_id in excluded_call_ids".to_owned(),
+            });
+        }
+    }
     Ok(ActiveStreamState {
         session_id: SessionId::parse(&p.active_session_id)?,
         scope: ResolvedScope {
@@ -263,9 +291,10 @@ fn restore_active_state(p: PersistedIngestState) -> Result<ActiveStreamState, Rs
             subpath: p.active_subpath,
             is_git: p.active_is_git,
         },
-        workdir: p.active_workdir.map(PathBuf::from),
+        workdir,
         turn_seq: p.active_turn_seq,
         excluded: p.active_excluded,
+        excluded_call_ids: p.excluded_call_ids,
     })
 }
 
