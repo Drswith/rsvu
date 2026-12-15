@@ -116,6 +116,16 @@ impl HandlerState {
             IpcRequest::ForgetSession { ctx, source_id } => self.handle_forget(ctx, source_id),
             IpcRequest::Cancel { .. } => IpcResponse::CancelAck,
             IpcRequest::DrainAndStop { .. } => IpcResponse::DrainAck,
+            IpcRequest::AttachMcpSession { ctx } => {
+                if let Err(err) = ctx.validate() {
+                    IpcResponse::Error(err)
+                } else {
+                    IpcResponse::McpSessionAttached {
+                        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        protocol_version: rsvu_ipc::IPC_PROTOCOL_VERSION,
+                    }
+                }
+            }
             IpcRequest::McpProxy { ctx, .. } => {
                 if let Err(err) = ctx.validate() {
                     IpcResponse::Error(err)
@@ -131,7 +141,7 @@ impl HandlerState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn handle_query(
+    pub(crate) fn handle_query(
         &self,
         ctx: RequestContext,
         prompt: String,
@@ -201,7 +211,7 @@ impl HandlerState {
         }
     }
 
-    fn handle_search(
+    pub(crate) fn handle_search(
         &self,
         ctx: RequestContext,
         query: String,

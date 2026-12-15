@@ -217,6 +217,12 @@ pub enum IpcRequest {
         /// Raw JSON-RPC message payload.
         message: serde_json::Value,
     },
+    /// Upgrades the current Unix socket connection to full-duplex MCP JSON-RPC NDJSON mode
+    /// bound to the validated explicit `ctx`.
+    AttachMcpSession {
+        /// Explicit caller context (`cwd`, `host`, `session_id`).
+        ctx: RequestContext,
+    },
 }
 
 /// IPC response payloads returned by the daemon.
@@ -276,6 +282,13 @@ pub enum IpcResponse {
     McpProxyResult {
         /// Raw JSON-RPC response payload.
         message: serde_json::Value,
+    },
+    /// Confirms the Unix socket connection has switched to raw MCP JSON-RPC NDJSON framing.
+    McpSessionAttached {
+        /// Daemon package version.
+        server_version: String,
+        /// Negotiated IPC protocol version.
+        protocol_version: u32,
     },
     /// Discriminable IPC error.
     Error(IpcError),
