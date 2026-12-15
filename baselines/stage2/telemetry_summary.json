@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-15T20:49:29Z",
+  "generated_at": "2026-12-15T20:57:44Z",
   "machine": {
     "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
     "arch": "arm64"
@@ -13,36 +13,39 @@
   "steady_17way_footprint": {
     "instances": 17,
     "daemon_instances": 1,
+    "idle_ticks": 12,
     "steady_window_sec": 60,
     "daemon_mib_p50": 5.625,
     "daemon_mib_max": 5.625,
     "forwarder_single_mib_max": 1.954,
-    "forwarders_sum_mib_max": 32.647,
-    "combined_footprint_mib_max": 38.273,
+    "forwarder_single_bytes_max": 2048432,
+    "forwarders_sum_mib_max": 32.71,
+    "combined_footprint_mib_max": 38.335,
+    "combined_footprint_bytes_max": 40197464,
     "daemon_idle_cpu_pct_mean": 0.0,
     "forwarders_idle_cpu_pct_sum_mean": 0.0
   },
   "latency_under_17way_residency": {
     "hook_hot_ipc": {
       "runs": 20,
-      "wall_ms_p50": 8.799,
-      "wall_ms_p95": 9.464,
-      "wall_ms_max": 10.462,
-      "peak_footprint_mib_max": 1.985
+      "wall_ms_p50": 8.212,
+      "wall_ms_p95": 8.951,
+      "wall_ms_max": 9.117,
+      "peak_footprint_mib_max": 1.969
     },
     "hook_cold_ipc": {
       "runs": 20,
-      "wall_ms_p50": 8.401,
-      "wall_ms_p95": 9.005,
-      "wall_ms_max": 9.327,
-      "peak_footprint_mib_max": 1.969
+      "wall_ms_p50": 9.055,
+      "wall_ms_p95": 9.576,
+      "wall_ms_max": 10.291,
+      "peak_footprint_mib_max": 1.985
     },
     "search_ipc": {
       "runs": 20,
-      "wall_ms_p50": 8.297,
-      "wall_ms_p95": 9.388,
-      "wall_ms_max": 9.896,
-      "peak_footprint_mib_max": 2.016
+      "wall_ms_p50": 8.991,
+      "wall_ms_p95": 9.591,
+      "wall_ms_max": 9.731,
+      "peak_footprint_mib_max": 2.047
     }
   },
   "cross_project_isolation": {
@@ -54,10 +57,14 @@
   },
   "failopen_check": {
     "degraded_reason": "daemon_unavailable",
-    "empty_stdout": true
+    "empty_stdout": true,
+    "wall_ms": 6.652,
+    "in_proc_us": 192
   },
   "gates": {
+    "minimum_sample_counts_met": true,
     "single_daemon_under_17way": true,
+    "forwarder_single_footprint_le_2_mib": true,
     "combined_footprint_lt_100_mib": true,
     "hot_hook_p95_lt_30ms": true,
     "cold_hook_p95_lt_150ms": true,

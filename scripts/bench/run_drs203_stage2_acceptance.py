@@ -158,20 +158,44 @@ def sample_footprint_and_cpu(daemon_pid: int, fwd_pids: list[int], out_json: Pat
         if len(parts) == 2 and parts[0].isdigit():
             cpu_by_pid[int(parts[0])] = float(parts[1])
 
-    daemon_mib = by_pid[daemon_pid] / (1024.0 * 1024.0)
-    fwd_mibs = [by_pid[p] / (1024.0 * 1024.0) for p in fwd_pids]
-    combined_mib = daemon_mib + sum(fwd_mibs)
+    daemon_bytes = by_pid[daemon_pid]
+    fwd_bytes_list = [by_pid[p] for p in fwd_pids]
+    fwd_bytes_max = max(fwd_bytes_list)
+    combined_bytes = daemon_bytes + sum(fwd_bytes_list)
+    daemon_mib = daemon_bytes / (1024.0 * 1024.0)
+    fwd_mibs = [b / (1024.0 * 1024.0) for b in fwd_bytes_list]
+    combined_mib = combined_bytes / (1024.0 * 1024.0)
     return {
         "daemon_mib": round(daemon_mib, 3),
         "forwarders_mib_sum": round(sum(fwd_mibs), 3),
         "forwarder_mib_max": round(max(fwd_mibs), 3),
+        "forwarder_bytes_max": fwd_bytes_max,
         "combined_mib": round(combined_mib, 3),
+        "combined_bytes": combined_bytes,
         "daemon_cpu_pct": round(cpu_by_pid.get(daemon_pid, 0.0), 3),
         "forwarders_cpu_pct_sum": round(sum(cpu_by_pid.get(p, 0.0) for p in fwd_pids), 3),
     }
 
 
 def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, Any]:
+    if idle_ticks < 12:
+        raise ValueError(f"idle_ticks must be >= 12 (60s steady window), got {idle_ticks}")
+    if runs < 20:
+        raise ValueError(f"runs must be >= 20 per AGENTS.md/DRS-193 §6, got {runs}")
+
+    build_env = dict(os.environ)
+    build_env.pop("RUSTUP_TOOLCHAIN", None)
+    build_res = subprocess.run(
+        ["cargo", "build", "--release", "--locked"],
+        cwd=repo_root,
+        env=build_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if build_res.returncode != 0:
+        raise RuntimeError(f"Release build failed:\n{build_res.stdout}\n{build_res.stderr}")
+
     rsvu_bin = repo_root / "target/release/rsvu"
     if not rsvu_bin.is_file():
         raise RuntimeError(f"Missing release binary: {rsvu_bin}")
@@ -307,12 +331,15 @@ def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, 
             steady_footprint = {
                 "instances": len(procs),
                 "daemon_instances": len(daemon_pids),
-                "steady_window_sec": idle_ticks * 5,
+                "idle_ticks": len(ticks),
+                "steady_window_sec": len(ticks) * 5,
                 "daemon_mib_p50": pct(sorted(t["daemon_mib"] for t in ticks), 50.0),
                 "daemon_mib_max": round(max(t["daemon_mib"] for t in ticks), 3),
                 "forwarder_single_mib_max": round(max(t["forwarder_mib_max"] for t in ticks), 3),
+                "forwarder_single_bytes_max": max(t["forwarder_bytes_max"] for t in ticks),
                 "forwarders_sum_mib_max": round(max(t["forwarders_mib_sum"] for t in ticks), 3),
                 "combined_footprint_mib_max": round(max(t["combined_mib"] for t in ticks), 3),
+                "combined_footprint_bytes_max": max(t["combined_bytes"] for t in ticks),
                 "daemon_idle_cpu_pct_mean": round(sum(t["daemon_cpu_pct"] for t in ticks) / len(ticks), 3),
                 "forwarders_idle_cpu_pct_sum_mean": round(
                     sum(t["forwarders_cpu_pct_sum"] for t in ticks) / len(ticks), 3
@@ -435,6 +462,7 @@ def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, 
                     )
                     + "\n"
                 )
+            prev_offset = 0
             for idx in range(20):
                 with live_a_jsonl.open("a", encoding="utf-8") as fh:
                     fh.write(
@@ -459,8 +487,18 @@ def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, 
                     },
                     req_id=idx + 1,
                 )
-                if ack.get("payload", {}).get("kind") != "ingest_ack":
-                    raise RuntimeError(f"Project A ingest_hint {idx} failed: {ack}")
+                ack_payload = ack.get("payload", {})
+                committed_msgs = ack_payload.get("committed_messages", 0)
+                committed_off = ack_payload.get("committed_offset", 0)
+                if (
+                    ack_payload.get("kind") != "ingest_ack"
+                    or committed_msgs < 1
+                    or committed_off <= prev_offset
+                ):
+                    raise RuntimeError(
+                        f"Project A ingest_hint {idx} no-op or failed (prev_offset={prev_offset}): {ack}"
+                    )
+                prev_offset = committed_off
 
             b_cache_hits = 0
             b_nonzero_reloads = 0
@@ -482,6 +520,7 @@ def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, 
             empty_rt = tmp / "empty_rt"
             empty_rt.mkdir()
             failopen_audit = tmp / "failopen.json"
+            t_fo0 = time.perf_counter()
             fo_res = subprocess.run(
                 [
                     str(rsvu_bin),
@@ -504,16 +543,23 @@ def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, 
                 env=clean_env,
                 capture_output=True,
                 text=True,
+                timeout=5.0,
                 check=False,
             )
+            fo_elapsed_ms = round((time.perf_counter() - t_fo0) * 1000.0, 3)
             fo_doc = json.loads(failopen_audit.read_text(encoding="utf-8"))
+            fo_in_proc_us = int(fo_doc.get("elapsed_us", 10**9))
             failopen_ok = (
                 fo_res.returncode == 0
                 and fo_res.stdout == ""
                 and fo_doc.get("degraded_reason") == "daemon_unavailable"
+                and fo_elapsed_ms < 250.0
+                and fo_in_proc_us <= 120_000
             )
             if not failopen_ok:
-                raise RuntimeError(f"Fail-open check failed: rc={fo_res.returncode}, audit={fo_doc}")
+                raise RuntimeError(
+                    f"Fail-open check failed: rc={fo_res.returncode}, wall_ms={fo_elapsed_ms}, audit={fo_doc}"
+                )
 
         finally:
             for p in procs:
@@ -553,8 +599,19 @@ def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, 
     search_sum = summarize_timings(search_samples)
 
     gates = {
+        "minimum_sample_counts_met": (
+            steady_footprint["idle_ticks"] >= 12
+            and hot_sum["runs"] >= 20
+            and cold_sum["runs"] >= 20
+            and search_sum["runs"] >= 20
+        ),
         "single_daemon_under_17way": steady_footprint["daemon_instances"] == 1,
-        "combined_footprint_lt_100_mib": steady_footprint["combined_footprint_mib_max"] < 100.0,
+        "forwarder_single_footprint_le_2_mib": (
+            steady_footprint["forwarder_single_bytes_max"] <= 2 * 1024 * 1024
+        ),
+        "combined_footprint_lt_100_mib": (
+            steady_footprint["combined_footprint_bytes_max"] < 100 * 1024 * 1024
+        ),
         "hot_hook_p95_lt_30ms": hot_sum["wall_ms_p95"] < 30.0,
         "cold_hook_p95_lt_150ms": cold_sum["wall_ms_p95"] < 150.0,
         "search_p95_lt_80ms": search_sum["wall_ms_p95"] < 80.0,
@@ -587,7 +644,12 @@ def run_acceptance(repo_root: Path, *, idle_ticks: int, runs: int) -> dict[str, 
             "project_b_nonzero_reloads": b_nonzero_reloads,
             "project_b_nonzero_scans": b_nonzero_scans,
         },
-        "failopen_check": {"degraded_reason": fo_doc.get("degraded_reason"), "empty_stdout": True},
+        "failopen_check": {
+            "degraded_reason": fo_doc.get("degraded_reason"),
+            "empty_stdout": True,
+            "wall_ms": fo_elapsed_ms,
+            "in_proc_us": fo_in_proc_us,
+        },
         "gates": gates,
         "all_gates_passed": all_passed,
     }
@@ -597,6 +659,8 @@ def write_markdown_report(summary: dict[str, Any], out_md: Path) -> None:
     fp = summary["steady_17way_footprint"]
     lat = summary["latency_under_17way_residency"]
     iso = summary["cross_project_isolation"]
+    fo = summary["failopen_check"]
+    n_runs = lat["hook_hot_ipc"]["runs"]
     lines = [
         "# DRS-203 阶段 2 共享服务并发内存、竞态矩阵与全链路验收报告",
         "",
@@ -605,19 +669,19 @@ def write_markdown_report(summary: dict[str, Any], out_md: Path) -> None:
         f"- **运行平台**：`{summary['machine']['platform']}` (`{summary['machine']['arch']}`)",
         f"- **冻结真值目录 SHA-256 校验**：`unchanged={summary['frozen_corpus_sha256']['unchanged']}` (`{summary['frozen_corpus_sha256']['post']}`)",
         "",
-        "## 1. 17 路并发 MCP（10 Cursor + 6 Codex + 1 Grok）稳态 `physical footprint`（60 秒同步采样）",
+        f"## 1. 17 路并发 MCP（10 Cursor + 6 Codex + 1 Grok）稳态 `physical footprint`（{fp['steady_window_sec']} 秒同步采样）",
         "",
         f"- **并发冷启动核心实例数**：`{fp['daemon_instances']}`（唯一单实例，零双核并发）",
-        f"- **稳态驻留窗口**：`{fp['steady_window_sec']} s`（12 ticks × 5s，`footprint -j` 同步采样 18 进程）",
+        f"- **稳态驻留窗口**：`{fp['steady_window_sec']} s`（{fp['idle_ticks']} ticks × 5s，`footprint -j` 同步采样 18 进程）",
         "",
         "| 指标 | Stage 2 目标 | rsvu `--release` 实测 | `v0.25.5` S5 同口径基线 |",
         "| --- | ---: | ---: | ---: |",
         f"| 核心守护进程 `footprint` (P50 / Max) | - | {fp['daemon_mib_p50']} / {fp['daemon_mib_max']} MiB | - |",
-        f"| 17 路 `mcp-stdio` 单进程 Max / 合计 Max | ≤ 2 MiB/路 | {fp['forwarder_single_mib_max']} MiB / {fp['forwarders_sum_mib_max']} MiB | - |",
-        f"| **1 核心 + 17 转发合计峰值 `footprint`** | **< 100.0 MiB** | **{fp['combined_footprint_mib_max']} MiB** | **1518.8 MiB** |",
+        f"| 17 路 `mcp-stdio` 单进程 Max / 合计 Max | ≤ 2 MiB/路 | {fp['forwarder_single_mib_max']} MiB ({fp['forwarder_single_bytes_max']} B) / {fp['forwarders_sum_mib_max']} MiB | - |",
+        f"| **1 核心 + 17 转发合计峰值 `footprint`** | **< 100.0 MiB** | **{fp['combined_footprint_mib_max']} MiB** ({fp['combined_footprint_bytes_max']} B) | **1518.8 MiB** |",
         f"| 空闲期 CPU 均值（核心 / 17 转发合计） | 无轮询风暴 | {fp['daemon_idle_cpu_pct_mean']}% / {fp['forwarders_idle_cpu_pct_sum_mean']}% | 0.00% |",
         "",
-        "## 2. 17 路驻留下的共享服务全链路延迟（`--release --locked`, `N = 20`）",
+        f"## 2. 17 路驻留下的共享服务全链路延迟（`--release --locked`, `N = {n_runs}`）",
         "",
         "| 场景 | Stage 2 SLO | P50 (ms) | P95 (ms) | Max (ms) | 进程峰值内存 (MiB) |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
@@ -628,7 +692,7 @@ def write_markdown_report(summary: dict[str, Any], out_md: Path) -> None:
         "## 3. 跨项目隔离、故障注入矩阵与快速降级验收",
         "",
         f"- **项目 A 连续写入 vs 项目 B 零重载隔离**：向项目 A 连续推送 `{iso['project_a_online_ingests']}` 次 `IngestHint`（`online`）并收到 `IngestAck` 后，项目 B 执行 `{iso['project_b_queries']}` 次热查询全部命中缓存（`cache_hits={iso['project_b_cache_hits']}/{iso['project_b_queries']}`），`cache_reloads_by_project` 非零次数 = `{iso['project_b_nonzero_reloads']}`，`experience_rows_scanned` 非零次数 = `{iso['project_b_nonzero_scans']}`。",
-        f"- **无守护进程快速降级**：`empty_stdout={summary['failopen_check']['empty_stdout']}`，`degraded_reason={summary['failopen_check']['degraded_reason']}`，退出码 = `0`。",
+        f"- **无守护进程快速降级**：`empty_stdout={fo['empty_stdout']}`，`degraded_reason={fo['degraded_reason']}`，wall 耗时 = `{fo['wall_ms']} ms`（进程内 `{fo['in_proc_us']} us`），退出码 = `0`。",
         "- **协议竞态、取消与滚动升级矩阵（`cargo test --workspace --release --locked` 全通过）**：",
         "  - 17 路并发冷启动单守护进程与滚动升级后 17/17 透明重连（`e2e_17way_concurrent_cold_start_and_rolling_upgrade_transparent_recovery`）",
         "  - 响应写回瞬间断线竞态精确单次投递零重复（`e2e_response_writeback_disconnect_race_exact_once_no_dup`）",
@@ -645,9 +709,11 @@ def write_markdown_report(summary: dict[str, Any], out_md: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run DRS-203 Stage 2 acceptance verification.")
-    parser.add_argument("--idle-ticks", type=int, default=12, help="Number of 5s idle ticks (default: 12 = 60s).")
-    parser.add_argument("--runs", type=int, default=20, help="Latency sample size per scenario (default: 20).")
+    parser.add_argument("--idle-ticks", type=int, default=12, help="Number of 5s idle ticks (>= 12, default: 12 = 60s).")
+    parser.add_argument("--runs", type=int, default=20, help="Latency sample size per scenario (>= 20, default: 20).")
     args = parser.parse_args()
+    if args.idle_ticks < 12 or args.runs < 20:
+        parser.error("--idle-ticks must be >= 12 and --runs must be >= 20")
 
     repo_root = Path(__file__).resolve().parents[2]
     out_dir = repo_root / "baselines/stage2"
