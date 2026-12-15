@@ -145,8 +145,16 @@ CREATE TABLE IF NOT EXISTS decisions (
     rule_version        INTEGER NOT NULL CHECK (rule_version >= 1),
     summary_text        TEXT NOT NULL
 );
+DROP INDEX IF EXISTS idx_decisions_global_active;
 CREATE INDEX IF NOT EXISTS idx_decisions_repo_status
     ON decisions (repo_id, scope_kind, status, topic_key);
+CREATE INDEX IF NOT EXISTS idx_decisions_repo_confirmed
+    ON decisions (repo_id, scope_kind, status, confirmation_state, valid_from DESC);
+CREATE INDEX IF NOT EXISTS idx_decisions_worktree_active
+    ON decisions (repo_id, scope_kind, worktree_id, status, valid_from DESC);
+CREATE INDEX IF NOT EXISTS idx_decisions_global_only_active
+    ON decisions (scope_kind, status, confirmation_state, valid_from DESC)
+    WHERE scope_kind = 'global';
 
 CREATE TABLE IF NOT EXISTS decision_evidence (
     decision_id         TEXT NOT NULL,

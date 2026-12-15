@@ -1,0 +1,23 @@
+[package]
+name = "rsvu-experience"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rsvu-core = { path = "../rsvu-core" }
+rsvu-ingest = { path = "../rsvu-ingest" }
+rsvu-sqlite-ffi = { path = "../rsvu-sqlite-ffi" }
+rsvu-storage = { path = "../rsvu-storage" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

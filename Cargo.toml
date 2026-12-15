@@ -6,6 +6,7 @@ members = [
     "crates/rsvu-sqlite-ffi",
     "crates/rsvu-storage",
     "crates/rsvu-ingest",
+    "crates/rsvu-experience",
     "crates/rsvu-cli",
 ]
 

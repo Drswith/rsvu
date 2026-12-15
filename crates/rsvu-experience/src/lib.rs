@@ -1,0 +1,30 @@
+//! Prefix-freeze sliding-window experience extraction, deterministic `TopicKey` merge,
+//! and version-audited project / `hook-prompt` recall (`DRS-199`).
+#![forbid(unsafe_code)]
+
+pub(crate) mod action_eval;
+pub mod analyzer;
+pub(crate) mod anchor_extract;
+pub(crate) mod codex_extract;
+pub mod model;
+pub mod privacy;
+pub mod query_cache;
+pub(crate) mod rank_format;
+pub mod topic_merge;
+pub(crate) mod topic_store;
+pub(crate) mod window_sql;
+pub mod window_tx;
+
+pub use analyzer::{TurnActionInput, TurnInput, analyze_turn_slice, truncate_tool_output};
+pub use codex_extract::ingest_codex_file_and_extract;
+pub use model::{
+    AuditMetrics, AuditSnapshot, CandidatePolarity, CodexExperienceIngestReport, ConfirmationState,
+    DEFAULT_RULE_VERSION_NUM, DecisionScope, EvidencePointer, ExtractedCandidate,
+    HookPromptResponse, IngestExtractMode, ProjectQueryRequest, QueryMode, RecalledDecision,
+    UnanchoredConflict, WindowBudget, WindowExtractReport,
+};
+pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
+pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
+pub use window_tx::{
+    EXTRACTOR_RULE_VERSION, commit_ingest_and_experience_atomic, recompute_session_experience_in_tx,
+};
