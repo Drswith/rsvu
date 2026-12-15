@@ -89,6 +89,7 @@ pub fn evaluate_fts_tokenizers(
             byte_offset: ByteOffset::new(0),
             fingerprint: "eval".to_owned(),
             parser_version: 1,
+            db_cursor: None,
         };
         pool.with_writer(|w| {
             let _ = commit_source_batch(
@@ -141,10 +142,19 @@ pub fn evaluate_fts_tokenizers(
             for case in cases {
                 let fts_expr = format_fts_and_query(&case.query_text);
                 let t0 = Instant::now();
-                let top5: Vec<String> = match stmt.query_map(params![fts_expr], |row| row.get(0)) {
-                    Ok(rows) => rows.filter_map(Result::ok).collect(),
-                    Err(_) => Vec::new(),
-                };
+                let mut top5 = Vec::new();
+                let rows = stmt
+                    .query_map(params![fts_expr], |row| row.get::<_, String>(0))
+                    .map_err(|e| RsvuError::Storage {
+                        category: "fts_query_exec",
+                        detail: e.to_string(),
+                    })?;
+                for r in rows {
+                    top5.push(r.map_err(|e| RsvuError::Storage {
+                        category: "fts_query_row",
+                        detail: e.to_string(),
+                    })?);
+                }
                 let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                 latencies_us.push(elapsed_us);
                 let hit = top5.iter().any(|id| id == &case.expected_message_id);

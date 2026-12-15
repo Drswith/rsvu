@@ -77,7 +77,7 @@ const DEFAULT_RULES: &[RuleSpec] = &[
     },
     RuleSpec {
         name: "BEARER_AUTH",
-        required_literals: &["bearer "],
+        required_literals: &["bearer"],
         pattern: r"(?i)\bbearer\s+[A-Za-z0-9_\-\.~+/]+=*",
     },
     RuleSpec {

@@ -284,6 +284,7 @@ fn frozen_v1_canary_secrets_and_private_paths_never_reach_sqlite_or_fts()
     let opts = IngestOptions {
         batch_size: 64,
         path_prefix_remap: Some((PathBuf::from("/workspace"), ws_root)),
+        ..IngestOptions::default()
     };
     let out = ingest_codex_jsonl_file_with_options(
         &pool,
@@ -335,6 +336,15 @@ fn frozen_v1_canary_secrets_and_private_paths_never_reach_sqlite_or_fts()
             )
             .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?;
         assert_eq!(leaked_private, 0);
+
+        let leaked_actions: i64 = r
+            .query_row(
+                "SELECT COUNT(*) FROM actions WHERE rel_path LIKE '%.private%' OR command_name LIKE '%.private%' OR command_name LIKE '%RSVU_CANARY_SECRET%'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?;
+        assert_eq!(leaked_actions, 0);
         Ok(())
     })?;
     Ok(())
@@ -466,6 +476,10 @@ fn fts5_tokenizer_selection_demonstrates_code_zh_advantage_on_synth_and_frozen_v
         .ok_or("missing frozen rsvu_code_zh")?;
 
     assert_eq!(f_cz.total_queries, 43);
+    assert!(f_cz.raw_corpus_bytes > 50_000_000);
+    assert!(f_cz.fts_index_bytes > 0);
+    assert!(f_uni.fts_index_bytes > 0);
+    assert!(f_tri.fts_index_bytes > 0);
     assert!(f_cz.hits_at_5 > f_uni.hits_at_5);
     assert!(f_cz.hits_at_5 > f_tri.hits_at_5);
     assert_eq!(f_cz.slice_breakdown["zh_bigram"].hits, 6);

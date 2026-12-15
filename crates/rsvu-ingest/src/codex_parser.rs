@@ -59,7 +59,7 @@ struct Envelope {
     timestamp: Option<Value>,
     #[serde(default)]
     payload: Option<Value>,
-    // Flat schema compatibility fields
+    // Flat schema compatibility fields (only used when `type` is absent and content/action is set)
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -104,6 +104,7 @@ pub(crate) fn parse_codex_line(
             let session_id = pl
                 .and_then(|m| m.get("session_id").or_else(|| m.get("id")))
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or("codex-default")
                 .to_owned();
             let cwd = pl
@@ -132,7 +133,11 @@ pub(crate) fn parse_codex_line(
                         .and_then(Value::as_str)
                         .unwrap_or("user")
                         .to_owned();
-                    let message_id = pl.get("id").and_then(Value::as_str).map(str::to_owned);
+                    let message_id = pl
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
                     let content = pl
                         .get("content")
                         .map(extract_content_text)
@@ -153,8 +158,8 @@ pub(crate) fn parse_codex_line(
                         .get("call_id")
                         .or_else(|| pl.get("id"))
                         .and_then(Value::as_str)
-                        .unwrap_or("call-unknown")
-                        .to_owned();
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(|| format!("call-off-{line_offset}"), str::to_owned);
                     let name = pl
                         .get("name")
                         .and_then(Value::as_str)
@@ -173,16 +178,23 @@ pub(crate) fn parse_codex_line(
                     })
                 }
                 Some("function_call_output") => {
+                    let raw_call_id = pl
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty());
                     let id = pl
                         .get("id")
                         .and_then(Value::as_str)
-                        .unwrap_or("out-unknown")
-                        .to_owned();
-                    let call_id = pl
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(id.as_str())
-                        .to_owned();
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(
+                            || match raw_call_id {
+                                Some(cid) => format!("out-{cid}-off-{line_offset}"),
+                                None => format!("out-off-{line_offset}"),
+                            },
+                            str::to_owned,
+                        );
+                    let call_id = raw_call_id
+                        .map_or_else(|| format!("call-off-{line_offset}"), str::to_owned);
                     let output = pl
                         .get("output")
                         .and_then(Value::as_str)
@@ -200,7 +212,11 @@ pub(crate) fn parse_codex_line(
                 _ => Ok(ParsedCodexEvent::Ignored),
             }
         }
-        _ => {
+        Some(_) => Ok(ParsedCodexEvent::Ignored),
+        None => {
+            if env.content.is_none() && env.action.is_none() {
+                return Ok(ParsedCodexEvent::Ignored);
+            }
             let content = env
                 .content
                 .as_ref()
@@ -216,7 +232,7 @@ pub(crate) fn parse_codex_line(
             });
             Ok(ParsedCodexEvent::Message {
                 session_id: env.session_id,
-                message_id: env.id,
+                message_id: env.id.filter(|s| !s.trim().is_empty()),
                 turn_seq: env.turn_seq,
                 role: env.role.unwrap_or_else(|| "user".to_owned()),
                 cwd: env.cwd,

@@ -1,25 +1,40 @@
-//! Streaming `ByteOffset` incremental reader and anomaly reconciler for Codex JSONL files.
+//! Streaming `ByteOffset` incremental reader and crash-safe reconciler for Codex JSONL files.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, SessionId, SourceId};
-use rsvu_sqlite_ffi::release_reclaimable_memory;
+use rsvu_core::{ByteOffset, RepoId, ResolvedScope, RsvuError, SessionId, SourceId, WorktreeId};
 use rsvu_storage::{
-    IngestCommitReport, SourceBatch, SourceCursor, StoragePool, commit_source_batch,
+    IngestCommitReport, PersistedIngestState, SourceBatch, StoragePool, commit_source_batch,
     load_source_cursor, load_source_resume_state, purge_source_rows_except,
 };
 
+use crate::codex_batch::{
+    CODEX_HOST, CODEX_PARSER_VERSION as BATCH_PARSER_VERSION, RECONCILING_FINGERPRINT,
+    build_cursor, compute_file_identity, flush_events_with_nomem_shrink, hash_prefix, merge_report,
+    trim_ascii_line,
+};
 use crate::codex_parser::{hex_digest, parse_codex_line};
-use crate::codex_stage::{ActiveStreamState, StageContext, StagedChunk, apply_parsed_event};
+use crate::codex_stage::{ActiveStreamState, EventDelta, StageContext, apply_parsed_event};
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
 /// Current Codex JSONL parser schema version; bumping triggers automatic source reconciliation.
-pub const CODEX_PARSER_VERSION: u32 = 1;
-const CODEX_HOST: &str = "codex";
+pub const CODEX_PARSER_VERSION: u32 = BATCH_PARSER_VERSION;
+
+/// Fault-injection hook used by integration tests to simulate crashes during multi-batch reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IngestFaultHook {
+    /// Normal uninterrupted execution.
+    #[default]
+    None,
+    /// Abort immediately after flushing the first intermediate batch of a full reconciliation.
+    AbortAfterFirstReconcileBatch,
+    /// Abort immediately after all reconciliation batches are staged, before `purge_source_rows_except`.
+    AbortBeforeReconcilePurge,
+}
 
 /// Runtime tuning options for [`ingest_codex_jsonl_file_with_options`].
 #[derive(Debug, Clone)]
@@ -28,6 +43,8 @@ pub struct IngestOptions {
     pub batch_size: usize,
     /// Optional `(logical_prefix, physical_prefix)` remap applied to record `cwd` before scope resolution.
     pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
+    /// Crash-simulation hook (defaults to [`IngestFaultHook::None`]).
+    pub fault_hook: IngestFaultHook,
 }
 
 impl Default for IngestOptions {
@@ -35,6 +52,7 @@ impl Default for IngestOptions {
         Self {
             batch_size: 256,
             path_prefix_remap: None,
+            fault_hook: IngestFaultHook::None,
         }
     }
 }
@@ -69,19 +87,23 @@ impl ReconcileTracker {
         }
     }
 
-    fn record_chunk(&mut self, chunk: &StagedChunk) {
-        for s in &chunk.sessions {
-            self.sessions.insert(s.session_id.as_str().to_owned());
-        }
-        for m in &chunk.messages {
-            self.messages.insert((
-                m.session_id.as_str().to_owned(),
-                m.message_id.as_str().to_owned(),
-            ));
-        }
-        for a in &chunk.actions {
-            self.actions
-                .insert((a.session_id.as_str().to_owned(), a.action_id.clone()));
+    fn record_slice(&mut self, events: &[EventDelta]) {
+        for ev in events {
+            if let Some(s) = &ev.session {
+                self.sessions.insert(s.session_id.as_str().to_owned());
+            }
+            if let Some(m) = &ev.message {
+                self.sessions.insert(m.session_id.as_str().to_owned());
+                self.messages.insert((
+                    m.session_id.as_str().to_owned(),
+                    m.message_id.as_str().to_owned(),
+                ));
+            }
+            if let Some(a) = &ev.action {
+                self.sessions.insert(a.session_id.as_str().to_owned());
+                self.actions
+                    .insert((a.session_id.as_str().to_owned(), a.action_id.clone()));
+            }
         }
     }
 }
@@ -108,7 +130,7 @@ pub fn ingest_codex_jsonl_file(
     )
 }
 
-/// Incrementally ingests or reconciles a Codex JSONL file with custom batch and remap options.
+/// Incrementally ingests or reconciles a Codex JSONL file with custom batch, remap, and test options.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_codex_jsonl_file_with_options(
     pool: &StoragePool,
@@ -140,7 +162,7 @@ pub fn ingest_codex_jsonl_file_with_options(
     let file_len = meta.len();
     let file_identity = compute_file_identity(jsonl_path, &meta);
 
-    let (prev_cursor, resume_opt) = pool.with_reader(|r| {
+    let (prev_cursor, fallback_resume) = pool.with_reader(|r| {
         let cur = load_source_cursor(r, CODEX_HOST, source_id)?;
         let res = load_source_resume_state(r, CODEX_HOST, source_id)?;
         Ok((cur, res))
@@ -160,8 +182,16 @@ pub fn ingest_codex_jsonl_file_with_options(
     };
 
     if let Some(prev) = &prev_cursor {
+        let persisted_state: Option<PersistedIngestState> = prev
+            .db_cursor
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        let was_reconciling = persisted_state.as_ref().is_some_and(|s| s.reconciling)
+            || prev.fingerprint == RECONCILING_FINGERPRINT;
+
         let prev_pos = prev.byte_offset.as_u64();
-        if prev.file_identity == file_identity
+        if !was_reconciling
+            && prev.file_identity == file_identity
             && prev.parser_version == CODEX_PARSER_VERSION
             && file_len >= prev_pos
         {
@@ -176,23 +206,8 @@ pub fn ingest_codex_jsonl_file_with_options(
                         commit: IngestCommitReport::default(),
                     });
                 }
-                let active_state = match resume_opt {
-                    Some(res) => ActiveStreamState {
-                        session_id: res.session_id,
-                        scope: ResolvedScope {
-                            repo_id: res.repo_id,
-                            worktree_id: res.worktree_id,
-                            subpath: res.subpath,
-                            is_git: true,
-                        },
-                        turn_seq: res.last_turn_seq,
-                    },
-                    None => ActiveStreamState {
-                        session_id: SessionId::parse("codex-default")?,
-                        scope: default_scope.clone(),
-                        turn_seq: 0,
-                    },
-                };
+                let active_state =
+                    restore_active_state(persisted_state, fallback_resume, default_scope)?;
                 return ingest_from_offset(
                     pool,
                     &mut file,
@@ -202,7 +217,7 @@ pub fn ingest_codex_jsonl_file_with_options(
                     hasher_at_cursor,
                     active_state,
                     &stage_ctx,
-                    opts.batch_size,
+                    opts,
                     false,
                 );
             }
@@ -213,6 +228,7 @@ pub fn ingest_codex_jsonl_file_with_options(
         session_id: SessionId::parse("codex-default")?,
         scope: default_scope.clone(),
         turn_seq: 0,
+        excluded: false,
     };
     ingest_from_offset(
         pool,
@@ -223,9 +239,48 @@ pub fn ingest_codex_jsonl_file_with_options(
         Sha256::new(),
         fresh_state,
         &stage_ctx,
-        opts.batch_size,
+        opts,
         prev_cursor.is_some(),
     )
+}
+
+fn restore_active_state(
+    persisted: Option<PersistedIngestState>,
+    fallback: Option<rsvu_storage::SourceResumeState>,
+    default_scope: &ResolvedScope,
+) -> Result<ActiveStreamState, RsvuError> {
+    if let Some(p) = persisted {
+        return Ok(ActiveStreamState {
+            session_id: SessionId::parse(&p.active_session_id)?,
+            scope: ResolvedScope {
+                repo_id: RepoId::parse(&p.active_repo_id)?,
+                worktree_id: WorktreeId::parse(&p.active_worktree_id)?,
+                subpath: p.active_subpath,
+                is_git: p.active_is_git,
+            },
+            turn_seq: p.active_turn_seq,
+            excluded: p.active_excluded,
+        });
+    }
+    if let Some(res) = fallback {
+        return Ok(ActiveStreamState {
+            session_id: res.session_id,
+            scope: ResolvedScope {
+                repo_id: res.repo_id,
+                worktree_id: res.worktree_id,
+                subpath: res.subpath,
+                is_git: true,
+            },
+            turn_seq: res.last_turn_seq,
+            excluded: false,
+        });
+    }
+    Ok(ActiveStreamState {
+        session_id: SessionId::parse("codex-default")?,
+        scope: default_scope.clone(),
+        turn_seq: 0,
+        excluded: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,7 +293,7 @@ fn ingest_from_offset(
     mut running_hasher: Sha256,
     mut state: ActiveStreamState,
     ctx: &StageContext<'_>,
-    batch_size: usize,
+    opts: &IngestOptions,
     reconcile_full_source: bool,
 ) -> Result<FileIngestOutcome, RsvuError> {
     file.seek(SeekFrom::Start(start_offset))
@@ -251,13 +306,12 @@ fn ingest_from_offset(
     let mut raw_line = Vec::with_capacity(4096);
     let mut cursor_pos = start_offset;
     let mut pending_incomplete_bytes = 0_usize;
-    let mut active_excluded = false;
 
-    let batch_limit = batch_size.max(1);
-    let mut chunk = StagedChunk::default();
+    let batch_limit = opts.batch_size.max(1);
+    let mut pending_events: Vec<EventDelta> = Vec::with_capacity(batch_limit.min(256));
     let mut tracker = reconcile_full_source.then(ReconcileTracker::new);
     let mut total_commit = IngestCommitReport::default();
-    let mut committed_any_batch = false;
+    let mut needs_final_purge = false;
 
     loop {
         raw_line.clear();
@@ -286,56 +340,98 @@ fn ingest_from_offset(
         }
 
         let ev = parse_codex_line(trimmed, line_offset, ctx.now_unix)?;
-        apply_parsed_event(
+        let delta = apply_parsed_event(
             ev,
             line_offset,
             line_len,
+            cursor_pos,
+            hex_digest(running_hasher.clone()),
             ctx,
             &mut state,
-            &mut active_excluded,
-            &mut chunk,
         )?;
+        pending_events.push(delta);
 
-        if chunk.messages.len() >= batch_limit {
-            chunk.end_offset = cursor_pos;
-            chunk.end_hash_hex = hex_digest(running_hasher.clone());
+        let staged_msgs = pending_events
+            .iter()
+            .filter(|e| e.message.is_some())
+            .count();
+        if staged_msgs >= batch_limit {
             if let Some(tr) = tracker.as_mut() {
-                tr.record_chunk(&chunk);
+                tr.record_slice(&pending_events);
             }
-            let r = flush_chunk_with_nomem_shrink(
+            let out = flush_events_with_nomem_shrink(
                 pool,
                 source_id,
                 file_identity,
-                &chunk,
+                &pending_events,
                 ctx.now_unix,
                 false,
+                reconcile_full_source,
             )?;
-            merge_report(&mut total_commit, r);
-            committed_any_batch = true;
-            chunk = StagedChunk::default();
+            merge_report(&mut total_commit, out.report);
+            needs_final_purge |= reconcile_full_source;
+            pending_events.clear();
+
+            if reconcile_full_source
+                && opts.fault_hook == IngestFaultHook::AbortAfterFirstReconcileBatch
+            {
+                return Err(RsvuError::Cancelled);
+            }
         }
     }
 
-    let single_shot_reconcile = reconcile_full_source && !committed_any_batch;
-    chunk.end_offset = cursor_pos;
-    chunk.end_hash_hex = hex_digest(running_hasher);
+    let final_hash_hex = hex_digest(running_hasher);
+    let final_snapshot = state.snapshot(false);
+    let single_shot_reconcile = reconcile_full_source && !needs_final_purge;
+
     if let Some(tr) = tracker.as_mut() {
-        tr.record_chunk(&chunk);
+        tr.record_slice(&pending_events);
     }
 
-    let r = flush_chunk_with_nomem_shrink(
-        pool,
-        source_id,
-        file_identity,
-        &chunk,
-        ctx.now_unix,
-        single_shot_reconcile,
-    )?;
-    merge_report(&mut total_commit, r);
+    if !pending_events.is_empty() {
+        let out = flush_events_with_nomem_shrink(
+            pool,
+            source_id,
+            file_identity,
+            &pending_events,
+            ctx.now_unix,
+            single_shot_reconcile,
+            reconcile_full_source && !single_shot_reconcile,
+        )?;
+        merge_report(&mut total_commit, out.report);
+        needs_final_purge |= out.needs_final_purge;
+    } else if !reconcile_full_source || single_shot_reconcile {
+        let cur = build_cursor(
+            file_identity,
+            cursor_pos,
+            final_hash_hex.clone(),
+            &final_snapshot,
+        )?;
+        let r = pool.with_writer(|w| {
+            commit_source_batch(
+                w,
+                CODEX_HOST,
+                source_id,
+                &SourceBatch {
+                    sessions: &[],
+                    messages: &[],
+                    actions: &[],
+                    action_exit_updates: &[],
+                    new_cursor: &cur,
+                    now_unix: ctx.now_unix,
+                    reconcile_full_source: single_shot_reconcile,
+                },
+            )
+        })?;
+        merge_report(&mut total_commit, r);
+    }
 
-    if let Some(tr) = tracker
-        && !single_shot_reconcile
-    {
+    if needs_final_purge && let Some(tr) = tracker {
+        if opts.fault_hook == IngestFaultHook::AbortBeforeReconcilePurge {
+            return Err(RsvuError::Cancelled);
+        }
+        let final_cursor =
+            build_cursor(file_identity, cursor_pos, final_hash_hex, &final_snapshot)?;
         let (deleted, bumped) = pool.with_writer(|w| {
             purge_source_rows_except(
                 w,
@@ -344,6 +440,8 @@ fn ingest_from_offset(
                 &tr.sessions,
                 &tr.messages,
                 &tr.actions,
+                &final_cursor,
+                ctx.now_unix,
             )
         })?;
         total_commit.messages_deleted += deleted;
@@ -357,124 +455,4 @@ fn ingest_from_offset(
         pending_incomplete_bytes,
         commit: total_commit,
     })
-}
-
-fn flush_chunk_with_nomem_shrink(
-    pool: &StoragePool,
-    source_id: &SourceId,
-    file_identity: &str,
-    chunk: &StagedChunk,
-    now_unix: i64,
-    reconcile_full_source: bool,
-) -> Result<IngestCommitReport, RsvuError> {
-    let cursor = SourceCursor {
-        file_identity: file_identity.to_owned(),
-        byte_offset: ByteOffset::new(chunk.end_offset),
-        fingerprint: chunk.end_hash_hex.clone(),
-        parser_version: CODEX_PARSER_VERSION,
-    };
-
-    let res = pool.with_writer(|w| {
-        commit_source_batch(
-            w,
-            CODEX_HOST,
-            source_id,
-            &SourceBatch {
-                sessions: &chunk.sessions,
-                messages: &chunk.messages,
-                actions: &chunk.actions,
-                action_exit_updates: &chunk.action_exits,
-                new_cursor: &cursor,
-                now_unix,
-                reconcile_full_source,
-            },
-        )
-    });
-
-    if let Err(err) = res {
-        if !matches!(err, RsvuError::SqliteNoMem { .. }) {
-            return Err(err);
-        }
-        let _ = release_reclaimable_memory(4 * 1024 * 1024);
-        return pool.with_writer(|w| {
-            commit_source_batch(
-                w,
-                CODEX_HOST,
-                source_id,
-                &SourceBatch {
-                    sessions: &chunk.sessions,
-                    messages: &chunk.messages,
-                    actions: &chunk.actions,
-                    action_exit_updates: &chunk.action_exits,
-                    new_cursor: &cursor,
-                    now_unix,
-                    reconcile_full_source,
-                },
-            )
-        });
-    }
-    res
-}
-
-fn merge_report(total: &mut IngestCommitReport, add: IngestCommitReport) {
-    total.messages_upserted += add.messages_upserted;
-    total.messages_unchanged += add.messages_unchanged;
-    total.messages_deleted += add.messages_deleted;
-    total.actions_upserted += add.actions_upserted;
-    total.scopes_version_bumped += add.scopes_version_bumped;
-}
-
-fn hash_prefix(file: &mut File, len: u64) -> Result<(String, Sha256), RsvuError> {
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| RsvuError::Storage {
-            category: "jsonl_seek",
-            detail: e.kind().to_string(),
-        })?;
-    let mut hasher = Sha256::new();
-    let mut remaining = len;
-    let mut buf = [0_u8; 32 * 1024];
-    while remaining > 0 {
-        let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-        let n = file
-            .read(&mut buf[..to_read])
-            .map_err(|e| RsvuError::Storage {
-                category: "jsonl_prefix_read",
-                detail: e.kind().to_string(),
-            })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        remaining = remaining.saturating_sub(n as u64);
-    }
-    let hex = hex_digest(hasher.clone());
-    Ok((hex, hasher))
-}
-
-fn compute_file_identity(path: &Path, meta: &fs::Metadata) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = path;
-        format!("unix:{}:{}", meta.dev(), meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        let mut h = Sha256::new();
-        h.update(path.as_os_str().to_string_lossy().as_bytes());
-        format!("path:{}", hex_digest(h))
-    }
-}
-
-fn trim_ascii_line(bytes: &[u8]) -> &[u8] {
-    let mut end = bytes.len();
-    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
-        end -= 1;
-    }
-    let mut start = 0;
-    while start < end && matches!(bytes[start], b' ' | b'\t') {
-        start += 1;
-    }
-    &bytes[start..end]
 }

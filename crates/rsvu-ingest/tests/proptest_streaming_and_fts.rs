@@ -1,4 +1,5 @@
-//! Mandatory `AGENTS.md` §4.3 property tests for JSONL random chunking, FTS5 UTF-8 boundaries, and redaction parity.
+//! Mandatory `AGENTS.md` §4.3 property tests for JSONL random chunking, independent oracles,
+//! FTS5 UTF-8 boundaries, and redaction parity.
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
@@ -29,16 +30,18 @@ fn open_code_zh_pool(path: &std::path::Path) -> Result<StoragePool, TestCaseErro
 }
 
 #[test]
-fn proptest_jsonl_random_chunk_resume_matches_single_pass_exact()
+fn proptest_jsonl_random_chunk_resume_matches_single_pass_and_independent_oracles()
 -> Result<(), Box<dyn std::error::Error>> {
+    // Each step: (session_slot 0..2, role, ascii text, emit tool call/output without id, force excluded session)
     let record_strategy = prop::collection::vec(
         (
-            "[a-z]{3,8}",
+            0_usize..3,
             prop::sample::select(vec!["user", "assistant"]),
-            "[\\PC]{0,120}",
+            "[a-zA-Z0-9 ]{0,80}",
+            any::<bool>(),
             any::<bool>(),
         ),
-        1..16,
+        1..14,
     );
     let chunk_sizes_strategy = prop::collection::vec(1_usize..=4096_usize, 1..24);
     let tail_cut_strategy = any::<Option<usize>>();
@@ -49,32 +52,51 @@ fn proptest_jsonl_random_chunk_resume_matches_single_pass_exact()
         |(rows, chunk_sizes, tail_cut)| {
             let tmp = tempfile::tempdir().map_err(|e| TestCaseError::fail(e.to_string()))?;
             let repo_dir = tmp.path().join("repo");
+            let excluded_dir = tmp.path().join("secret_work/.ssh");
             std::fs::create_dir_all(repo_dir.join(".git"))
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            std::fs::create_dir_all(&excluded_dir)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let scope = resolve_scope(&repo_dir).map_err(|e| TestCaseError::fail(e.to_string()))?;
 
             let mut full_stream = Vec::new();
-            let meta_line = serde_json::json!({
-                "timestamp": "2026-12-10T09:00:00Z",
-                "type": "session_meta",
-                "payload": {
-                    "session_id": "prop-sess-main",
-                    "cwd": repo_dir.to_string_lossy(),
-                    "timestamp": "2026-12-10T09:00:00Z"
-                }
-            });
-            full_stream.extend_from_slice(
-                &serde_json::to_vec(&meta_line).map_err(|e| TestCaseError::fail(e.to_string()))?,
-            );
-            full_stream.push(b'\n');
+            let mut expected_msg_count = 0_usize;
+            let mut expected_act_count = 0_usize;
 
-            for (idx, (sess_suffix, role, text, with_call)) in rows.iter().enumerate() {
+            // Independent oracle generator including A -> B -> A session switching,
+            // excluded sessions, and missing-ID tool calls/outputs.
+            for (idx, (slot, role, text, with_call, is_excluded)) in rows.iter().enumerate() {
+                let sess_id = if *is_excluded {
+                    format!("prop-excl-{slot}")
+                } else {
+                    format!("prop-sess-{slot}")
+                };
+                let cwd = if *is_excluded {
+                    excluded_dir.to_string_lossy().into_owned()
+                } else {
+                    repo_dir.to_string_lossy().into_owned()
+                };
+                let meta_line = serde_json::json!({
+                    "timestamp": "2026-12-10T09:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "session_id": sess_id,
+                        "cwd": cwd,
+                        "timestamp": "2026-12-10T09:00:00Z"
+                    }
+                });
+                full_stream.extend_from_slice(
+                    &serde_json::to_vec(&meta_line)
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?,
+                );
+                full_stream.push(b'\n');
+
                 let msg_line = serde_json::json!({
                     "timestamp": "2026-12-10T09:00:05Z",
                     "type": "response_item",
                     "payload": {
                         "type": "message",
-                        "id": format!("m-{idx}-{sess_suffix}"),
+                        "id": format!("m-{idx}"),
                         "role": role,
                         "content": [{
                             "type": if *role == "user" { "input_text" } else { "output_text" },
@@ -87,15 +109,18 @@ fn proptest_jsonl_random_chunk_resume_matches_single_pass_exact()
                         .map_err(|e| TestCaseError::fail(e.to_string()))?,
                 );
                 full_stream.push(b'\n');
+                if !*is_excluded {
+                    expected_msg_count += 1;
+                }
 
                 if *with_call {
+                    // Omit `id` on function_call_output to also exercise unique fallback keys.
                     let call_id = format!("call-{idx}");
                     let call_line = serde_json::json!({
                         "timestamp": "2026-12-10T09:00:06Z",
                         "type": "response_item",
                         "payload": {
                             "type": "function_call",
-                            "id": call_id,
                             "name": "exec_command",
                             "call_id": call_id,
                             "arguments": "{\"cmd\":\"cargo test --locked\"}"
@@ -112,7 +137,6 @@ fn proptest_jsonl_random_chunk_resume_matches_single_pass_exact()
                         "type": "response_item",
                         "payload": {
                             "type": "function_call_output",
-                            "id": format!("out-{idx}"),
                             "call_id": call_id,
                             "output": "Process exited with code 0\nok"
                         }
@@ -122,8 +146,15 @@ fn proptest_jsonl_random_chunk_resume_matches_single_pass_exact()
                             .map_err(|e| TestCaseError::fail(e.to_string()))?,
                     );
                     full_stream.push(b'\n');
+
+                    if !*is_excluded {
+                        expected_act_count += 1;
+                        expected_msg_count += 1;
+                    }
                 }
             }
+
+            let expected_committed_offset = full_stream.len() as u64;
 
             // Append an incomplete trailing half-line (including mid-UTF-8 byte cuts!).
             if let Some(cut_seed) = tail_cut {
@@ -191,74 +222,83 @@ fn proptest_jsonl_random_chunk_resume_matches_single_pass_exact()
             )
             .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
-            if last_chunked_offset != single_out.committed_offset.as_u64() {
+            if last_chunked_offset != expected_committed_offset
+                || single_out.committed_offset.as_u64() != expected_committed_offset
+            {
                 return Err(TestCaseError::fail(format!(
-                    "cursor mismatch: chunked={last_chunked_offset}, single={}",
+                    "cursor mismatch: expected={expected_committed_offset}, chunked={last_chunked_offset}, single={}",
                     single_out.committed_offset.as_u64()
                 )));
             }
 
-            let dump_msgs =
-                |pool: &StoragePool| -> Result<Vec<DumpedMessage>, TestCaseError> {
-                    pool.with_writer(verify_fts_integrity)
-                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
-                    pool.with_reader(|r| {
-                        let mut st = r
-                            .prepare(
-                                "SELECT session_id, message_id, turn_seq, role, byte_offset, redacted_content
-                                 FROM messages ORDER BY byte_offset ASC",
-                            )
-                            .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?;
-                        let collected: Result<Vec<_>, _> = st
-                            .query_map([], |row| {
-                                Ok((
-                                    row.get(0)?,
-                                    row.get(1)?,
-                                    row.get(2)?,
-                                    row.get(3)?,
-                                    row.get(4)?,
-                                    row.get(5)?,
-                                ))
-                            })
-                            .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?
-                            .collect();
-                        collected.map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))
-                    })
-                    .map_err(|e| TestCaseError::fail(e.to_string()))
-                };
+            let dump_msgs = |pool: &StoragePool| -> Result<Vec<DumpedMessage>, TestCaseError> {
+                pool.with_writer(verify_fts_integrity)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                pool.with_reader(|r| {
+                    let mut st = r
+                        .prepare(
+                            "SELECT session_id, message_id, turn_seq, role, byte_offset, redacted_content
+                             FROM messages ORDER BY byte_offset ASC",
+                        )
+                        .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?;
+                    let collected: Result<Vec<_>, _> = st
+                        .query_map([], |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        })
+                        .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?
+                        .collect();
+                    collected.map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))
+                })
+                .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
 
-            let dump_acts =
-                |pool: &StoragePool| -> Result<Vec<DumpedAction>, TestCaseError> {
-                    pool.with_reader(|r| {
-                        let mut st = r
-                            .prepare(
-                                "SELECT session_id, action_id, turn_seq, action_kind, command_name, exit_code
-                                 FROM actions ORDER BY evidence_offset ASC",
-                            )
-                            .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?;
-                        let collected: Result<Vec<_>, _> = st
-                            .query_map([], |row| {
-                                Ok((
-                                    row.get(0)?,
-                                    row.get(1)?,
-                                    row.get(2)?,
-                                    row.get(3)?,
-                                    row.get(4)?,
-                                    row.get(5)?,
-                                ))
-                            })
-                            .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?
-                            .collect();
-                        collected.map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))
-                    })
-                    .map_err(|e| TestCaseError::fail(e.to_string()))
-                };
+            let dump_acts = |pool: &StoragePool| -> Result<Vec<DumpedAction>, TestCaseError> {
+                pool.with_reader(|r| {
+                    let mut st = r
+                        .prepare(
+                            "SELECT session_id, action_id, turn_seq, action_kind, command_name, exit_code
+                             FROM actions ORDER BY evidence_offset ASC",
+                        )
+                        .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?;
+                    let collected: Result<Vec<_>, _> = st
+                        .query_map([], |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        })
+                        .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))?
+                        .collect();
+                    collected.map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))
+                })
+                .map_err(|e| TestCaseError::fail(e.to_string()))
+            };
 
-            if dump_msgs(&pool_chunked)? != dump_msgs(&pool_single)? {
-                return Err(TestCaseError::fail("persisted message sets diverged"));
+            let msgs_a = dump_msgs(&pool_chunked)?;
+            let msgs_b = dump_msgs(&pool_single)?;
+            let acts_a = dump_acts(&pool_chunked)?;
+            let acts_b = dump_acts(&pool_single)?;
+
+            if msgs_a.len() != expected_msg_count || acts_a.len() != expected_act_count {
+                return Err(TestCaseError::fail(format!(
+                    "oracle count mismatch: got msgs={}, acts={}, expected msgs={expected_msg_count}, acts={expected_act_count}",
+                    msgs_a.len(),
+                    acts_a.len()
+                )));
             }
-            if dump_acts(&pool_chunked)? != dump_acts(&pool_single)? {
-                return Err(TestCaseError::fail("persisted action sets diverged"));
+            if msgs_a != msgs_b || acts_a != acts_b {
+                return Err(TestCaseError::fail("chunked and single-pass persisted sets diverged"));
             }
             Ok(())
         },
@@ -353,6 +393,8 @@ fn proptest_redactor_prefilter_matches_unfiltered_reference()
             "ghp_abcdefghijklmnopqrstuvwxyz1234",
             "AKIA1234567890ABCDEF",
             "Bearer token_abc123456789_xyz",
+            "Bearer\tTabToken_abc123456789_xyz",
+            "bearer\n\tNewlineToken_9876543210==",
             "api_key=my_secret_value_123456",
             "https://user:pass1234@example.com/hook",
             "[\\PC]{0,40}",
@@ -361,7 +403,7 @@ fn proptest_redactor_prefilter_matches_unfiltered_reference()
     )
     .prop_map(|parts| parts.join(" "));
 
-    let mut runner = TestRunner::new(Config::with_cases(128));
+    let mut runner = TestRunner::new(Config::with_cases(160));
     runner.run(&strat, |input| {
         let (fast, _) = redactor.redact(&input);
         let reference = redactor.redact_unfiltered_reference(&input);

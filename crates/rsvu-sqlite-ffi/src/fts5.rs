@@ -127,9 +127,10 @@ pub fn register_fts5_tokenizer(
     };
 
     // SAFETY: `api_ptr` was validated non-null with `i_version >= 2` from SQLite's `"fts5_api_ptr"`
-    // pointer-passing interface. If `x_create_tokenizer` is `None`, we reclaim `user_data`
-    // immediately; otherwise SQLite FTS5 takes ownership of `user_data` and invokes `fts5_x_destroy`
-    // on failure or when the connection closes, preventing double-free or leak.
+    // pointer-passing interface. If `x_create_tokenizer` is `None` or returns an error (such as
+    // `SQLITE_NOMEM` in `fts5CreateTokenizer` before linking `pUserData`), SQLite does NOT invoke
+    // `fts5_x_destroy`, so we reclaim `user_data` immediately here; on `SQLITE_OK`, ownership of
+    // `user_data` transfers to SQLite and is freed once via `fts5_x_destroy` on connection close.
     #[allow(unsafe_code)]
     let rc = unsafe {
         let Some(create_fn) = (*api_ptr).x_create_tokenizer else {
@@ -138,13 +139,17 @@ pub fn register_fts5_tokenizer(
                 "fts5_api.xCreateTokenizer is null".to_owned(),
             ));
         };
-        create_fn(
+        let create_rc = create_fn(
             api_ptr,
             c_name.as_ptr(),
             user_data,
             &mut vtable,
             Some(fts5_x_destroy),
-        )
+        );
+        if create_rc != ffi::SQLITE_OK {
+            drop(Box::from_raw(user_data.cast::<TokenizerContext>()));
+        }
+        create_rc
     };
 
     if rc != ffi::SQLITE_OK {
@@ -375,6 +380,9 @@ unsafe extern "C" fn fts5_x_tokenize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static FTS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_whitespace_and_colocated(text: &str, mode: Fts5TokenizeMode, emit: &mut TokenSink<'_>) {
         let mut cursor = 0_usize;
@@ -401,6 +409,7 @@ mod tests {
 
     #[test]
     fn register_reregister_query_and_cleanup_succeed() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = FTS_TEST_LOCK.lock().map_err(|_| "poisoned")?;
         let conn = Connection::open_in_memory()?;
         register_fts5_tokenizer(&conn, "test_tok", test_whitespace_and_colocated)?;
         register_fts5_tokenizer(&conn, "test_tok", test_whitespace_and_colocated)?;
@@ -438,6 +447,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_utf8_offset_from_callback() -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = FTS_TEST_LOCK.lock().map_err(|_| "poisoned")?;
         fn bad_offset_tok(_text: &str, _mode: Fts5TokenizeMode, emit: &mut TokenSink<'_>) {
             let _ = emit("bad", 1, 2, false);
         }
@@ -447,6 +457,43 @@ mod tests {
         conn.execute_batch("CREATE VIRTUAL TABLE bad_docs USING fts5(body, tokenize='bad_tok');")?;
         let res = conn.execute("INSERT INTO bad_docs(body) VALUES ('中文')", []);
         assert!(res.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_tokenizer_registration_under_oom_reclaims_context_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = FTS_TEST_LOCK.lock().map_err(|_| "poisoned")?;
+        let conn = Connection::open_in_memory()?;
+        // Tighten SQLite hard heap limit right above current usage so `fts5CreateTokenizer` OOMs.
+        let snap = crate::current_heap_limits();
+        let used = u64::try_from(snap.memory_used_bytes.max(1024))?;
+        // SAFETY: Setting temporary process-wide limit back to `snap` before returning.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = ffi::sqlite3_hard_heap_limit64(i64::try_from(used + 8)?);
+        }
+        let res = register_fts5_tokenizer(
+            &conn,
+            &"long_name_".repeat(50),
+            test_whitespace_and_colocated,
+        );
+        // SAFETY: Restoring original hard heap limit (0 = unlimited when snap.hard_limit_bytes == 0).
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = ffi::sqlite3_hard_heap_limit64(snap.hard_limit_bytes);
+        }
+        // Regardless of whether allocation succeeded or hit SQLITE_NOMEM, closing `conn` must not crash or double-free.
+        if let Err(err) = res {
+            assert!(matches!(
+                err,
+                RsvuError::Storage {
+                    category: "fts5_register",
+                    ..
+                }
+            ));
+        }
+        drop(conn);
         Ok(())
     }
 }

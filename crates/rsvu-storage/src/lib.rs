@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub(crate) mod ddl;
+pub(crate) mod ingest_actions;
 pub(crate) mod ingest_reconcile;
 pub mod ingest_store;
 pub mod ingest_types;
@@ -17,8 +18,8 @@ pub use ingest_store::{
     verify_fts_integrity,
 };
 pub use ingest_types::{
-    ActionExitUpdate, IngestCommitReport, SourceBatch, SourceCursor, SourceResumeState,
-    StagedAction, StagedMessage, StagedSession,
+    ActionExitUpdate, IngestCommitReport, PersistedIngestState, SourceBatch, SourceCursor,
+    SourceResumeState, StagedAction, StagedMessage, StagedSession,
 };
 pub use nomem::{BatchCommitStats, commit_chunks_with_nomem_retry, is_sqlite_nomem};
 pub use pool::StoragePool;

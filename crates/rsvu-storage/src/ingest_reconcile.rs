@@ -1,19 +1,27 @@
-//! Internal reconciliation, stale-row cleanup, and action exit-code updates for `ingest_store`.
+//! Internal message UPSERT, stale-row cleanup, and evidence invalidation for `ingest_store`.
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::{BTreeSet, HashSet};
 
 use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId};
 
-use crate::ingest_types::{ActionExitUpdate, StagedAction, StagedMessage, StagedSession};
+use crate::ingest_types::{StagedAction, StagedMessage, StagedSession};
 use crate::schema::map_sql_err;
 
-struct ExistingActionRow {
-    kind: String,
-    rel_path: Option<String>,
-    command_name: Option<String>,
-    exit_code: Option<i32>,
-    reverted: i64,
+struct ExistingMessageRow {
+    rowid: i64,
+    repo_id: String,
+    worktree_id: String,
+    turn_seq: i64,
+    byte_offset: i64,
+    byte_len: i64,
+    content_hash: String,
+    redacted_content: String,
+}
+
+pub(crate) struct MessageMutation {
+    pub changed: bool,
+    pub old_scope: Option<(String, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -55,7 +63,7 @@ pub(crate) fn upsert_single_message(
     host: &str,
     source_id: &SourceId,
     msg: &StagedMessage,
-) -> Result<bool, RsvuError> {
+) -> Result<MessageMutation, RsvuError> {
     upsert_session(
         tx,
         host,
@@ -67,9 +75,11 @@ pub(crate) fn upsert_single_message(
         msg.created_at,
     )?;
 
-    let existing: Option<(i64, String, String)> = tx
+    let existing: Option<ExistingMessageRow> = tx
         .query_row(
-            "SELECT id, content_hash, redacted_content FROM messages
+            "SELECT id, repo_id, worktree_id, turn_seq, byte_offset, byte_len,
+                    content_hash, redacted_content
+             FROM messages
              WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND message_id = ?4",
             params![
                 host,
@@ -77,7 +87,18 @@ pub(crate) fn upsert_single_message(
                 msg.session_id.as_str(),
                 msg.message_id.as_str()
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok(ExistingMessageRow {
+                    rowid: r.get(0)?,
+                    repo_id: r.get(1)?,
+                    worktree_id: r.get(2)?,
+                    turn_seq: r.get(3)?,
+                    byte_offset: r.get(4)?,
+                    byte_len: r.get(5)?,
+                    content_hash: r.get(6)?,
+                    redacted_content: r.get(7)?,
+                })
+            },
         )
         .optional()
         .map_err(map_sql_err)?;
@@ -87,17 +108,29 @@ pub(crate) fn upsert_single_message(
         field: "byte_len",
         reason: "byte_len exceeds i64::MAX".to_owned(),
     })?;
+    let turn_i64 = msg.turn_seq.to_sqlite_i64();
 
-    if let Some((rowid, old_hash, old_redacted)) = existing {
-        if old_hash == msg.content_hash {
-            return Ok(false);
+    if let Some(prev) = existing {
+        let same_scope =
+            prev.repo_id == msg.repo_id.as_str() && prev.worktree_id == msg.worktree_id.as_str();
+        let same_loc =
+            prev.turn_seq == turn_i64 && prev.byte_offset == offset_i64 && prev.byte_len == len_i64;
+        if prev.content_hash == msg.content_hash && same_scope && same_loc {
+            return Ok(MessageMutation {
+                changed: false,
+                old_scope: None,
+            });
         }
-        tx.execute(
-            "INSERT INTO fts_messages(fts_messages, rowid, redacted_content)
-             VALUES ('delete', ?1, ?2)",
-            params![rowid, old_redacted],
-        )
-        .map_err(map_sql_err)?;
+
+        let body_changed = prev.redacted_content != msg.redacted_content;
+        if body_changed {
+            tx.execute(
+                "INSERT INTO fts_messages(fts_messages, rowid, redacted_content)
+                 VALUES ('delete', ?1, ?2)",
+                params![prev.rowid, prev.redacted_content],
+            )
+            .map_err(map_sql_err)?;
+        }
 
         tx.execute(
             "UPDATE messages SET
@@ -108,7 +141,7 @@ pub(crate) fn upsert_single_message(
             params![
                 msg.repo_id.as_str(),
                 msg.worktree_id.as_str(),
-                msg.turn_seq.to_sqlite_i64(),
+                turn_i64,
                 msg.role,
                 msg.created_at,
                 offset_i64,
@@ -116,27 +149,34 @@ pub(crate) fn upsert_single_message(
                 msg.content_hash,
                 msg.redacted_content,
                 msg.summary,
-                rowid,
+                prev.rowid,
             ],
         )
         .map_err(map_sql_err)?;
 
-        tx.execute(
-            "INSERT INTO fts_messages(rowid, redacted_content) VALUES (?1, ?2)",
-            params![rowid, msg.redacted_content],
-        )
-        .map_err(map_sql_err)?;
+        if body_changed {
+            tx.execute(
+                "INSERT INTO fts_messages(rowid, redacted_content) VALUES (?1, ?2)",
+                params![prev.rowid, msg.redacted_content],
+            )
+            .map_err(map_sql_err)?;
+        }
 
+        let min_turn = prev.turn_seq.min(turn_i64);
         invalidate_message_evidence(
             tx,
             host,
             source_id.as_str(),
             msg.session_id.as_str(),
             msg.message_id.as_str(),
-            msg.turn_seq.to_sqlite_i64(),
+            min_turn,
             true,
         )?;
-        return Ok(true);
+        let old_scope = (!same_scope).then_some((prev.repo_id, prev.worktree_id));
+        return Ok(MessageMutation {
+            changed: true,
+            old_scope,
+        });
     }
 
     tx.execute(
@@ -152,7 +192,7 @@ pub(crate) fn upsert_single_message(
             msg.message_id.as_str(),
             msg.repo_id.as_str(),
             msg.worktree_id.as_str(),
-            msg.turn_seq.to_sqlite_i64(),
+            turn_i64,
             msg.role,
             msg.created_at,
             offset_i64,
@@ -170,119 +210,10 @@ pub(crate) fn upsert_single_message(
         params![rowid, msg.redacted_content],
     )
     .map_err(map_sql_err)?;
-    Ok(true)
-}
-
-pub(crate) fn upsert_single_action(
-    tx: &Transaction<'_>,
-    host: &str,
-    source_id: &SourceId,
-    act: &StagedAction,
-) -> Result<bool, RsvuError> {
-    let existing: Option<ExistingActionRow> = tx
-        .query_row(
-            "SELECT action_kind, rel_path, command_name, exit_code, reverted
-             FROM actions
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND action_id = ?4",
-            params![
-                host,
-                source_id.as_str(),
-                act.session_id.as_str(),
-                act.action_id
-            ],
-            |r| {
-                Ok(ExistingActionRow {
-                    kind: r.get(0)?,
-                    rel_path: r.get(1)?,
-                    command_name: r.get(2)?,
-                    exit_code: r.get(3)?,
-                    reverted: r.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(map_sql_err)?;
-
-    let rev_int = i64::from(u8::from(act.reverted));
-    if let Some(prev) = existing
-        && prev.kind == act.action_kind
-        && prev.rel_path == act.rel_path
-        && prev.command_name == act.command_name
-        && prev.exit_code == act.exit_code
-        && prev.reverted == rev_int
-    {
-        return Ok(false);
-    }
-
-    tx.execute(
-        "INSERT INTO actions (
-            host, source_id, session_id, action_id, repo_id, worktree_id,
-            turn_seq, action_kind, rel_path, command_name, exit_code,
-            reverted, evidence_offset, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-         ON CONFLICT(host, source_id, session_id, action_id) DO UPDATE SET
-            turn_seq = excluded.turn_seq,
-            action_kind = excluded.action_kind,
-            rel_path = excluded.rel_path,
-            command_name = excluded.command_name,
-            exit_code = excluded.exit_code,
-            reverted = excluded.reverted,
-            evidence_offset = excluded.evidence_offset",
-        params![
-            host,
-            source_id.as_str(),
-            act.session_id.as_str(),
-            act.action_id,
-            act.repo_id.as_str(),
-            act.worktree_id.as_str(),
-            act.turn_seq.to_sqlite_i64(),
-            act.action_kind,
-            act.rel_path,
-            act.command_name,
-            act.exit_code,
-            rev_int,
-            act.evidence_offset.to_sqlite_i64()?,
-            act.created_at,
-        ],
-    )
-    .map_err(map_sql_err)?;
-    Ok(true)
-}
-
-pub(crate) fn apply_action_exit_update(
-    tx: &Transaction<'_>,
-    host: &str,
-    source_id: &SourceId,
-    upd: &ActionExitUpdate,
-) -> Result<Option<(String, String)>, RsvuError> {
-    let existing: Option<(i64, String, String, Option<i32>)> = tx
-        .query_row(
-            "SELECT id, repo_id, worktree_id, exit_code
-             FROM actions
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND action_id = ?4",
-            params![
-                host,
-                source_id.as_str(),
-                upd.session_id.as_str(),
-                upd.action_id
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(map_sql_err)?;
-
-    let Some((id, repo_id, wt_id, cur_code)) = existing else {
-        return Ok(None);
-    };
-    if cur_code == Some(upd.exit_code) {
-        return Ok(None);
-    }
-    tx.execute(
-        "UPDATE actions SET exit_code = ?1 WHERE id = ?2",
-        params![upd.exit_code, id],
-    )
-    .map_err(map_sql_err)?;
-    Ok(Some((repo_id, wt_id)))
+    Ok(MessageMutation {
+        changed: true,
+        old_scope: None,
+    })
 }
 
 pub(crate) fn purge_stale_rows_by_keys(
@@ -439,7 +370,7 @@ pub(crate) fn purge_stale_rows_from_staged(
     )
 }
 
-pub(crate) fn invalidate_message_evidence(
+fn invalidate_message_evidence(
     tx: &Transaction<'_>,
     host: &str,
     source_id: &str,

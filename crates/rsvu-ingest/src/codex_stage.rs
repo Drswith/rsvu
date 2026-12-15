@@ -1,11 +1,13 @@
-//! Event-to-staged-record conversion helpers for streaming Codex JSONL ingestion.
+//! Event-to-staged-delta conversion with fail-closed cwd scoping and path/action exclusions.
 
 use std::path::{Path, PathBuf};
 
 use rsvu_core::{
     ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, TurnSeq, resolve_scope,
 };
-use rsvu_storage::{ActionExitUpdate, StagedAction, StagedMessage, StagedSession};
+use rsvu_storage::{
+    ActionExitUpdate, PersistedIngestState, StagedAction, StagedMessage, StagedSession,
+};
 
 use crate::codex_parser::{
     ParsedCodexEvent, build_compact_summary, extract_action_details, hash_message_fields,
@@ -17,14 +19,30 @@ pub(crate) struct ActiveStreamState {
     pub session_id: SessionId,
     pub scope: ResolvedScope,
     pub turn_seq: u32,
+    pub excluded: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct StagedChunk {
-    pub sessions: Vec<StagedSession>,
-    pub messages: Vec<StagedMessage>,
-    pub actions: Vec<StagedAction>,
-    pub action_exits: Vec<ActionExitUpdate>,
+impl ActiveStreamState {
+    pub fn snapshot(&self, reconciling: bool) -> PersistedIngestState {
+        PersistedIngestState {
+            active_session_id: self.session_id.as_str().to_owned(),
+            active_repo_id: self.scope.repo_id.as_str().to_owned(),
+            active_worktree_id: self.scope.worktree_id.as_str().to_owned(),
+            active_subpath: self.scope.subpath.clone(),
+            active_is_git: self.scope.is_git,
+            active_turn_seq: self.turn_seq,
+            active_excluded: self.excluded,
+            reconciling,
+        }
+    }
+}
+
+pub(crate) struct EventDelta {
+    pub session: Option<StagedSession>,
+    pub message: Option<StagedMessage>,
+    pub action: Option<StagedAction>,
+    pub action_exit: Option<ActionExitUpdate>,
+    pub state_after: PersistedIngestState,
     pub end_offset: u64,
     pub end_hash_hex: String,
 }
@@ -37,38 +55,66 @@ pub(crate) struct StageContext<'a> {
     pub path_prefix_remap: Option<&'a (PathBuf, PathBuf)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_parsed_event(
     ev: ParsedCodexEvent,
     line_offset: u64,
     line_len: u64,
+    end_offset: u64,
+    end_hash_hex: String,
     ctx: &StageContext<'_>,
     state: &mut ActiveStreamState,
-    active_excluded: &mut bool,
-    chunk: &mut StagedChunk,
-) -> Result<(), RsvuError> {
+) -> Result<EventDelta, RsvuError> {
+    let mut delta = EventDelta {
+        session: None,
+        message: None,
+        action: None,
+        action_exit: None,
+        state_after: state.snapshot(false),
+        end_offset,
+        end_hash_hex,
+    };
+
     match ev {
         ParsedCodexEvent::SessionMeta {
             session_id,
             cwd,
             timestamp,
         } => {
-            *active_excluded = cwd.as_deref().is_some_and(|raw| {
-                let mapped = remap_cwd_path(raw, ctx.path_prefix_remap);
-                matches!(
-                    ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
-                    ExclusionDecision::Excluded { .. }
-                )
-            });
-            if *active_excluded {
-                return Ok(());
-            }
             state.session_id = SessionId::parse(&session_id)?;
             state.turn_seq = 0;
-            if let Some(raw_cwd) = cwd.as_deref() {
-                let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
-                state.scope = resolve_scope(&mapped).unwrap_or_else(|_| ctx.default_scope.clone());
+
+            match cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(raw_cwd) => {
+                    let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
+                    if matches!(
+                        ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
+                        ExclusionDecision::Excluded { .. }
+                    ) {
+                        state.excluded = true;
+                        delta.state_after = state.snapshot(false);
+                        return Ok(delta);
+                    }
+                    match resolve_scope(&mapped) {
+                        Ok(resolved) => {
+                            state.scope = resolved;
+                            state.excluded = false;
+                        }
+                        Err(_) => {
+                            // Fail closed: explicit unresolvable cwd MUST NOT fall back to default project.
+                            state.excluded = true;
+                            delta.state_after = state.snapshot(false);
+                            return Ok(delta);
+                        }
+                    }
+                }
+                None => {
+                    state.scope = ctx.default_scope.clone();
+                    state.excluded = false;
+                }
             }
-            chunk.sessions.push(StagedSession {
+
+            delta.session = Some(StagedSession {
                 session_id: state.session_id.clone(),
                 repo_id: state.scope.repo_id.clone(),
                 worktree_id: state.scope.worktree_id.clone(),
@@ -86,27 +132,49 @@ pub(crate) fn apply_parsed_event(
             content,
             inline_action,
         } => {
-            if let Some(raw_cwd) = cwd.as_deref() {
-                let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
-                if matches!(
-                    ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
-                    ExclusionDecision::Excluded { .. }
-                ) {
-                    return Ok(());
+            let record_scope = match cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(raw_cwd) => {
+                    let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
+                    if matches!(
+                        ctx.exclusion.evaluate(Path::new(""), Some(&mapped)),
+                        ExclusionDecision::Excluded { .. }
+                    ) {
+                        delta.state_after = state.snapshot(false);
+                        return Ok(delta);
+                    }
+                    let Ok(resolved) = resolve_scope(&mapped) else {
+                        delta.state_after = state.snapshot(false);
+                        return Ok(delta);
+                    };
+                    state.scope = resolved.clone();
+                    resolved
                 }
-                if let Ok(resolved) = resolve_scope(&mapped) {
-                    state.scope = resolved;
+                None => {
+                    if state.excluded {
+                        delta.state_after = state.snapshot(false);
+                        return Ok(delta);
+                    }
+                    state.scope.clone()
                 }
-            } else if *active_excluded {
-                return Ok(());
-            }
+            };
 
             if ctx
                 .exclusion
                 .contains_excluded_path_reference(&content)
                 .is_some()
             {
-                return Ok(());
+                delta.state_after = state.snapshot(false);
+                return Ok(delta);
+            }
+            if let Some(act) = &inline_action
+                && is_action_excluded(
+                    ctx.exclusion,
+                    act.rel_path.as_deref(),
+                    act.command.as_deref(),
+                )
+            {
+                delta.state_after = state.snapshot(false);
+                return Ok(delta);
             }
 
             let sid = match session_id.as_deref() {
@@ -115,6 +183,9 @@ pub(crate) fn apply_parsed_event(
                     if parsed_sid != state.session_id {
                         state.session_id = parsed_sid.clone();
                         state.turn_seq = 0;
+                        if cwd.is_none() {
+                            state.excluded = false;
+                        }
                     }
                     parsed_sid
                 }
@@ -143,11 +214,11 @@ pub(crate) fn apply_parsed_event(
             if let Some(act) = inline_action {
                 let action_id = act.id.unwrap_or_else(|| format!("act-{line_offset}"));
                 let clean_cmd = act.command.map(|c| ctx.redactor.redact(&c).0.into_owned());
-                chunk.actions.push(StagedAction {
+                delta.action = Some(StagedAction {
                     session_id: sid.clone(),
                     action_id,
-                    repo_id: state.scope.repo_id.clone(),
-                    worktree_id: state.scope.worktree_id.clone(),
+                    repo_id: record_scope.repo_id.clone(),
+                    worktree_id: record_scope.worktree_id.clone(),
                     turn_seq: turn,
                     action_kind: act.kind,
                     rel_path: act.rel_path,
@@ -159,12 +230,12 @@ pub(crate) fn apply_parsed_event(
                 });
             }
 
-            chunk.messages.push(StagedMessage {
+            delta.message = Some(StagedMessage {
                 session_id: sid,
                 message_id: mid,
-                repo_id: state.scope.repo_id.clone(),
-                worktree_id: state.scope.worktree_id.clone(),
-                subpath: state.scope.subpath.clone(),
+                repo_id: record_scope.repo_id,
+                worktree_id: record_scope.worktree_id,
+                subpath: record_scope.subpath,
                 turn_seq: turn,
                 role,
                 created_at,
@@ -181,20 +252,25 @@ pub(crate) fn apply_parsed_event(
             arguments,
             timestamp,
         } => {
-            if *active_excluded
+            if state.excluded
                 || ctx
                     .exclusion
                     .contains_excluded_path_reference(&arguments)
                     .is_some()
             {
-                return Ok(());
+                delta.state_after = state.snapshot(false);
+                return Ok(delta);
+            }
+            let (kind, rel_path, cmd_raw) = extract_action_details(&name, &arguments);
+            if is_action_excluded(ctx.exclusion, rel_path.as_deref(), cmd_raw.as_deref()) {
+                delta.state_after = state.snapshot(false);
+                return Ok(delta);
             }
             if state.turn_seq == 0 {
                 state.turn_seq = 1;
             }
-            let (kind, rel_path, cmd_raw) = extract_action_details(&name, &arguments);
             let command_name = cmd_raw.map(|c| ctx.redactor.redact(&c).0.into_owned());
-            chunk.actions.push(StagedAction {
+            delta.action = Some(StagedAction {
                 session_id: state.session_id.clone(),
                 action_id: call_id,
                 repo_id: state.scope.repo_id.clone(),
@@ -216,13 +292,14 @@ pub(crate) fn apply_parsed_event(
             exit_code,
             timestamp,
         } => {
-            if *active_excluded
+            if state.excluded
                 || ctx
                     .exclusion
                     .contains_excluded_path_reference(&output)
                     .is_some()
             {
-                return Ok(());
+                delta.state_after = state.snapshot(false);
+                return Ok(delta);
             }
             if state.turn_seq == 0 {
                 state.turn_seq = 1;
@@ -235,22 +312,14 @@ pub(crate) fn apply_parsed_event(
             let content_hash = hash_message_fields("tool", turn.as_u32(), &redacted_content);
 
             if let Some(code) = exit_code {
-                if let Some(act) = chunk
-                    .actions
-                    .iter_mut()
-                    .find(|a| a.session_id == state.session_id && a.action_id == call_id)
-                {
-                    act.exit_code = Some(code);
-                } else {
-                    chunk.action_exits.push(ActionExitUpdate {
-                        session_id: state.session_id.clone(),
-                        action_id: call_id,
-                        exit_code: code,
-                    });
-                }
+                delta.action_exit = Some(ActionExitUpdate {
+                    session_id: state.session_id.clone(),
+                    action_id: call_id,
+                    exit_code: code,
+                });
             }
 
-            chunk.messages.push(StagedMessage {
+            delta.message = Some(StagedMessage {
                 session_id: state.session_id.clone(),
                 message_id: mid,
                 repo_id: state.scope.repo_id.clone(),
@@ -268,5 +337,26 @@ pub(crate) fn apply_parsed_event(
         }
         ParsedCodexEvent::Ignored => {}
     }
-    Ok(())
+
+    delta.state_after = state.snapshot(false);
+    Ok(delta)
+}
+
+fn is_action_excluded(
+    exclusion: &ExclusionPolicy,
+    rel_path: Option<&str>,
+    command: Option<&str>,
+) -> bool {
+    if let Some(p) = rel_path
+        && (exclusion.evaluate_path(Path::new(p)).is_some()
+            || exclusion.contains_excluded_path_reference(p).is_some())
+    {
+        return true;
+    }
+    if let Some(cmd) = command
+        && exclusion.contains_excluded_path_reference(cmd).is_some()
+    {
+        return true;
+    }
+    false
 }

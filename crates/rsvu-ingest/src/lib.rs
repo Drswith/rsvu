@@ -1,6 +1,7 @@
 //! Pure safe Codex JSONL incremental ingestion, prefiltered redaction, and FTS5 tokenization.
 #![forbid(unsafe_code)]
 
+pub(crate) mod codex_batch;
 pub mod codex_jsonl;
 pub(crate) mod codex_parser;
 pub(crate) mod codex_stage;
@@ -11,8 +12,8 @@ pub mod redact;
 pub mod tokenizer;
 
 pub use codex_jsonl::{
-    CODEX_PARSER_VERSION, FileIngestOutcome, IngestOptions, ingest_codex_jsonl_file,
-    ingest_codex_jsonl_file_with_options,
+    CODEX_PARSER_VERSION, FileIngestOutcome, IngestFaultHook, IngestOptions,
+    ingest_codex_jsonl_file, ingest_codex_jsonl_file_with_options,
 };
 pub use exclusion::{ExclusionDecision, ExclusionPolicy};
 pub use fts_bench::{

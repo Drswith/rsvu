@@ -1,0 +1,243 @@
+//! Event-slice flushing and recursive halving retry under `SQLITE_NOMEM`.
+
+use rsvu_core::{ByteOffset, RsvuError, SourceId};
+use rsvu_sqlite_ffi::release_reclaimable_memory;
+use rsvu_storage::{
+    IngestCommitReport, PersistedIngestState, SourceBatch, SourceCursor, StoragePool,
+    commit_source_batch,
+};
+
+use crate::codex_stage::EventDelta;
+
+pub(crate) const CODEX_HOST: &str = "codex";
+pub(crate) const CODEX_PARSER_VERSION: u32 = 1;
+pub(crate) const RECONCILING_FINGERPRINT: &str = "__reconciling__";
+
+pub(crate) struct FlushOutcome {
+    pub report: IngestCommitReport,
+    pub needs_final_purge: bool,
+}
+
+pub(crate) fn flush_events_with_nomem_shrink(
+    pool: &StoragePool,
+    source_id: &SourceId,
+    file_identity: &str,
+    events: &[EventDelta],
+    now_unix: i64,
+    reconcile_full_source: bool,
+    intermediate_reconciling_cursor: bool,
+) -> Result<FlushOutcome, RsvuError> {
+    let Some(last) = events.last() else {
+        return Ok(FlushOutcome {
+            report: IngestCommitReport::default(),
+            needs_final_purge: intermediate_reconciling_cursor,
+        });
+    };
+
+    let mut sessions = Vec::new();
+    let mut messages = Vec::new();
+    let mut actions = Vec::new();
+    let mut action_exits = Vec::new();
+
+    for ev in events {
+        if let Some(s) = &ev.session {
+            sessions.push(s.clone());
+        }
+        if let Some(m) = &ev.message {
+            messages.push(m.clone());
+        }
+        if let Some(a) = &ev.action {
+            actions.push(a.clone());
+        }
+        if let Some(upd) = &ev.action_exit {
+            if let Some(existing_act) = actions
+                .iter_mut()
+                .find(|a| a.session_id == upd.session_id && a.action_id == upd.action_id)
+            {
+                existing_act.exit_code = Some(upd.exit_code);
+            } else {
+                action_exits.push(upd.clone());
+            }
+        }
+    }
+
+    let mut snap = last.state_after.clone();
+    let cursor = if intermediate_reconciling_cursor {
+        snap.reconciling = true;
+        build_cursor(file_identity, 0, RECONCILING_FINGERPRINT.to_owned(), &snap)?
+    } else {
+        build_cursor(
+            file_identity,
+            last.end_offset,
+            last.end_hash_hex.clone(),
+            &snap,
+        )?
+    };
+
+    let res = pool.with_writer(|w| {
+        commit_source_batch(
+            w,
+            CODEX_HOST,
+            source_id,
+            &SourceBatch {
+                sessions: &sessions,
+                messages: &messages,
+                actions: &actions,
+                action_exit_updates: &action_exits,
+                new_cursor: &cursor,
+                now_unix,
+                reconcile_full_source,
+            },
+        )
+    });
+
+    match res {
+        Ok(report) => Ok(FlushOutcome {
+            report,
+            needs_final_purge: intermediate_reconciling_cursor,
+        }),
+        Err(RsvuError::SqliteNoMem { .. }) => {
+            let _ = release_reclaimable_memory(4 * 1024 * 1024);
+            if events.len() > 1 {
+                // Whether incremental or single-shot reconcile, halving degrades safely to
+                // intermediate chunks; if we were reconciling, final purge publishes EOF cursor.
+                let mid = events.len() / 2;
+                let sub_intermediate = intermediate_reconciling_cursor || reconcile_full_source;
+                let left = flush_events_with_nomem_shrink(
+                    pool,
+                    source_id,
+                    file_identity,
+                    &events[..mid],
+                    now_unix,
+                    false,
+                    sub_intermediate,
+                )?;
+                let right = flush_events_with_nomem_shrink(
+                    pool,
+                    source_id,
+                    file_identity,
+                    &events[mid..],
+                    now_unix,
+                    false,
+                    sub_intermediate,
+                )?;
+                let mut combined = left.report;
+                merge_report(&mut combined, right.report);
+                return Ok(FlushOutcome {
+                    report: combined,
+                    needs_final_purge: sub_intermediate,
+                });
+            }
+
+            let report = pool.with_writer(|w| {
+                commit_source_batch(
+                    w,
+                    CODEX_HOST,
+                    source_id,
+                    &SourceBatch {
+                        sessions: &sessions,
+                        messages: &messages,
+                        actions: &actions,
+                        action_exit_updates: &action_exits,
+                        new_cursor: &cursor,
+                        now_unix,
+                        reconcile_full_source,
+                    },
+                )
+            })?;
+            Ok(FlushOutcome {
+                report,
+                needs_final_purge: intermediate_reconciling_cursor,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn build_cursor(
+    file_identity: &str,
+    offset: u64,
+    fingerprint: String,
+    state: &PersistedIngestState,
+) -> Result<SourceCursor, RsvuError> {
+    let encoded_state = serde_json::to_string(state).map_err(|e| RsvuError::Storage {
+        category: "cursor_encode",
+        detail: e.to_string(),
+    })?;
+    Ok(SourceCursor {
+        file_identity: file_identity.to_owned(),
+        byte_offset: ByteOffset::new(offset),
+        fingerprint,
+        parser_version: CODEX_PARSER_VERSION,
+        db_cursor: Some(encoded_state),
+    })
+}
+
+pub(crate) fn merge_report(total: &mut IngestCommitReport, add: IngestCommitReport) {
+    total.messages_upserted += add.messages_upserted;
+    total.messages_unchanged += add.messages_unchanged;
+    total.messages_deleted += add.messages_deleted;
+    total.actions_upserted += add.actions_upserted;
+    total.scopes_version_bumped += add.scopes_version_bumped;
+}
+
+pub(crate) fn hash_prefix(
+    file: &mut std::fs::File,
+    len: u64,
+) -> Result<(String, sha2::Sha256), RsvuError> {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| RsvuError::Storage {
+            category: "jsonl_seek",
+            detail: e.kind().to_string(),
+        })?;
+    let mut hasher = sha2::Sha256::new();
+    let mut remaining = len;
+    let mut buf = [0_u8; 32 * 1024];
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|e| RsvuError::Storage {
+                category: "jsonl_prefix_read",
+                detail: e.kind().to_string(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        remaining = remaining.saturating_sub(n as u64);
+    }
+    let hex = crate::codex_parser::hex_digest(hasher.clone());
+    Ok((hex, hasher))
+}
+
+pub(crate) fn compute_file_identity(path: &std::path::Path, meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        format!("unix:{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        use sha2::Digest;
+        let _ = meta;
+        let mut h = sha2::Sha256::new();
+        h.update(path.as_os_str().to_string_lossy().as_bytes());
+        format!("path:{}", crate::codex_parser::hex_digest(h))
+    }
+}
+
+pub(crate) fn trim_ascii_line(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+        end -= 1;
+    }
+    let mut start = 0;
+    while start < end && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    &bytes[start..end]
+}

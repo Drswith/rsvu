@@ -5,14 +5,14 @@ use std::collections::{BTreeSet, HashSet};
 
 use rsvu_core::{ByteOffset, RepoId, RsvuError, SessionId, SourceId, WorktreeId};
 
+use crate::ingest_actions::{apply_action_exit_update, upsert_single_action};
 use crate::ingest_reconcile::{
-    apply_action_exit_update, purge_stale_rows_by_keys, purge_stale_rows_from_staged,
-    upsert_session, upsert_single_action, upsert_single_message,
+    purge_stale_rows_by_keys, purge_stale_rows_from_staged, upsert_session, upsert_single_message,
 };
 use crate::ingest_types::{IngestCommitReport, SourceBatch, SourceCursor, SourceResumeState};
 use crate::schema::map_sql_err;
 
-/// Reads the persisted cursor for `(host, source_id)`, if present.
+/// Reads the persisted cursor (including `db_cursor` stream state) for `(host, source_id)`, if present.
 pub fn load_source_cursor(
     conn: &Connection,
     host: &str,
@@ -20,7 +20,7 @@ pub fn load_source_cursor(
 ) -> Result<Option<SourceCursor>, RsvuError> {
     let row = conn
         .query_row(
-            "SELECT file_identity, byte_offset, fingerprint, parser_version
+            "SELECT file_identity, byte_offset, fingerprint, parser_version, db_cursor
              FROM source_progress WHERE host = ?1 AND source_id = ?2",
             params![host, source_id.as_str()],
             |r| {
@@ -29,13 +29,14 @@ pub fn load_source_cursor(
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(map_sql_err)?;
 
-    let Some((file_identity, raw_offset, fingerprint, raw_ver)) = row else {
+    let Some((file_identity, raw_offset, fingerprint, raw_ver, db_cursor)) = row else {
         return Ok(None);
     };
     let byte_offset = ByteOffset::from_sqlite_i64(raw_offset)?;
@@ -48,10 +49,11 @@ pub fn load_source_cursor(
         byte_offset,
         fingerprint,
         parser_version,
+        db_cursor,
     }))
 }
 
-/// Restores the active session scope and latest `turn_seq` for `(host, source_id)`.
+/// Restores fallback session scope and latest `turn_seq` from `sessions` + `messages` when `db_cursor` is absent.
 pub fn load_source_resume_state(
     conn: &Connection,
     host: &str,
@@ -150,9 +152,12 @@ pub fn commit_source_batch(
     }
 
     for msg in batch.messages {
-        let changed = upsert_single_message(&tx, host, source_id, msg)?;
-        if changed {
+        let res = upsert_single_message(&tx, host, source_id, msg)?;
+        if res.changed {
             report.messages_upserted += 1;
+            if let Some(old_scope) = res.old_scope {
+                mutated_scopes.insert(old_scope);
+            }
             mutated_scopes.insert((
                 msg.repo_id.as_str().to_owned(),
                 msg.worktree_id.as_str().to_owned(),
@@ -163,8 +168,12 @@ pub fn commit_source_batch(
     }
 
     for act in batch.actions {
-        if upsert_single_action(&tx, host, source_id, act)? {
+        let res = upsert_single_action(&tx, host, source_id, act)?;
+        if res.changed {
             report.actions_upserted += 1;
+            if let Some(old_scope) = res.old_scope {
+                mutated_scopes.insert(old_scope);
+            }
             mutated_scopes.insert((
                 act.repo_id.as_str().to_owned(),
                 act.worktree_id.as_str().to_owned(),
@@ -180,36 +189,17 @@ pub fn commit_source_batch(
     }
 
     report.scopes_version_bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
-
-    tx.execute(
-        "INSERT INTO source_progress (
-            host, source_id, file_identity, byte_offset, fingerprint, parser_version, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(host, source_id) DO UPDATE SET
-            file_identity = excluded.file_identity,
-            byte_offset = excluded.byte_offset,
-            fingerprint = excluded.fingerprint,
-            parser_version = excluded.parser_version,
-            updated_at = excluded.updated_at",
-        params![
-            host,
-            source_id.as_str(),
-            batch.new_cursor.file_identity,
-            batch.new_cursor.byte_offset.to_sqlite_i64()?,
-            batch.new_cursor.fingerprint,
-            i64::from(batch.new_cursor.parser_version),
-            batch.now_unix,
-        ],
-    )
-    .map_err(map_sql_err)?;
+    write_source_progress(&tx, host, source_id, batch.new_cursor, batch.now_unix)?;
 
     tx.commit().map_err(map_sql_err)?;
     Ok(report)
 }
 
-/// Deletes any stored rows for `(host, source_id)` absent from the provided ID sets.
+/// Atomically purges stale rows absent from the ID sets and publishes the final `source_progress` cursor.
 ///
-/// Useful after streaming a multi-batch full-file reconciliation pass.
+/// Guarantees multi-batch full reconciliation never leaves an EOF cursor persisted before stale
+/// history cleanup completes.
+#[allow(clippy::too_many_arguments)]
 pub fn purge_source_rows_except(
     conn: &mut Connection,
     host: &str,
@@ -217,6 +207,8 @@ pub fn purge_source_rows_except(
     keep_sessions: &HashSet<String>,
     keep_messages: &HashSet<(String, String)>,
     keep_actions: &HashSet<(String, String)>,
+    final_cursor: &SourceCursor,
+    now_unix: i64,
 ) -> Result<(usize, usize), RsvuError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -241,18 +233,54 @@ pub fn purge_source_rows_except(
         &mut mutated_scopes,
     )?;
     let bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
+    write_source_progress(&tx, host, source_id, final_cursor, now_unix)?;
     tx.commit().map_err(map_sql_err)?;
     Ok((deleted, bumped))
 }
 
-/// Runs SQLite's built-in FTS5 `'integrity-check'` verifying bit-exact inverted index parity.
+/// Runs SQLite's built-in FTS5 `'integrity-check'` verifying both index structure and parity with
+/// external content table `messages` (`rank = 1` per SQLite FTS5 specification).
 ///
-/// Must be called through [`crate::StoragePool::with_writer`] because SQLite's FTS5
-/// `'integrity-check'` command executes via `INSERT INTO` and rejects read-only connections.
+/// Must be called through [`crate::StoragePool::with_writer`] because FTS5 `'integrity-check'`
+/// executes via `INSERT INTO` and rejects read-only connections.
 pub fn verify_fts_integrity(conn: &mut Connection) -> Result<(), RsvuError> {
     conn.execute(
-        "INSERT INTO fts_messages(fts_messages) VALUES('integrity-check')",
+        "INSERT INTO fts_messages(fts_messages, rank) VALUES('integrity-check', 1)",
         [],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn write_source_progress(
+    tx: &Transaction<'_>,
+    host: &str,
+    source_id: &SourceId,
+    cursor: &SourceCursor,
+    now_unix: i64,
+) -> Result<(), RsvuError> {
+    tx.execute(
+        "INSERT INTO source_progress (
+            host, source_id, file_identity, byte_offset, db_cursor,
+            fingerprint, parser_version, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(host, source_id) DO UPDATE SET
+            file_identity = excluded.file_identity,
+            byte_offset = excluded.byte_offset,
+            db_cursor = excluded.db_cursor,
+            fingerprint = excluded.fingerprint,
+            parser_version = excluded.parser_version,
+            updated_at = excluded.updated_at",
+        params![
+            host,
+            source_id.as_str(),
+            cursor.file_identity,
+            cursor.byte_offset.to_sqlite_i64()?,
+            cursor.db_cursor,
+            cursor.fingerprint,
+            i64::from(cursor.parser_version),
+            now_unix,
+        ],
     )
     .map_err(map_sql_err)?;
     Ok(())

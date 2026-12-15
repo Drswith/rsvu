@@ -1,5 +1,7 @@
 //! Strongly typed staging records, resume state, and commit audit types for incremental ingest.
 
+use serde::{Deserialize, Serialize};
+
 use rsvu_core::{ByteOffset, MessageId, RepoId, SessionId, TurnSeq, WorktreeId};
 
 /// Sanitized session metadata staged before transactional persistence.
@@ -88,6 +90,27 @@ pub struct ActionExitUpdate {
     pub exit_code: i32,
 }
 
+/// Exact parser stream state atomically persisted alongside `source_progress.byte_offset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedIngestState {
+    /// Active session identifier at the committed cursor offset.
+    pub active_session_id: String,
+    /// Active repository identity (`RepoId`) at the committed cursor offset.
+    pub active_repo_id: String,
+    /// Active worktree identity (`WorktreeId`) at the committed cursor offset.
+    pub active_worktree_id: String,
+    /// Optional Monorepo subpath of the active scope.
+    pub active_subpath: Option<String>,
+    /// Whether the active directory was a Git worktree.
+    pub active_is_git: bool,
+    /// Active `turn_seq` counter at the committed cursor offset.
+    pub active_turn_seq: u32,
+    /// True when the active session/cwd is excluded by privacy rules so subsequent records skip safely.
+    pub active_excluded: bool,
+    /// True while a multi-batch full reconciliation is still awaiting final stale-row purge.
+    pub reconciling: bool,
+}
+
 /// Stored progress cursor for a single upstream history source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCursor {
@@ -99,6 +122,8 @@ pub struct SourceCursor {
     pub fingerprint: String,
     /// Parser version that produced the stored rows.
     pub parser_version: u32,
+    /// Serialized [`PersistedIngestState`] stored in `source_progress.db_cursor`.
+    pub db_cursor: Option<String>,
 }
 
 /// Active session and turn state restored when continuing an append-only source mid-stream.

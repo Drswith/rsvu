@@ -10,7 +10,7 @@ use std::time::Instant;
 use rsvu_core::{ResolvedScope, RsvuError, SourceId, resolve_scope};
 use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
 
-use crate::codex_jsonl::{IngestOptions, ingest_codex_jsonl_file_with_options};
+use crate::codex_jsonl::{IngestFaultHook, IngestOptions, ingest_codex_jsonl_file_with_options};
 use crate::fts_bench::{
     SliceHitSummary, TokenizerEvalMetrics, compute_write_amp, measure_fts_shadow_bytes, percentile,
 };
@@ -21,10 +21,13 @@ struct Topology {
     logical_root: PathBuf,
     repos: Vec<TopologyRepo>,
     workspaces: HashMap<String, TopologyWorkspace>,
+    #[serde(default)]
+    noise_workspaces: Vec<NoiseWorkspace>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TopologyRepo {
+    repo_key: String,
     rel_git_root: PathBuf,
     worktrees: Vec<TopologyWorktree>,
 }
@@ -37,7 +40,12 @@ struct TopologyWorktree {
 
 #[derive(Debug, Deserialize)]
 struct TopologyWorkspace {
-    is_git: bool,
+    repo_key: Option<String>,
+    rel_path: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct NoiseWorkspace {
     rel_path: PathBuf,
 }
 
@@ -47,6 +55,7 @@ struct FrozenPositiveQuery {
     workspace_key: String,
     query_slice: String,
     prompt: String,
+    requires_confirmed_decision: bool,
     expected_top5_decisions: Vec<ExpectedDecision>,
 }
 
@@ -82,15 +91,32 @@ pub fn evaluate_frozen_v1_corpus(
     let ws_root = scratch_dir.join("ws");
     materialize_topology_dirs(&topo, &ws_root)?;
 
-    let mut ws_scopes: HashMap<String, ResolvedScope> = HashMap::new();
+    let mut main_wt_by_repo_key: HashMap<String, String> = HashMap::new();
+    for repo in &topo.repos {
+        if let Some(main_wt) = repo.worktrees.iter().find(|w| w.is_main) {
+            let main_dir = ws_root.join(&main_wt.rel_worktree_root);
+            let main_scope = resolve_scope(&main_dir)?;
+            main_wt_by_repo_key.insert(
+                repo.repo_key.clone(),
+                main_scope.worktree_id.as_str().to_owned(),
+            );
+        }
+    }
+
+    let mut ws_scopes: HashMap<String, (ResolvedScope, String)> = HashMap::new();
     for (key, ws) in &topo.workspaces {
         let dir = ws_root.join(&ws.rel_path);
         fs::create_dir_all(&dir).map_err(|e| RsvuError::Storage {
             category: "frozen_ws_mkdir",
             detail: e.kind().to_string(),
         })?;
-        let _ = ws.is_git;
-        ws_scopes.insert(key.clone(), resolve_scope(&dir)?);
+        let scope = resolve_scope(&dir)?;
+        let shared_main_wt = ws
+            .repo_key
+            .as_ref()
+            .and_then(|rk| main_wt_by_repo_key.get(rk).cloned())
+            .unwrap_or_else(|| scope.worktree_id.as_str().to_owned());
+        ws_scopes.insert(key.clone(), (scope, shared_main_wt));
     }
 
     let queries = load_frozen_queries(&fixtures_root.join("oracles/positive_queries.jsonl"))?;
@@ -104,6 +130,7 @@ pub fn evaluate_frozen_v1_corpus(
     let opts = IngestOptions {
         batch_size: 256,
         path_prefix_remap: Some((topo.logical_root, ws_root)),
+        fault_hook: IngestFaultHook::None,
     };
 
     let candidates = [
@@ -178,7 +205,9 @@ pub fn evaluate_frozen_v1_corpus(
                     "SELECT m.session_id, m.message_id
                      FROM fts_messages f
                      JOIN messages m ON m.id = f.rowid
-                     WHERE fts_messages MATCH ?1 AND m.repo_id = ?2
+                     WHERE fts_messages MATCH ?1
+                       AND m.repo_id = ?2
+                       AND (m.worktree_id = ?3 OR (?4 = 1 AND m.worktree_id = ?5))
                      ORDER BY bm25(fts_messages)
                      LIMIT 5",
                 )
@@ -188,24 +217,40 @@ pub fn evaluate_frozen_v1_corpus(
                 })?;
 
             for q in &queries {
-                let Some(scope) = ws_scopes.get(&q.workspace_key) else {
+                let Some((scope, main_wt_id)) = ws_scopes.get(&q.workspace_key) else {
                     return Err(RsvuError::SelfCheckFailed(format!(
                         "missing workspace_key {} for {}",
                         q.workspace_key, q.query_id
                     )));
                 };
+                let allow_shared_main = i64::from(u8::from(q.requires_confirmed_decision));
                 let fts_expr = build_fair_or_query(&q.prompt);
                 let mut hit_this_query = false;
 
                 for round in 0..rounds {
                     let t0 = Instant::now();
-                    let top5: Vec<(String, String)> = match stmt
-                        .query_map(params![fts_expr, scope.repo_id.as_str()], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        }) {
-                        Ok(rows) => rows.filter_map(Result::ok).collect(),
-                        Err(_) => Vec::new(),
-                    };
+                    let mut top5 = Vec::new();
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                fts_expr,
+                                scope.repo_id.as_str(),
+                                scope.worktree_id.as_str(),
+                                allow_shared_main,
+                                main_wt_id,
+                            ],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .map_err(|e| RsvuError::Storage {
+                            category: "frozen_query_exec",
+                            detail: format!("{}: {e}", q.query_id),
+                        })?;
+                    for r in rows {
+                        top5.push(r.map_err(|e| RsvuError::Storage {
+                            category: "frozen_query_row",
+                            detail: format!("{}: {e}", q.query_id),
+                        })?);
+                    }
                     let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                     latencies_us.push(us);
                     if round == 0 {
@@ -289,6 +334,12 @@ fn materialize_topology_dirs(topo: &Topology, ws_root: &Path) -> Result<(), Rsvu
                 detail: e.kind().to_string(),
             })?;
         }
+    }
+    for noise in &topo.noise_workspaces {
+        fs::create_dir_all(ws_root.join(&noise.rel_path)).map_err(|e| RsvuError::Storage {
+            category: "topo_noise_mkdir",
+            detail: e.kind().to_string(),
+        })?;
     }
     Ok(())
 }

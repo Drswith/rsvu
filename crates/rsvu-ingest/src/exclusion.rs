@@ -1,5 +1,6 @@
 //! Pre-ingestion path and source exclusion policy (`AGENTS.md` §1.4).
 
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Outcome of evaluating a history source, working directory, or referenced path.
@@ -50,9 +51,16 @@ impl ExclusionPolicy {
         policy
     }
 
-    /// Registers an excluded canonical directory prefix.
+    /// Registers an excluded directory prefix (stores both lexical and canonicalized forms if resolvable).
     pub fn add_excluded_prefix(&mut self, rule_id: impl Into<String>, prefix: impl Into<PathBuf>) {
-        self.excluded_prefixes.push((rule_id.into(), prefix.into()));
+        let id = rule_id.into();
+        let path = prefix.into();
+        if let Ok(canon) = fs::canonicalize(&path)
+            && canon != path
+        {
+            self.excluded_prefixes.push((id.clone(), canon));
+        }
+        self.excluded_prefixes.push((id, path));
     }
 
     /// Registers an excluded path directory component name.
@@ -65,21 +73,33 @@ impl ExclusionPolicy {
             .push((rule_id.into(), component.into()));
     }
 
-    /// Evaluates both the history source path and optional session working directory.
+    /// Evaluates both the history source path and optional session working directory (with symlink resolution).
     #[must_use]
     pub fn evaluate(&self, source_path: &Path, session_cwd: Option<&Path>) -> ExclusionDecision {
-        if let Some(id) = self.match_path(source_path) {
+        if !source_path.as_os_str().is_empty()
+            && let Some(id) = self.match_path_with_canonical(source_path)
+        {
             return ExclusionDecision::Excluded { rule_id: id };
         }
         if let Some(cwd) = session_cwd
-            && let Some(id) = self.match_path(cwd)
+            && !cwd.as_os_str().is_empty()
+            && let Some(id) = self.match_path_with_canonical(cwd)
         {
             return ExclusionDecision::Excluded { rule_id: id };
         }
         ExclusionDecision::Allow
     }
 
-    /// Checks whether a message body or action argument references a path matching an excluded directory.
+    /// Evaluates a single repository-relative or action-referenced path lexicographically and canonically.
+    #[must_use]
+    pub fn evaluate_path(&self, path: &Path) -> Option<String> {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        self.match_path_with_canonical(path)
+    }
+
+    /// Checks whether a message body or command argument references a path matching an excluded rule.
     #[must_use]
     pub fn contains_excluded_path_reference(&self, text: &str) -> Option<String> {
         if !text.contains('/') && !text.contains('\\') {
@@ -92,14 +112,26 @@ impl ExclusionPolicy {
                 continue;
             }
             let normalized = token.replace('\\', "/");
-            if let Some(rule_id) = self.match_path(Path::new(&normalized)) {
+            if let Some(rule_id) = self.match_lexical(Path::new(&normalized)) {
                 return Some(rule_id);
             }
         }
         None
     }
 
-    fn match_path(&self, path: &Path) -> Option<String> {
+    fn match_path_with_canonical(&self, path: &Path) -> Option<String> {
+        if let Some(id) = self.match_lexical(path) {
+            return Some(id);
+        }
+        if let Some(canon) = resolve_nearest_canonical(path)
+            && let Some(id) = self.match_lexical(&canon)
+        {
+            return Some(id);
+        }
+        None
+    }
+
+    fn match_lexical(&self, path: &Path) -> Option<String> {
         for (rule_id, prefix) in &self.excluded_prefixes {
             if path.starts_with(prefix) {
                 return Some(rule_id.clone());
@@ -117,4 +149,25 @@ impl ExclusionPolicy {
         }
         None
     }
+}
+
+fn resolve_nearest_canonical(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut cur = path;
+    let mut suffix_parts = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix_parts.push(name.to_os_string());
+        }
+        if let Ok(mut base) = fs::canonicalize(parent) {
+            for part in suffix_parts.iter().rev() {
+                base.push(part);
+            }
+            return Some(base);
+        }
+        cur = parent;
+    }
+    None
 }
