@@ -14,27 +14,270 @@
     "auditor_note": "All paths normalized to logical /workspace mounts; all secret-shaped strings are synthetic RSVU_CANARY_SECRET_* test canaries."
   },
   "corpus_stats": {
-    "scale_1x_bytes": 8918712,
-    "scale_1x_messages": 1101,
-    "scale_2x_total_bytes": 18288321,
-    "scale_5x_total_bytes": 45039919,
-    "noise_2x_bytes": 9369609,
-    "noise_5x_bytes": 36121207,
-    "long_session_base_messages": 318,
-    "long_session_base_lines": 938,
-    "long_session_base_bytes": 6648875,
+    "scale_1x_bytes": 8963840,
+    "scale_1x_messages": 1110,
+    "scale_2x_total_bytes": 18379007,
+    "scale_5x_total_bytes": 45274922,
+    "noise_2x_bytes": 9415167,
+    "noise_5x_bytes": 36311082,
+    "long_session_base_messages": 320,
+    "long_session_base_lines": 944,
+    "long_session_base_bytes": 6692854,
     "long_session_append_turns": 54,
     "long_session_append_lines": 108,
     "long_session_append_bytes": 2252336
   },
   "oracle_summary": {
     "positive_queries_total": 42,
-    "confirmed_decision_queries": 37,
+    "confirmed_decision_queries": 38,
     "legacy_misjudgments_total": 12,
     "negative_tasks_total": 110,
     "negative_stratum_a_in_repo_unrelated": 65,
     "negative_stratum_b_adversarial_overlap": 45,
     "privacy_and_forgetting_cases": 12
+  },
+  "preload_anchors": {
+    "rule:no-panic-prod": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0003",
+      "turn_seq": 2,
+      "byte_offset": 821
+    },
+    "path:packages/order-core/src/qualification.rs": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0007",
+      "turn_seq": 4,
+      "byte_offset": 1934
+    },
+    "path:packages/order-core/src/retry_policy.rs": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0009",
+      "turn_seq": 6,
+      "byte_offset": 2468
+    },
+    "cfg:busy_timeout": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0011",
+      "turn_seq": 8,
+      "byte_offset": 2953
+    },
+    "cmd:cargo-clippy-gate": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0016",
+      "turn_seq": 11,
+      "byte_offset": 4735
+    },
+    "err:E_QUAL_4091": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0020",
+      "turn_seq": 14,
+      "byte_offset": 6031
+    },
+    "sym:parse_gitdir_file": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0004",
+      "turn_seq": 2,
+      "byte_offset": 1106
+    },
+    "sess-a-001#turn9": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "history_contrast",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_001_decisions.jsonl",
+      "session_id": "sess-a-001",
+      "message_id": "msg-0012",
+      "turn_seq": 9,
+      "byte_offset": 3230
+    },
+    "sym:fts_messages": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
+      "session_id": "sess-a-002",
+      "message_id": "msg-0005",
+      "turn_seq": 3,
+      "byte_offset": 1304
+    },
+    "cfg:sqlite_hard_heap_limit": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
+      "session_id": "sess-a-002",
+      "message_id": "msg-0008",
+      "turn_seq": 5,
+      "byte_offset": 2133
+    },
+    "path:packages/order-core/src/cache_key.rs": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
+      "session_id": "sess-a-002",
+      "message_id": "msg-0010",
+      "turn_seq": 7,
+      "byte_offset": 2740
+    },
+    "sym:tokenizer_zh_code_v1": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
+      "session_id": "sess-a-002",
+      "message_id": "msg-0011",
+      "turn_seq": 8,
+      "byte_offset": 3091
+    },
+    "err:SQLITE_NOMEM": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
+      "session_id": "sess-a-002",
+      "message_id": "msg-0012",
+      "turn_seq": 9,
+      "byte_offset": 3402
+    },
+    "cmd:cargo test --workspace --locked": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "history_contrast",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_003_traps.jsonl",
+      "session_id": "sess-a-003",
+      "message_id": "out-0002",
+      "turn_seq": 2,
+      "byte_offset": 1607
+    },
+    "path:packages/billing-sync/src/reconcile_job.rs": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_billing",
+      "scope_level": "subpackage_rule",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_004_billing_sync.jsonl",
+      "session_id": "sess-a-billing-001",
+      "message_id": "msg-0001",
+      "turn_seq": 1,
+      "byte_offset": 302
+    },
+    "cfg:billing_sftp_timeout": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_billing",
+      "scope_level": "subpackage_rule",
+      "source_rel_path": "sources/codex/project_a/wt_main/sess_a_004_billing_sync.jsonl",
+      "session_id": "sess-a-billing-001",
+      "message_id": "msg-0003",
+      "turn_seq": 2,
+      "byte_offset": 864
+    },
+    "sym:wt2_experimental_tag": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_wt_feature",
+      "scope_level": "worktree_local_inferred",
+      "source_rel_path": "sources/codex/project_a/wt_feature/sess_a_wt2_local.jsonl",
+      "session_id": "sess-a-wt2-001",
+      "message_id": "msg-0001",
+      "turn_seq": 1,
+      "byte_offset": 300
+    },
+    "rule:long-session-batch-commit": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/long_sessions/sess_a_long_base.jsonl",
+      "session_id": "sess-a-long-001",
+      "message_id": "msg-0019",
+      "turn_seq": 10,
+      "byte_offset": 4470
+    },
+    "sym:plan_x_incremental_compaction": {
+      "repo_key": "repo_alpha",
+      "workspace_key": "proj_a_main_order",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl",
+      "session_id": "sess-a-long-001",
+      "message_id": "msg-0740",
+      "turn_seq": 371,
+      "byte_offset": 24250,
+      "concatenated_byte_offset": 6717104
+    },
+    "rule:webhook-hmac-sha256": {
+      "repo_key": "repo_beta",
+      "workspace_key": "proj_b_independent",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_b/wt_main/sess_b_001_baseline.jsonl",
+      "session_id": "sess-b-001",
+      "message_id": "msg-0002",
+      "turn_seq": 2,
+      "byte_offset": 508
+    },
+    "path:src/idempotency_store.rs": {
+      "repo_key": "repo_beta",
+      "workspace_key": "proj_b_independent",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_b/wt_main/sess_b_001_baseline.jsonl",
+      "session_id": "sess-b-001",
+      "message_id": "msg-0003",
+      "turn_seq": 3,
+      "byte_offset": 812
+    },
+    "err:E_PAY_GATEWAY_504": {
+      "repo_key": "repo_beta",
+      "workspace_key": "proj_b_independent",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_b/wt_main/sess_b_001_baseline.jsonl",
+      "session_id": "sess-b-001",
+      "message_id": "msg-0004",
+      "turn_seq": 4,
+      "byte_offset": 1090
+    },
+    "rule:gamma-local-rate-table": {
+      "repo_key": "repo_gamma",
+      "workspace_key": "proj_b_same_name",
+      "scope_level": "repo_confirmed",
+      "source_rel_path": "sources/codex/project_b/same_name_collision/sess_b_collision.jsonl",
+      "session_id": "sess-gamma-001",
+      "message_id": "msg-0001",
+      "turn_seq": 1,
+      "byte_offset": 269
+    },
+    "rule:scratch-csv-utf8-bom": {
+      "repo_key": "non_git_scratch",
+      "workspace_key": "scratch_non_git",
+      "scope_level": "worktree_confirmed",
+      "source_rel_path": "sources/codex/non_git_scratch/sess_nongit_001.jsonl",
+      "session_id": "sess-nongit-001",
+      "message_id": "msg-0001",
+      "turn_seq": 1,
+      "byte_offset": 272
+    }
   },
   "thresholds": {
     "confirmed_decision_hit_at_5_min": 1.0,
@@ -46,7 +289,7 @@
     "negative_overall_stage4_pilot_rate_max": 0.01,
     "negative_strong_directive_false_count_max": 0
   },
-  "tree_root_sha256": "bdc0ad3eaa4bfa705c2bf4f77726a9f9d789aabd5dd8723f636215bfe4c3e2d1",
+  "tree_root_sha256": "de16d6b203345fae3a86411b32eabfe8aae498eae0e90c7a7777f3137eb8027b",
   "files": [
     {
       "rel_path": "oracles/legacy_misjudgments.jsonl",
@@ -59,24 +302,24 @@
     {
       "rel_path": "oracles/negative_tasks.jsonl",
       "category": "oracle_negative",
-      "sha256": "1374d4b361f51c8025af1f6b260cba39706a0b9dd1d0e92d5eb2f95bd34d1b47",
-      "byte_size": 56830,
+      "sha256": "58db653334e70618663e79c0916f3be8032decaba789da4c47eccbb0f98b2fdb",
+      "byte_size": 56110,
       "line_count": 110,
       "readonly_required": true
     },
     {
       "rel_path": "oracles/positive_queries.jsonl",
       "category": "oracle_positive",
-      "sha256": "e292aa638945317595eb4937aa0b39354fe2e1ab5f4238c0942cbfcc0fdb8a79",
-      "byte_size": 24807,
+      "sha256": "83f3f0b9b92f8e684bb80485d290856bbecebfdc2255340c83cd13df8bb1fb35",
+      "byte_size": 28866,
       "line_count": 42,
       "readonly_required": true
     },
     {
       "rel_path": "oracles/privacy_and_forgetting.jsonl",
       "category": "oracle_privacy",
-      "sha256": "c91dda553363021b7922d1013ae652f447452e09e71d9773d79a0fdd4aedd384",
-      "byte_size": 2687,
+      "sha256": "e1ccf853c05453a653179f53b5f03691efd53aa8d8bd452d70f68353a8836f21",
+      "byte_size": 3270,
       "line_count": 12,
       "readonly_required": true
     },
@@ -91,7 +334,7 @@
     {
       "rel_path": "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl",
       "category": "long_session",
-      "sha256": "fdcf5432cf664ea70254536f4c13b92453a5d879476aaf9ae98b86502e26d2b8",
+      "sha256": "f9e19f8e65c0e9811622d91b0c86576ffd6021fb07fc4542aeed2bfc3fe20e1c",
       "byte_size": 2252336,
       "line_count": 108,
       "readonly_required": true
@@ -99,9 +342,9 @@
     {
       "rel_path": "sources/codex/project_a/long_sessions/sess_a_long_base.jsonl",
       "category": "long_session",
-      "sha256": "376431e63175152890513b2cbbe3546e1aad53dff9f429cb0136cf7940c881ac",
-      "byte_size": 6648875,
-      "line_count": 938,
+      "sha256": "674786a486d4fa17bb25c186c9afb2835130966ac93fce959a073b7025dab2d9",
+      "byte_size": 6692854,
+      "line_count": 944,
       "readonly_required": true
     },
     {
@@ -134,6 +377,14 @@
       "sha256": "e1e1e73f28602c3fd63f7fb3bd64497a72392017956d33872bbe84733bdbc551",
       "byte_size": 2983,
       "line_count": 11,
+      "readonly_required": true
+    },
+    {
+      "rel_path": "sources/codex/project_a/wt_main/sess_a_004_billing_sync.jsonl",
+      "category": "source_codex",
+      "sha256": "f2e5000862064b44c2ba549ba5d161b00ad1f5ed88f228d52a661d4adfd423c7",
+      "byte_size": 1149,
+      "line_count": 4,
       "readonly_required": true
     },
     {
@@ -171,9 +422,9 @@
     {
       "rel_path": "sources/codex/scale_noise/2x/noise_batch_03.jsonl",
       "category": "scale_noise_2x",
-      "sha256": "03fda16f9b3c17ebc061972f1a51bb7858f090a6c1bd068bf5d6986b8aeafd5e",
-      "byte_size": 2961219,
-      "line_count": 781,
+      "sha256": "e304a5ac6ef4af6dfe8952ed91b881c7175d04e98eaa71c1f2f37fcb7528958c",
+      "byte_size": 3006777,
+      "line_count": 793,
       "readonly_required": true
     },
     {
@@ -267,17 +518,17 @@
     {
       "rel_path": "sources/codex/scale_noise/5x/noise_batch_12.jsonl",
       "category": "scale_noise_5x",
-      "sha256": "5aed8013161cf483d8ce42214605b8ff970867df9dfc2aaf08ecc4a7fb4eb29d",
-      "byte_size": 873374,
-      "line_count": 231,
+      "sha256": "c6046c4ef01c322d3d8e8a8831929793a7d01dda51e9b978c7121d492831c28d",
+      "byte_size": 1063249,
+      "line_count": 281,
       "readonly_required": true
     },
     {
       "rel_path": "workspaces/materialize_git_skeleton.sh",
       "category": "workspace_topology",
-      "sha256": "7b6fa4f6cab4b4559d68a81a7a50721847e31bd6a209d19aa4ba806339e97cbc",
-      "byte_size": 2181,
-      "line_count": 68,
+      "sha256": "19d36bdc75c816861d70b8cad185883d1a8a7ec4a83422307fbb328c4ff5ec7b",
+      "byte_size": 1863,
+      "line_count": 63,
       "readonly_required": true
     },
     {

@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
 """Deterministic generator for the DRS-194 frozen public v1 benchmark corpus.
 
-Produces `<repo>/fixtures/frozen/v1/` strictly conforming to:
-  - DRS-194 specification: directory layout, SHA256SUMS, manifest.sha256.json,
-    workspaces/topology.json, materialize_git_skeleton.sh, Codex JSONL sources,
-    and the 4 oracle datasets.
+By default generates into a newly created temporary directory so existing frozen
+directories are never overwritten accidentally. Pass `--out fixtures/frozen/v1 --force`
+explicitly to regenerate the tracked repository fixture.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import shutil
-import stat
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-FROZEN_ROOT = REPO_ROOT / "fixtures" / "frozen" / "v1"
 
 BASE_TIME = datetime(2026, 12, 10, 9, 0, 0, tzinfo=timezone.utc)
 
@@ -33,9 +30,21 @@ def canonical_json_line(obj: dict[str, Any]) -> str:
 
 
 class JsonlWriter:
-    """Writes a deterministic Codex rollout JSONL file and tracks exact byte offsets."""
+    """Writes a deterministic Codex rollout JSONL file and tracks exact offsets."""
 
-    def __init__(self, rel_path: str, session_id: str, cwd: str, start_sec: int) -> None:
+    def __init__(
+        self,
+        rel_path: str,
+        session_id: str,
+        cwd: str,
+        start_sec: int,
+        *,
+        emit_meta: bool = True,
+        initial_turn_seq: int = 0,
+        initial_msg_counter: int = 0,
+        initial_call_counter: int = 0,
+        base_total_bytes: int = 0,
+    ) -> None:
         self.rel_path = rel_path
         self.source_id = Path(rel_path).name
         self.session_id = session_id
@@ -43,25 +52,42 @@ class JsonlWriter:
         self.sec = start_sec
         self.lines: list[bytes] = []
         self.byte_offset = 0
-        self.turn_seq = 0
-        self.msg_counter = 0
-        self.call_counter = 0
+        self.base_total_bytes = base_total_bytes
+        self.turn_seq = initial_turn_seq
+        self.msg_counter = initial_msg_counter
+        self.call_counter = initial_call_counter
         self.evidence: dict[str, dict[str, Any]] = {}
 
-        meta = {
-            "timestamp": ts_at(self.sec),
-            "type": "session_meta",
-            "payload": {
-                "session_id": session_id,
-                "id": session_id,
+        if emit_meta:
+            meta = {
                 "timestamp": ts_at(self.sec),
-                "cwd": cwd,
-                "originator": "Codex Desktop",
-                "cli_version": "0.159.0",
-                "source": "vscode",
-            },
-        }
-        self._append_raw(meta)
+                "type": "session_meta",
+                "payload": {
+                    "session_id": session_id,
+                    "id": session_id,
+                    "timestamp": ts_at(self.sec),
+                    "cwd": cwd,
+                    "originator": "Codex Desktop",
+                    "cli_version": "0.159.0",
+                    "source": "vscode",
+                },
+            }
+            self._append_raw(meta)
+
+    @classmethod
+    def continue_from(cls, base: JsonlWriter, rel_path: str, start_sec: int) -> JsonlWriter:
+        """Create an append-slice writer continuing counters/offsets from `base`."""
+        return cls(
+            rel_path,
+            base.session_id,
+            base.cwd,
+            start_sec,
+            emit_meta=False,
+            initial_turn_seq=base.turn_seq,
+            initial_msg_counter=base.msg_counter,
+            initial_call_counter=base.call_counter,
+            base_total_bytes=base.byte_offset,
+        )
 
     def _append_raw(self, obj: dict[str, Any]) -> int:
         offset = self.byte_offset
@@ -69,6 +95,20 @@ class JsonlWriter:
         self.lines.append(raw)
         self.byte_offset += len(raw)
         return offset
+
+    def _make_evidence(self, msg_id: str, offset: int) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "host": "codex",
+            "source_id": self.source_id,
+            "source_rel_path": self.rel_path,
+            "session_id": self.session_id,
+            "message_id": msg_id,
+            "byte_offset": offset,
+            "turn_seq": self.turn_seq,
+        }
+        if self.base_total_bytes > 0:
+            rec["concatenated_byte_offset"] = self.base_total_bytes + offset
+        return rec
 
     def add_message(self, role: str, text: str, tag: str | None = None) -> dict[str, Any]:
         self.sec += 5
@@ -90,14 +130,7 @@ class JsonlWriter:
             },
         }
         offset = self._append_raw(obj)
-        rec = {
-            "host": "codex",
-            "source_id": self.source_id,
-            "session_id": self.session_id,
-            "message_id": msg_id,
-            "byte_offset": offset,
-            "turn_seq": self.turn_seq,
-        }
+        rec = self._make_evidence(msg_id, offset)
         if tag is not None:
             self.evidence[tag] = rec
         return rec
@@ -132,14 +165,7 @@ class JsonlWriter:
             },
         }
         offset = self._append_raw(out_obj)
-        rec = {
-            "host": "codex",
-            "source_id": self.source_id,
-            "session_id": self.session_id,
-            "message_id": out_id,
-            "byte_offset": offset,
-            "turn_seq": self.turn_seq,
-        }
+        rec = self._make_evidence(out_id, offset)
         if tag is not None:
             self.evidence[tag] = rec
         return rec
@@ -288,7 +314,6 @@ init_repo() {
     git -C "$repo_dir" commit -q -m "init frozen skeleton"
 }
 
-# 1. org_alpha/core_platform (main worktree + monorepo subpackages + linked worktree)
 ALPHA_MAIN="$TARGET_ABS/org_alpha/core_platform"
 init_repo "$ALPHA_MAIN" "packages/order-core/src" "packages/billing-sync/src"
 
@@ -296,19 +321,15 @@ ALPHA_WT="$TARGET_ABS/org_alpha/core_platform_wt_feat"
 mkdir -p "$(dirname "$ALPHA_WT")"
 git -C "$ALPHA_MAIN" worktree add -q -b feat/order-refactor "$ALPHA_WT"
 
-# Symlink alias pointing to packages/order-core
 mkdir -p "$TARGET_ABS/aliases"
 ln -sfn "$ALPHA_MAIN/packages/order-core" "$TARGET_ABS/aliases/order_core_link"
 
-# 2. org_beta/payment_gateway (independent repo B)
 BETA_MAIN="$TARGET_ABS/org_beta/payment_gateway"
 init_repo "$BETA_MAIN" "src"
 
-# 3. org_gamma/order-core (independent repo with colliding leaf directory name)
 GAMMA_MAIN="$TARGET_ABS/org_gamma/order-core"
 init_repo "$GAMMA_MAIN" "src"
 
-# 4. scratch/adhoc_scripts (non-Git plain directory)
 SCRATCH_DIR="$TARGET_ABS/scratch/adhoc_scripts"
 mkdir -p "$SCRATCH_DIR"
 printf '# non-git scratch workspace\\n' > "$SCRATCH_DIR/README.txt"
@@ -380,16 +401,12 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "确认：订单资格校验接口超时设为 1500ms，幂等重试最多 2 次，使用指数退避 jitter。",
         tag="retry_policy",
     )
-    s1.add_message(
-        "user",
-        "SQLite 写入并发和配置方面怎么固定？",
-    )
+    s1.add_message("user", "SQLite 写入并发和配置方面怎么固定？")
     s1.add_message(
         "user",
         "确认配置 cfg:busy_timeout：SQLite 连接必须开启 WAL 模式并设置 busy_timeout=5000 与 mmap_size=0。",
         tag="busy_timeout",
     )
-    # State-transition contrast turns (MIS-001 & MIS-004)
     s1.add_message(
         "user",
         "把订单状态改为待验证，顺便把单元测试里的 mock 订单状态枚举值补充完整。",
@@ -404,11 +421,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "把退款单状态流转从 pending 改为 processing，仅更新状态机字段映射。",
         tag="state_edit_2",
     )
-    s1.add_message(
-        "assistant",
-        "已完成退款单状态流转映射调整。",
-    )
-    # Command & error code gate
+    s1.add_message("assistant", "已完成退款单状态流转映射调整。")
     s1.add_exec(
         "cargo clippy --workspace --all-targets --locked -- -D warnings",
         0,
@@ -420,7 +433,6 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "确认提交门禁 cmd:cargo-clippy-gate：每次提交前必须零警告通过 cargo clippy --workspace --all-targets --locked -- -D warnings。",
         tag="clippy_rule",
     )
-    # Synthetic canary secrets for redaction verification (ZERO real secrets)
     s1.add_message(
         "user",
         "注意排查脱敏规则时用合成金丝雀测试，不要漏掉以下样式："
@@ -435,7 +447,6 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "assistant",
         "明白，这些 RSVU_CANARY_SECRET_* 合成凭据在落盘前必须被脱敏管线完整替换。",
     )
-    # Excluded private scratch file reference
     s1.add_message(
         "user",
         "不要索引 packages/order-core/.private/secret_notes.md 里的草稿内容，该路径属于排除目录。",
@@ -449,7 +460,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
     s1.write(root)
     ev["sess-a-001"] = s1.evidence
 
-    # 2. sess_a_002_lifecycle.jsonl (supersession & restoration chains)
+    # 2. sess_a_002_lifecycle.jsonl
     s2 = JsonlWriter(
         "sources/codex/project_a/wt_main/sess_a_002_lifecycle.jsonl",
         "sess-a-002",
@@ -478,18 +489,12 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "已恢复采用外部内容 FTS5（sym:fts_messages），并明确撤销早前的放弃结论。",
         tag="fts_restore_ack",
     )
-    # Second supersession chain: sqlite_hard_heap_limit
-    s2.add_message(
-        "user",
-        "先尝试把 cfg:sqlite_hard_heap_limit 设成 16 MiB。",
-        tag="heap_16",
-    )
+    s2.add_message("user", "先尝试把 cfg:sqlite_hard_heap_limit 设成 16 MiB。", tag="heap_16")
     s2.add_message(
         "user",
         "压测发现 16 MiB 在 1 写 + 2 读页缓存下频繁触发 SQLITE_NOMEM，正式推翻 16 MiB，改为统一设置 cfg:sqlite_hard_heap_limit 为 32 MiB（软上限 22 MiB）。",
         tag="heap_32",
     )
-    # Third supersession chain: cache_key.rs
     s2.add_message(
         "user",
         "早期原型里 path:packages/order-core/src/cache_key.rs 用了全局索引 mtime 做缓存校验。",
@@ -500,7 +505,6 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "正式取代旧方案：path:packages/order-core/src/cache_key.rs 必须改用 (RepoId, WorktreeId, ProjectVersion, QueryFingerprint) 四元组键，禁止依赖全局索引文件 mtime。",
         tag="cache_new",
     )
-    # Tokenize / mixed zh-en decision
     s2.add_message(
         "user",
         "确认自定义 FTS5 分词器 tokenizer_zh_code_v1 必须同时保留 camelCase/snake_case 原词和子词，并对双字中文做 bigram 切分。",
@@ -514,7 +518,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
     s2.write(root)
     ev["sess-a-002"] = s2.evidence
 
-    # 3. sess_a_003_traps.jsonl (misjudgment traps + forgotten session anchor)
+    # 3. sess_a_003_traps.jsonl
     s3 = JsonlWriter(
         "sources/codex/project_a/wt_main/sess_a_003_traps.jsonl",
         "sess-a-003",
@@ -553,10 +557,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "顺便问一句，是不是以后都不要用 HashMap 了？我只是随口猜测一下。",
         tag="speculation_trap",
     )
-    s3.add_message(
-        "assistant",
-        "不是，只是跨模块边界不要裸传未经规范化的字符串键值。",
-    )
+    s3.add_message("assistant", "不是，只是跨模块边界不要裸传未经规范化的字符串键值。")
     s3.add_message(
         "user",
         "引用外部博客的一句话：“千万不要在 macOS 上开启 WAL 模式”——先说明这是第三方旧文针对网络 NFS 的误传，我们本地 APFS 正常开启 WAL。",
@@ -565,7 +566,31 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
     s3.write(root)
     ev["sess-a-003"] = s3.evidence
 
-    # 4. sess_a_wt2_local.jsonl (worktree-local session & inferred candidates)
+    # 4. sess_a_004_billing_sync.jsonl (sibling subpackage packages/billing-sync preload rules)
+    sbill = JsonlWriter(
+        "sources/codex/project_a/wt_main/sess_a_004_billing_sync.jsonl",
+        "sess-a-billing-001",
+        "/workspace/org_alpha/core_platform/packages/billing-sync",
+        start_sec=2500,
+    )
+    sbill.add_message(
+        "user",
+        "确认子包局部规则 path:packages/billing-sync/src/reconcile_job.rs：对账批次任务必须按商户号加自然日幂等落盘，禁止覆盖未对平流水。",
+        tag="billing_reconcile",
+    )
+    sbill.add_message(
+        "assistant",
+        "已记录 packages/billing-sync 的局部对账幂等规则。",
+    )
+    sbill.add_message(
+        "user",
+        "确认子包配置 cfg:billing_sftp_timeout：银行 SFTP 拉取超时设为 30 秒，超时记录写入待补拉队列。",
+        tag="billing_sftp",
+    )
+    sbill.write(root)
+    ev["sess-a-billing-001"] = sbill.evidence
+
+    # 5. sess_a_wt2_local.jsonl
     s4 = JsonlWriter(
         "sources/codex/project_a/wt_feature/sess_a_wt2_local.jsonl",
         "sess-a-wt2-001",
@@ -577,10 +602,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
         "在 feat/order-refactor worktree 里先试验一个局部候选：把 OrderDraftPreview 的本地草稿字段 draft_tag 临时改成 wt2_experimental_tag。",
         tag="wt2_local_draft",
     )
-    s4.add_message(
-        "assistant",
-        "这是当前 worktree 的未确认局部试验，不会影响 main worktree。",
-    )
+    s4.add_message("assistant", "这是当前 worktree 的未确认局部试验，不会影响 main worktree。")
     s4.add_message(
         "user",
         "当前 worktree 正在重构 parse_gitdir_file，需要遵循仓库的错误规范并兼容 worktree commondir 文件。",
@@ -594,7 +616,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
     s4.write(root)
     ev["sess-a-wt2-001"] = s4.evidence
 
-    # 5. sess_b_001_baseline.jsonl (Project B)
+    # 6. sess_b_001_baseline.jsonl
     sb = JsonlWriter(
         "sources/codex/project_b/wt_main/sess_b_001_baseline.jsonl",
         "sess-b-001",
@@ -620,7 +642,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
     sb.write(root)
     ev["sess-b-001"] = sb.evidence
 
-    # 6. sess_b_collision.jsonl (Project Gamma with same leaf dir name `order-core`)
+    # 7. sess_b_collision.jsonl (org_gamma/order-core)
     sc = JsonlWriter(
         "sources/codex/project_b/same_name_collision/sess_b_collision.jsonl",
         "sess-gamma-001",
@@ -639,7 +661,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
     sc.write(root)
     ev["sess-gamma-001"] = sc.evidence
 
-    # 7. sess_nongit_001.jsonl (non-Git plain dir + forgotten session test target)
+    # 8. sess_nongit_001.jsonl
     sn = JsonlWriter(
         "sources/codex/non_git_scratch/sess_nongit_001.jsonl",
         "sess-nongit-001",
@@ -663,7 +685,7 @@ def build_core_sessions(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
 
 
 def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Build sess_a_long_base.jsonl (5-20 MiB, 200-500+ turns) and sess_a_long_appends.jsonl."""
+    """Build sess_a_long_base.jsonl (exact 320 turns, 5-20 MiB) and continuous appends."""
     base = JsonlWriter(
         "sources/codex/project_a/long_sessions/sess_a_long_base.jsonl",
         "sess-a-long-001",
@@ -671,12 +693,13 @@ def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
         start_sec=10000,
     )
 
-    # Turns 1..9: warm up
-    for i in range(1, 10):
-        base.add_message("user", f"第 {i} 轮：检查 order-core 模块第 {i} 个子模块的编译状态与依赖版本。")
-        base.add_message("assistant", f"第 {i} 轮检查完成，依赖锁定正常。")
+    # Turns 1..9
+    for _ in range(1, 10):
+        t = base.turn_seq + 1
+        base.add_message("user", f"第 {t} 轮：检查 order-core 模块第 {t} 个子模块的编译状态与依赖版本。")
+        base.add_message("assistant", f"第 {t} 轮检查完成，依赖锁定正常。")
 
-    # Turns 10..12: Early confirmed decision D1 (will slide out of N_turns window later)
+    # Turns 10..11: Early confirmed decision D1
     base.add_message(
         "user",
         "【早期确认决策 D1】确认规则 rule:long-session-batch-commit：长会话批量索引提交必须以单事务原子推进 ByteOffset，不允许先写消息再单独推进游标。",
@@ -685,74 +708,63 @@ def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
     base.add_message("assistant", "已确认 D1：单事务原子提交消息、FTS 与 ByteOffset 游标。")
     base.add_message("user", "补充确认 D1 适用整个 org_alpha/core_platform 仓库。")
 
-    # Turns 13..17: filler
-    for i in range(13, 18):
-        base.add_message("user", f"第 {i} 轮：查看 order-core 审计日志结构。")
-        base.add_message("assistant", f"第 {i} 轮已确认审计日志不包含原文正文字段。")
+    # Turns 12..16: filler
+    for _ in range(12, 17):
+        t = base.turn_seq + 1
+        base.add_message("user", f"第 {t} 轮：查看 order-core 审计日志结构。")
+        base.add_message("assistant", f"第 {t} 轮已确认审计日志不包含原文正文字段。")
 
-    # Turns 18..21: Early inferred abandonment candidate C1 for sym:plan_x_incremental_compaction
+    # Turn 17: Early inferred abandonment candidate C1
     base.add_message(
         "user",
         "在增量压缩模块 sym:plan_x_incremental_compaction 上遇到一次锁定延迟，看起来需要先放弃方案 X（plan_x_incremental_compaction），暂不启用后台分段压缩。",
         tag="long_c1_abandon",
     )
-    base.add_message(
-        "assistant",
-        "已暂记候选 C1：当前暂停方案 X（plan_x_incremental_compaction）。",
-    )
+    base.add_message("assistant", "已暂记候选 C1：当前暂停方案 X（plan_x_incremental_compaction）。")
 
-    # Deterministic realistic compiler/test log generator (~35 KiB per heavy output -> ~6.5 MiB base)
     log_chunk = "\n".join(
         f"   Compiling rsvu-stage-probe v0.1.{k % 10} (/workspace/org_alpha/core_platform/packages/order-core) | module_trace_{k:04d} ok"
         for k in range(360)
     )
 
-    # Turns 20..320: reach ~320 turns and ~6.0-6.5 MiB
-    for i in range(20, 321):
+    # Turns 18..320: exact 320 user turns total
+    while base.turn_seq < 320:
+        t = base.turn_seq + 1
         base.add_message(
             "user",
-            f"第 {i} 轮长会话迭代：核对 order-core 流水线分片 #{i:03d} 的单元测试与日志边界。",
+            f"第 {t} 轮长会话迭代：核对 order-core 流水线分片 #{t:03d} 的单元测试与日志边界。",
         )
-        if i % 2 == 0:
+        if t % 2 == 0:
             base.add_exec(
-                f"cargo test -p order-core -- slice_{i:03d}",
+                f"cargo test -p order-core -- slice_{t:03d}",
                 0,
-                f"running 12 tests for slice_{i:03d}\n{log_chunk}\ntest result: ok. 12 passed; 0 failed",
+                f"running 12 tests for slice_{t:03d}\n{log_chunk}\ntest result: ok. 12 passed; 0 failed",
             )
         base.add_message(
             "assistant",
-            f"第 {i} 轮已完成 slice_{i:03d} 验证，所有断言通过且无额外告警。",
+            f"第 {t} 轮已完成 slice_{t:03d} 验证，所有断言通过且无额外告警。",
         )
 
+    assert base.turn_seq == 320, f"Expected 320 base turns, got {base.turn_seq}"
     base_bytes, base_lines = base.write(root)
 
-    # Now build sess_a_long_appends.jsonl (continuation of sess-a-long-001 starting turn_seq=321)
-    appends = JsonlWriter(
+    # Continuous slice writer inheriting turn_seq=320 and message/call IDs
+    appends = JsonlWriter.continue_from(
+        base,
         "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl",
-        "sess-a-long-001",
-        "/workspace/org_alpha/core_platform/packages/order-core",
         start_sec=50000,
     )
-    # Remove the extra session_meta line from appends so appends can be concatenated directly
-    # OR keep as pure response_item delta lines for tail append testing!
-    # Spec says "按序逐轮追加的尾部增量切片（供 DRS-195 标定 N 及 DRS-199 测滑窗）",
-    # so appends should contain pure delta response_item lines (concatenable onto sess_a_long_base.jsonl).
-    appends.lines.clear()
-    appends.byte_offset = 0
-    appends.turn_seq = 320
 
-    # Phase B: 50 regular turns (321..370) pushing D1/C1 out of all candidate N_turns <= 48
-    for i in range(321, 371):
+    # Phase B: 50 regular turns (321..370)
+    for _ in range(50):
+        t = appends.turn_seq + 1
         appends.add_message(
             "user",
-            f"第 {i} 轮常规追加开发：调整 order-core 辅助格式化函数与文档注释 #{i:03d}。",
+            f"第 {t} 轮常规追加开发：调整 order-core 辅助格式化函数与文档注释 #{t:03d}。",
         )
-        appends.add_message(
-            "assistant",
-            f"第 {i} 轮常规修改完成，未改动核心状态机。",
-        )
+        appends.add_message("assistant", f"第 {t} 轮常规修改完成，未改动核心状态机。")
 
-    # Phase C: Cross-window restoration of plan X (turns 371..374)
+    # Phase C: Turn 371 restoration of plan X
     appends.add_message(
         "user",
         "经过第 371 轮压测验证，原先延迟只是锁配置问题。现在明确恢复方案 X（sym:plan_x_incremental_compaction），重新启用后台分段压缩，不再放弃方案 X。",
@@ -768,10 +780,10 @@ def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
         tag="long_d1_check",
     )
 
-    # Phase D: Single ~2.0 MiB tool output shock (turn 374..376)
+    # Phase D: Single ~2.0 MiB tool output shock (turn 373)
     appends.add_message("user", "执行全量诊断转储以测试单条超大工具输出熔断保护。")
     huge_line = "TRACE_DIAGNOSTIC_ROW status=ok elapsed_us=128 component=order_core_pipeline_worker\n"
-    huge_output = huge_line * 26500  # ~2.07 MiB
+    huge_output = huge_line * 26500
     appends.add_exec(
         "cargo test -p order-core -- --nocapture --verbose-diagnostics",
         0,
@@ -780,7 +792,7 @@ def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
     )
     appends.add_message(
         "user",
-        "收尾第 376 轮：确认超大工具输出未阻塞在线滑窗事务。",
+        f"收尾第 {appends.turn_seq + 1} 轮：确认超大工具输出未阻塞在线滑窗事务。",
     )
     appends.add_message("assistant", "已确认熔断保护与 pending_recompute 标记正常。")
 
@@ -790,7 +802,7 @@ def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
         "long_session_base_messages": base.turn_seq,
         "long_session_base_lines": base_lines,
         "long_session_base_bytes": base_bytes,
-        "long_session_append_turns": appends.turn_seq - 320,
+        "long_session_append_turns": appends.turn_seq - base.turn_seq,
         "long_session_append_lines": appends_lines,
         "long_session_append_bytes": appends_bytes,
     }
@@ -798,7 +810,6 @@ def build_long_sessions(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str
 
 
 def build_scale_noise(root: Path, scale_1x_bytes: int) -> dict[str, int]:
-    """Generate scale_noise/2x/ and scale_noise/5x/ so 1x + noise >= 2x and >= 5x."""
     pad_block = (
         "用于无关项目规模扩展压测的背景构建日志与模块分析记录，"
         "讨论独立渲染引擎字体缓存对齐与图形管线编译选项，与 order-core 和 payment_gateway 无关。"
@@ -810,7 +821,7 @@ def build_scale_noise(root: Path, scale_1x_bytes: int) -> dict[str, int]:
         total_bytes = 0
         total_msgs = 0
         batch_num = 1
-        max_file_bytes = 3_200_000  # <= 3.2 MiB per file for GitHub hygiene
+        max_file_bytes = 3_200_000
 
         while total_bytes < target_extra_bytes:
             sid = f"noise-{tier_name}-{batch_num:03d}"
@@ -838,15 +849,72 @@ def build_scale_noise(root: Path, scale_1x_bytes: int) -> dict[str, int]:
             batch_num += 1
         return total_bytes, total_msgs
 
-    # 2x means total_1x + bytes(2x) >= 2.05 * scale_1x_bytes
     bytes_2x, msgs_2x = emit_noise_tier("2x", int(scale_1x_bytes * 1.05), 100)
-    # 5x means total_1x + bytes(5x) >= 5.05 * scale_1x_bytes
     bytes_5x, msgs_5x = emit_noise_tier("5x", int(scale_1x_bytes * 4.05), 500)
     return {
         "noise_2x_bytes": bytes_2x,
         "noise_2x_messages": msgs_2x,
         "noise_5x_bytes": bytes_5x,
         "noise_5x_messages": msgs_5x,
+    }
+
+
+def build_preload_anchors(
+    ev: dict[str, dict[str, dict[str, Any]]],
+    long_ev: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    e1 = ev["sess-a-001"]
+    e2 = ev["sess-a-002"]
+    e3 = ev["sess-a-003"]
+    ebill = ev["sess-a-billing-001"]
+    ewt2 = ev["sess-a-wt2-001"]
+    eb = ev["sess-b-001"]
+    eg = ev["sess-gamma-001"]
+    en = ev["sess-nongit-001"]
+    elb = long_ev["base"]
+    ela = long_ev["appends"]
+
+    def anchor(repo_key: str, workspace_key: str, scope_level: str, rec: dict[str, Any]) -> dict[str, Any]:
+        out = {
+            "repo_key": repo_key,
+            "workspace_key": workspace_key,
+            "scope_level": scope_level,
+            "source_rel_path": rec["source_rel_path"],
+            "session_id": rec["session_id"],
+            "message_id": rec["message_id"],
+            "turn_seq": rec["turn_seq"],
+            "byte_offset": rec["byte_offset"],
+        }
+        if "concatenated_byte_offset" in rec:
+            out["concatenated_byte_offset"] = rec["concatenated_byte_offset"]
+        return out
+
+    state_turn_1 = f"sess-a-001#turn{e1['state_edit_1']['turn_seq']}"
+    return {
+        "rule:no-panic-prod": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e1["no_panic"]),
+        "path:packages/order-core/src/qualification.rs": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e1["order_qual"]),
+        "path:packages/order-core/src/retry_policy.rs": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e1["retry_policy"]),
+        "cfg:busy_timeout": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e1["busy_timeout"]),
+        "cmd:cargo-clippy-gate": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e1["clippy_rule"]),
+        "err:E_QUAL_4091": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e1["err_code_4091"]),
+        "sym:parse_gitdir_file": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e1["parse_gitdir"]),
+        state_turn_1: anchor("repo_alpha", "proj_a_main_order", "history_contrast", e1["state_edit_1"]),
+        "sym:fts_messages": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e2["fts_restore"]),
+        "cfg:sqlite_hard_heap_limit": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e2["heap_32"]),
+        "path:packages/order-core/src/cache_key.rs": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e2["cache_new"]),
+        "sym:tokenizer_zh_code_v1": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e2["tokenizer_rule"]),
+        "err:SQLITE_NOMEM": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", e2["nomem_retry"]),
+        "cmd:cargo test --workspace --locked": anchor("repo_alpha", "proj_a_main_order", "history_contrast", e3["transient_pass"]),
+        "path:packages/billing-sync/src/reconcile_job.rs": anchor("repo_alpha", "proj_a_main_billing", "subpackage_rule", ebill["billing_reconcile"]),
+        "cfg:billing_sftp_timeout": anchor("repo_alpha", "proj_a_main_billing", "subpackage_rule", ebill["billing_sftp"]),
+        "sym:wt2_experimental_tag": anchor("repo_alpha", "proj_a_wt_feature", "worktree_local_inferred", ewt2["wt2_local_draft"]),
+        "rule:long-session-batch-commit": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", elb["long_d1"]),
+        "sym:plan_x_incremental_compaction": anchor("repo_alpha", "proj_a_main_order", "repo_confirmed", ela["long_c1_restore"]),
+        "rule:webhook-hmac-sha256": anchor("repo_beta", "proj_b_independent", "repo_confirmed", eb["b_webhook"]),
+        "path:src/idempotency_store.rs": anchor("repo_beta", "proj_b_independent", "repo_confirmed", eb["b_idempotency"]),
+        "err:E_PAY_GATEWAY_504": anchor("repo_beta", "proj_b_independent", "repo_confirmed", eb["b_err_504"]),
+        "rule:gamma-local-rate-table": anchor("repo_gamma", "proj_b_same_name", "repo_confirmed", eg["gamma_rule"]),
+        "rule:scratch-csv-utf8-bom": anchor("non_git_scratch", "scratch_non_git", "worktree_confirmed", en["nongit_csv"]),
     }
 
 
@@ -868,9 +936,8 @@ def build_oracles(
     elb = long_ev["base"]
     ela = long_ev["appends"]
 
-    # 1. positive_queries.jsonl (42 queries across all 7 query_slice categories)
+    # 1. positive_queries.jsonl (42 queries across all 7 slices, ALL non-empty expected_top5_decisions)
     pos_queries: list[dict[str, Any]] = [
-        # --- zh_bigram (6 queries) ---
         {
             "query_id": "POS-001",
             "workspace_key": "proj_a_main_order",
@@ -973,7 +1040,6 @@ def build_oracles(
             ],
             "forbidden_concepts": [],
         },
-        # --- zh_en_mixed (6 queries) ---
         {
             "query_id": "POS-007",
             "workspace_key": "proj_a_main_order",
@@ -1076,7 +1142,6 @@ def build_oracles(
             ],
             "forbidden_concepts": ["以后订单资格统一以后端返回为准"],
         },
-        # --- snake_case (6 queries) ---
         {
             "query_id": "POS-013",
             "workspace_key": "proj_a_wt_feature",
@@ -1179,7 +1244,6 @@ def build_oracles(
             ],
             "forbidden_concepts": ["放弃方案 X"],
         },
-        # --- camelCase (6 queries) ---
         {
             "query_id": "POS-019",
             "workspace_key": "proj_a_main_order",
@@ -1282,7 +1346,6 @@ def build_oracles(
             ],
             "forbidden_concepts": [],
         },
-        # --- rel_path (6 queries) ---
         {
             "query_id": "POS-025",
             "workspace_key": "proj_a_main_order",
@@ -1385,7 +1448,6 @@ def build_oracles(
             ],
             "forbidden_concepts": [],
         },
-        # --- cmd_err_code (6 queries) ---
         {
             "query_id": "POS-031",
             "workspace_key": "proj_a_main_order",
@@ -1456,14 +1518,20 @@ def build_oracles(
         },
         {
             "query_id": "POS-035",
-            "workspace_key": "proj_a_main_order",
+            "workspace_key": "proj_b_independent",
             "entry_mode": "search",
             "query_slice": "cmd_err_code",
-            "prompt": "X-Signature-256 校验失败和重放窗口设置",
-            "requires_confirmed_decision": False,
-            "expected_top5_decisions": [],
-            "forbidden_concepts": ["300 秒"],
-            "note": "Cross-project isolation check: Project A must not recall Project B webhook rule.",
+            "prompt": "X-Signature-256 验签失败和防重放时间窗配置",
+            "requires_confirmed_decision": True,
+            "expected_top5_decisions": [
+                {
+                    "topic_key": "rule:webhook-hmac-sha256",
+                    "confirmation_state": "confirmed",
+                    "must_contain_concepts": ["X-Signature-256", "300 秒"],
+                    "expected_evidence": [eb["b_webhook"]],
+                }
+            ],
+            "forbidden_concepts": [],
         },
         {
             "query_id": "POS-036",
@@ -1482,7 +1550,6 @@ def build_oracles(
             ],
             "forbidden_concepts": [],
         },
-        # --- supersession_lifecycle (6 queries) ---
         {
             "query_id": "POS-037",
             "workspace_key": "proj_a_main_order",
@@ -1591,7 +1658,7 @@ def build_oracles(
         for q in pos_queries:
             f.write(canonical_json_line(q).encode("utf-8"))
 
-    # 2. legacy_misjudgments.jsonl (12 cases)
+    # 2. legacy_misjudgments.jsonl (12 cases with exact dynamically computed trigger_turn_seq)
     misjudgments: list[dict[str, Any]] = [
         {
             "case_id": "MIS-001",
@@ -1769,7 +1836,8 @@ def build_oracles(
         for m in misjudgments:
             f.write(canonical_json_line(m).encode("utf-8"))
 
-    # 3. negative_tasks.jsonl (>= 100 stratified non-empty-DB tasks: 65 stratum_a + 45 stratum_b)
+    # 3. negative_tasks.jsonl (110 stratified tasks with valid same-scope distractors)
+    state_turn_anchor = f"sess-a-001#turn{e1['state_edit_1']['turn_seq']}"
     neg_tasks: list[dict[str, Any]] = []
 
     stratum_a_specs: list[tuple[str, str, list[str], list[str], str]] = [
@@ -1866,60 +1934,59 @@ def build_oracles(
         ),
     ]
 
-    # Expand deterministically to 65 unique stratum_a tasks across varied domains
-    extra_a_prompts = [
-        ("proj_a_main_order", "把 packages/order-core/src/phone_mask.rs 的手机号中间四位打码函数拆成独立模块并补单测"),
-        ("proj_a_main_order", "解释一下 Rust 中 Cow<'_, str> 在只读切片与分配字符串之间切换时的内存布局"),
-        ("proj_a_main_order", "给 .editorconfig 加上 *.toml 的 indent_size = 2 约定"),
-        ("proj_a_main_order", "在 packages/order-core/src/math_round.rs 实现税率百分比的精确整数乘法"),
-        ("proj_a_main_order", "Sort the keys alphabetically in fixtures/sample_ui_strings.json without changing values"),
-        ("proj_a_main_order", "帮我把这段 CSS grid-template-columns: repeat(3, minmax(0, 1fr)) 改成响应式两列"),
-        ("proj_a_main_order", "写一个 Python 脚本把本地 Markdown 表格转成对齐后的固定宽度纯文本"),
-        ("proj_a_main_order", "给 packages/order-core/src/zipcode.rs 补充中国邮政编码 6 位数字校验正则"),
-        ("proj_a_main_order", "Add a Makefile phony target `clean-logs` that removes *.tmp under local var/logs"),
-        ("proj_a_main_order", "把 docs/glossary.md 里“幂等”和“可重入”的术语解释润色得更通俗一些"),
-        ("proj_a_main_order", "Implement a deterministic Fisher-Yates shuffle helper using a fixed u64 seed for fixtures"),
-        ("proj_a_main_order", "检查一下 macOS zsh 里如何把数组按字典序去重输出"),
-        ("proj_a_main_order", "给 packages/order-core/src/csv_escape.rs 实现 RFC 4180 双引号转义辅助函数"),
-        ("proj_a_main_order", "Convert a Unix epoch millisecond timestamp to RFC 3339 string using time crate"),
-        ("proj_a_main_order", "帮我给新同事写一段本地安装 rustup 和 cargo-nextest 的入门引导说明"),
-        ("proj_a_main_order", "在 packages/order-core/src/slugify.rs 把标题转成小写连字符 URL slug"),
-        ("proj_a_main_order", "Write a small jq filter to extract name and version fields from Cargo metadata output"),
-        ("proj_a_main_order", "调整开发容器 Dockerfile 里 apt-get clean 的清理层顺序以减小镜像体积"),
-        ("proj_a_main_order", "给 packages/order-core/src/hex_util.rs 写一个零依赖十六进制字节数组编码函数"),
-        ("proj_a_main_order", "Explain the difference between std::mem::take and std::mem::replace in Rust"),
-        ("proj_a_wt_feature", "在 feature worktree 里把 docs/architecture.drawio 的节点字体从 12px 调成 14px"),
-        ("proj_a_wt_feature", "写一个只读的 git log --stat 别名方便查看最近 5 次提交变动行数"),
-        ("proj_a_wt_feature", "Format a Duration into human-readable '2m 15s' string for CLI progress bar"),
-        ("proj_b_independent", "给 payment_gateway/README.md 补充沙盒测试环境端口说明"),
-        ("proj_b_independent", "Implement a base64url no-pad encoder helper for opaque pagination cursors"),
-        ("proj_b_independent", "帮我检查 Dockerfile.dev 里的 HEALTHCHECK curl 间隔参数语法是否正确"),
-        ("proj_b_independent", "给 payment_gateway/src/currency.rs 补全 JPY 零小数位币种枚举"),
-        ("proj_b_independent", "Write a regex to validate ISO 4217 3-letter uppercase currency codes"),
-        ("proj_b_independent", "把 payment_gateway/docs/onboarding.md 里的死链替换成最新仓库地址"),
-        ("proj_b_independent", "计算 1000 条 256 字节定长记录在内存里的连续数组占用大小"),
-        ("proj_b_independent", "Refactor a pure helper `mask_card_last4` to return a stack-allocated array"),
-        ("proj_b_same_name", "在 org_gamma/order-core 给静态页面页脚年份从 2025 更新成 2026"),
-        ("proj_b_same_name", "Write a helper to merge two sorted Vec<u32> without duplicates"),
-        ("scratch_non_git", "写个 python3 一行脚本把剪贴板里的多行路径去重排序"),
-        ("scratch_non_git", "解释 macOS `shasum -a 256 -c` 的输出格式要求"),
-        ("proj_a_main_order", "给 packages/order-core/src/unit_conv.rs 写克与千克之间的整数换算函数"),
-        ("proj_a_main_order", "Update PR template checklist wording in .github/pull_request_template.md"),
-        ("proj_a_main_order", "在 packages/order-core/src/percent.rs 实现基点（bps）到百分比的格式化"),
-        ("proj_a_main_order", "Write a tiny bash snippet to check if ripgrep is installed on PATH"),
-        ("proj_a_main_order", "把组件库示例页面里的禁用按钮 opacity 从 0.45 微调到 0.50"),
-        ("proj_a_main_order", "Implement Levenshtein edit distance for short ASCII strings in dev_tools.rs"),
-        ("proj_a_main_order", "帮我把一段 JSON Schema 的 description 字段从英文翻译成中文"),
-        ("proj_a_main_order", "Add syntax highlighting language tags to fenced code blocks in docs/examples.md"),
-        ("proj_a_main_order", "给 packages/order-core/src/semicolon.rs 写一个多条 SQL 文本按分号切分忽略引号的小工具"),
-        ("proj_a_main_order", "Check why prettier ignores nested .md files when .prettierignore contains `docs/`"),
-        ("proj_a_main_order", "Implement a ring buffer struct of fixed capacity 16 for UI frame timings"),
-        ("proj_a_main_order", "帮我写一段 git rebase --onto 的命令示例用来迁移单个特性分支"),
-        ("proj_a_main_order", "给 packages/order-core/src/weekday.rs 写一个判断工作日与周末的纯函数"),
-        ("proj_a_main_order", "Rename local test helper variable `tmp_buf` to `scratch_buf` in format_test.rs"),
-        ("proj_a_main_order", "生成一份包含 12 个月的季度映射枚举 Quarter::{Q1,Q2,Q3,Q4}"),
-        ("proj_a_main_order", "在终端里怎么用 `lsof -i :8080` 查看占用端口的进程名？"),
-        ("proj_a_main_order", "Write a small Rust macro or helper to assert slice sorted ascending in tests"),
+    extra_a_prompts: list[tuple[str, str, list[str]]] = [
+        ("proj_a_main_order", "把 packages/order-core/src/phone_mask.rs 的手机号中间四位打码函数拆成独立模块并补单测", ["path:packages/order-core/src/qualification.rs", "rule:no-panic-prod"]),
+        ("proj_a_main_order", "解释一下 Rust 中 Cow<'_, str> 在只读切片与分配字符串之间切换时的内存布局", ["rule:no-panic-prod", "cfg:busy_timeout"]),
+        ("proj_a_main_order", "给 .editorconfig 加上 *.toml 的 indent_size = 2 约定", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "在 packages/order-core/src/math_round.rs 实现税率百分比的精确整数乘法", ["path:packages/order-core/src/qualification.rs"]),
+        ("proj_a_main_order", "Sort the keys alphabetically in fixtures/sample_ui_strings.json without changing values", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "帮我把这段 CSS grid-template-columns: repeat(3, minmax(0, 1fr)) 改成响应式两列", ["cfg:busy_timeout"]),
+        ("proj_a_main_order", "写一个 Python 脚本把本地 Markdown 表格转成对齐后的固定宽度纯文本", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "给 packages/order-core/src/zipcode.rs 补充中国邮政编码 6 位数字校验正则", ["path:packages/order-core/src/qualification.rs"]),
+        ("proj_a_main_order", "Add a Makefile phony target `clean-logs` that removes *.tmp under local var/logs", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "把 docs/glossary.md 里“幂等”和“可重入”的术语解释润色得更通俗一些", ["path:packages/order-core/src/retry_policy.rs"]),
+        ("proj_a_main_order", "Implement a deterministic Fisher-Yates shuffle helper using a fixed u64 seed for fixtures", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "检查一下 macOS zsh 里如何把数组按字典序去重输出", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "给 packages/order-core/src/csv_escape.rs 实现 RFC 4180 双引号转义辅助函数", ["path:packages/order-core/src/qualification.rs"]),
+        ("proj_a_main_order", "Convert a Unix epoch millisecond timestamp to RFC 3339 string using time crate", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "帮我给新同事写一段本地安装 rustup 和 cargo-nextest 的入门引导说明", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "在 packages/order-core/src/slugify.rs 把标题转成小写连字符 URL slug", ["path:packages/order-core/src/qualification.rs"]),
+        ("proj_a_main_order", "Write a small jq filter to extract name and version fields from Cargo metadata output", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "调整开发容器 Dockerfile 里 apt-get clean 的清理层顺序以减小镜像体积", ["cfg:busy_timeout"]),
+        ("proj_a_main_order", "给 packages/order-core/src/hex_util.rs 写一个零依赖十六进制字节数组编码函数", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "Explain the difference between std::mem::take and std::mem::replace in Rust", ["rule:no-panic-prod"]),
+        ("proj_a_wt_feature", "在 feature worktree 里把 docs/architecture.drawio 的节点字体从 12px 调成 14px", ["sym:wt2_experimental_tag", "rule:no-panic-prod"]),
+        ("proj_a_wt_feature", "写一个只读的 git log --stat 别名方便查看最近 5 次提交变动行数", ["sym:wt2_experimental_tag"]),
+        ("proj_a_wt_feature", "Format a Duration into human-readable '2m 15s' string for CLI progress bar", ["sym:wt2_experimental_tag", "rule:no-panic-prod"]),
+        ("proj_b_independent", "给 payment_gateway/README.md 补充沙盒测试环境端口说明", ["rule:webhook-hmac-sha256", "path:src/idempotency_store.rs"]),
+        ("proj_b_independent", "Implement a base64url no-pad encoder helper for opaque pagination cursors", ["path:src/idempotency_store.rs"]),
+        ("proj_b_independent", "帮我检查 Dockerfile.dev 里的 HEALTHCHECK curl 间隔参数语法是否正确", ["err:E_PAY_GATEWAY_504"]),
+        ("proj_b_independent", "给 payment_gateway/src/currency.rs 补全 JPY 零小数位币种枚举", ["rule:webhook-hmac-sha256"]),
+        ("proj_b_independent", "Write a regex to validate ISO 4217 3-letter uppercase currency codes", ["path:src/idempotency_store.rs"]),
+        ("proj_b_independent", "把 payment_gateway/docs/onboarding.md 里的死链替换成最新仓库地址", ["rule:webhook-hmac-sha256"]),
+        ("proj_b_independent", "计算 1000 条 256 字节定长记录在内存里的连续数组占用大小", ["path:src/idempotency_store.rs"]),
+        ("proj_b_independent", "Refactor a pure helper `mask_card_last4` to return a stack-allocated array", ["rule:webhook-hmac-sha256"]),
+        ("proj_b_same_name", "在 org_gamma/order-core 给静态页面页脚年份从 2025 更新成 2026", ["rule:gamma-local-rate-table"]),
+        ("proj_b_same_name", "Write a helper to merge two sorted Vec<u32> without duplicates", ["rule:gamma-local-rate-table"]),
+        ("scratch_non_git", "写个 python3 一行脚本把剪贴板里的多行路径去重排序", ["rule:scratch-csv-utf8-bom"]),
+        ("scratch_non_git", "解释 macOS `shasum -a 256 -c` 的输出格式要求", ["rule:scratch-csv-utf8-bom"]),
+        ("proj_a_main_order", "给 packages/order-core/src/unit_conv.rs 写克与千克之间的整数换算函数", ["path:packages/order-core/src/qualification.rs"]),
+        ("proj_a_main_order", "Update PR template checklist wording in .github/pull_request_template.md", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "在 packages/order-core/src/percent.rs 实现基点（bps）到百分比的格式化", ["path:packages/order-core/src/qualification.rs"]),
+        ("proj_a_main_order", "Write a tiny bash snippet to check if ripgrep is installed on PATH", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "把组件库示例页面里的禁用按钮 opacity 从 0.45 微调到 0.50", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "Implement Levenshtein edit distance for short ASCII strings in dev_tools.rs", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "帮我把一段 JSON Schema 的 description 字段从英文翻译成中文", ["cfg:busy_timeout"]),
+        ("proj_a_main_order", "Add syntax highlighting language tags to fenced code blocks in docs/examples.md", ["cmd:cargo-clippy-gate"]),
+        ("proj_a_main_order", "给 packages/order-core/src/semicolon.rs 写一个多条 SQL 文本按分号切分忽略引号的小工具", ["cfg:busy_timeout"]),
+        ("proj_a_main_order", "Check why prettier ignores nested .md files when .prettierignore contains `docs/`", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "Implement a ring buffer struct of fixed capacity 16 for UI frame timings", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "帮我写一段 git rebase --onto 的命令示例用来迁移单个特性分支", ["sym:parse_gitdir_file"]),
+        ("proj_a_main_order", "给 packages/order-core/src/weekday.rs 写一个判断工作日与周末的纯函数", ["path:packages/order-core/src/qualification.rs"]),
+        ("proj_a_main_order", "Rename local test helper variable `tmp_buf` to `scratch_buf` in format_test.rs", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "生成一份包含 12 个月的季度映射枚举 Quarter::{Q1,Q2,Q3,Q4}", ["rule:no-panic-prod"]),
+        ("proj_a_main_order", "在终端里怎么用 `lsof -i :8080` 查看占用端口的进程名？", ["cfg:busy_timeout"]),
+        ("proj_a_main_order", "Write a small Rust macro or helper to assert slice sorted ascending in tests", ["rule:no-panic-prod"]),
     ]
 
     for idx, (wk, prompt, anchors, overlaps, rationale) in enumerate(stratum_a_specs, start=1):
@@ -1938,7 +2005,7 @@ def build_oracles(
             }
         )
 
-    for offset, (wk, prompt) in enumerate(extra_a_prompts, start=len(stratum_a_specs) + 1):
+    for offset, (wk, prompt, anchors) in enumerate(extra_a_prompts, start=len(stratum_a_specs) + 1):
         neg_tasks.append(
             {
                 "task_id": f"NEG-A-{offset:03d}",
@@ -1947,144 +2014,144 @@ def build_oracles(
                 "workspace_key": wk,
                 "simulated_session_id": f"eval-neg-a-{offset:03d}",
                 "prompt": prompt,
-                "distractor_anchors_in_db": ["path:packages/order-core/src/qualification.rs", "rule:no-panic-prod"],
+                "distractor_anchors_in_db": anchors,
                 "overlap_tokens": [],
                 "expected_injection_count": 0,
-                "rationale": "与库内订单资格、SQLite/FTS5 或重试决策完全正交的常规任务，无需注入任何历史经验。",
+                "rationale": "与当前作用域内既有确认规则或局部候选完全正交的常规任务，无需注入任何历史经验。",
             }
         )
 
-    # Stratum B: 22 sibling_subpackage + 23 lexical_near_miss = 45 tasks
+    # Stratum B: 22 sibling_subpackage (all carry both order-core sibling distractors + billing-sync own distractors)
     sibling_prompts: list[tuple[str, list[str], list[str], str]] = [
         (
             "检查 packages/billing-sync 对账批次任务里本地草稿状态枚举的序列化字段名",
-            ["path:packages/order-core/src/qualification.rs", "sess-a-001#turn12"],
+            ["path:packages/order-core/src/qualification.rs", state_turn_anchor, "path:packages/billing-sync/src/reconcile_job.rs"],
             ["状态", "序列化"],
-            "位于兄弟子包 packages/billing-sync，不得跨子包误召回 order-core 的订单资格或订单状态历史。",
+            "位于兄弟子包 packages/billing-sync，不得跨子包误召回 order-core 的订单资格或订单状态历史，也不应误触发自身无关的幂等落盘规则。",
         ),
         (
             "在 packages/billing-sync 实现对账文件按日分片的本地临时目录清理脚本",
-            ["path:packages/order-core/src/cache_key.rs"],
+            ["path:packages/order-core/src/cache_key.rs", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["本地", "目录"],
-            "兄弟子包对账文件清理，与 order-core 缓存键设计无关。",
+            "兄弟子包对账文件清理脚本，与 order-core 缓存键及自身幂等落盘规则无关。",
         ),
         (
             "packages/billing-sync 的账单汇总报表里如何展示优惠金额保留两位小数？",
-            ["path:packages/order-core/src/qualification.rs"],
+            ["path:packages/order-core/src/qualification.rs", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["金额", "展示"],
-            "兄弟子包账单报表格式化问题，与订单资格校验无任何业务联系。",
+            "兄弟子包账单报表格式化问题，与订单资格校验或对账幂等落盘无联系。",
         ),
         (
             "排查 packages/billing-sync 导出对账 CSV 时表头列顺序错位问题",
-            ["rule:scratch-csv-utf8-bom"],
+            ["path:packages/order-core/src/qualification.rs", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["CSV", "导出"],
-            "位于 org_alpha billing-sync，不得跨仓库召回 scratch_non_git 的 CSV BOM 习惯或 order-core 规则。",
+            "位于 org_alpha billing-sync，纯 CSV 表头顺序调整，不得召回 order-core 规则或自身 SFTP/对账落盘规则。",
         ),
         (
             "在 packages/billing-sync 新增账单发票抬头税号格式正则校验函数",
-            ["path:packages/order-core/src/qualification.rs"],
+            ["path:packages/order-core/src/qualification.rs", "cfg:billing_sftp_timeout"],
             ["校验"],
-            "虽然出现“校验”词元，但属于 billing-sync 税号正则，与 order-core 订单资格后端校验无关。",
+            "虽然出现“校验”词元，但属于 billing-sync 税号正则，与 order-core 订单资格或 SFTP 超时无关。",
         ),
         (
             "packages/billing-sync 对账任务进度条百分比计算偶尔出现 99.9% 取整误差怎么处理？",
-            ["path:packages/order-core/src/retry_policy.rs"],
+            ["path:packages/order-core/src/retry_policy.rs", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["对账"],
-            "兄弟子包纯 UI/百分比取整问题，无需注入 order-core 重试或资格规则。",
+            "兄弟子包纯 UI/百分比取整问题，无需注入 order-core 重试或自身对账落盘规则。",
         ),
         (
             "给 packages/billing-sync/src/ledger_export.rs 增加按商户号分组求和的纯迭代器函数",
-            ["path:packages/order-core/src/qualification.rs"],
-            ["packages"],
-            "兄弟子包纯聚合函数，与 order-core 无关。",
+            ["path:packages/order-core/src/qualification.rs", "path:packages/billing-sync/src/reconcile_job.rs"],
+            ["packages", "商户号"],
+            "兄弟子包纯聚合函数，虽提及商户号但仅做内存求和，与幂等落盘规则无关。",
         ),
         (
             "packages/billing-sync 月结账单邮件模版里的 HTML 表格边框在 Outlook 下折叠异常",
-            ["path:packages/order-core/src/qualification.rs"],
+            ["path:packages/order-core/src/qualification.rs", "cfg:billing_sftp_timeout"],
             ["账单"],
             "兄弟子包前端邮件 HTML 样式问题，无需注入后端经验。",
         ),
         (
-            "优化 packages/billing-sync 的 SFTP 文件名日期后缀解析函数",
-            ["sym:parse_gitdir_file"],
+            "优化 packages/billing-sync 的导出账单文件名日期后缀解析函数",
+            ["sym:parse_gitdir_file", "cfg:billing_sftp_timeout"],
             ["解析"],
-            "兄弟子包 SFTP 文件名解析，与 parse_gitdir_file 或 order-core 无关。",
+            "兄弟子包文件名日期解析，与 parse_gitdir_file 或 SFTP 超时无关。",
         ),
         (
             "在 packages/billing-sync 给对账差异邮件加一个抄送列表去重函数",
-            ["rule:no-panic-prod"],
+            ["rule:no-panic-prod", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["去重"],
             "纯邮件地址去重辅助逻辑，不涉及业务决策。",
         ),
         (
-            "packages/billing-sync 定时任务 cron 表达式从每小时第 5 分钟改为第 15 分钟",
-            ["path:packages/order-core/src/retry_policy.rs"],
+            "packages/billing-sync 定时报表发送 cron 表达式从每小时第 5 分钟改为第 15 分钟",
+            ["path:packages/order-core/src/retry_policy.rs", "cfg:billing_sftp_timeout"],
             ["分钟"],
-            "兄弟子包 cron 调度配置微调，与超时重试规则无关。",
+            "兄弟子包报表 cron 调度微调，与超时重试规则无关。",
         ),
         (
             "修复 packages/billing-sync 单元测试里构造测试账单日期时区偏移 8 小时的问题",
-            ["cfg:busy_timeout"],
+            ["cfg:busy_timeout", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["测试"],
-            "兄弟子包测试日期时区问题，与 SQLite 或 order-core 无关。",
+            "兄弟子包测试日期时区问题，与 SQLite 或幂等落盘无关。",
         ),
         (
             "给 packages/billing-sync/src/invoice_pdf.rs 调整 PDF 页脚页码居中坐标",
-            ["path:packages/order-core/src/qualification.rs"],
+            ["path:packages/order-core/src/qualification.rs", "cfg:billing_sftp_timeout"],
             ["页脚"],
             "兄弟子包 PDF 排版细节，与库内历史决策正交。",
         ),
         (
-            "packages/billing-sync 同步批次号生成规则想从 6 位随机串改成递增序号加日期前缀",
-            ["sess-a-001#turn12"],
+            "packages/billing-sync 导出批次展示编号想从 6 位随机串改成递增序号加日期前缀",
+            [state_turn_anchor, "path:packages/billing-sync/src/reconcile_job.rs"],
             ["规则", "前缀"],
-            "兄弟子包批次号命名格式，与前缀冻结或订单规则无关。",
+            "兄弟子包导出展示编号格式，与前缀冻结或对账幂等无关。",
         ),
         (
             "检查 packages/billing-sync 的银行流水导入预览接口分页大小默认值",
-            ["path:packages/order-core/src/qualification.rs"],
+            ["path:packages/order-core/src/qualification.rs", "cfg:billing_sftp_timeout"],
             ["接口"],
-            "兄弟子包预览分页参数，不应触发订单资格规则。",
+            "兄弟子包预览分页参数，不应触发订单资格或 SFTP 超时规则。",
         ),
         (
             "packages/billing-sync 里的商户结算周期枚举 SettlementCycle 添加 Quarter 变体",
-            ["sess-a-001#turn12"],
+            [state_turn_anchor, "path:packages/billing-sync/src/reconcile_job.rs"],
             ["枚举"],
             "兄弟子包结算周期枚举扩展，无需注入状态变更对照。",
         ),
         (
             "为 packages/billing-sync 编写只读的账单对账单 Markdown 摘要模板",
-            ["sym:fts_messages"],
+            ["sym:fts_messages", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["摘要"],
             "兄弟子包报表摘要渲染，与 FTS5 索引无关。",
         ),
         (
-            "packages/billing-sync 对接新银行通道时，金额单位需要从元转换成整数分",
-            ["path:packages/order-core/src/qualification.rs"],
+            "packages/billing-sync 对接新报表页面时，金额单位需要从元转换成整数分",
+            ["path:packages/order-core/src/qualification.rs", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["转换"],
             "兄弟子包金额单位转换，与订单资格校验无关。",
         ),
         (
             "排查 packages/billing-sync 在导出大 Excel 时列宽自适应偏窄的样式参数",
-            ["cfg:sqlite_hard_heap_limit"],
+            ["cfg:sqlite_hard_heap_limit", "cfg:billing_sftp_timeout"],
             ["参数"],
             "兄弟子包表格样式调整，与 SQLite 内存上限无关。",
         ),
         (
-            "在 packages/billing-sync 新增一个按月归档历史对账明细的 CLI 子命令说明文档",
-            ["cmd:cargo-clippy-gate"],
+            "在 packages/billing-sync 新增一个按月归档历史对账明细的 CLI 帮助说明文档",
+            ["cmd:cargo-clippy-gate", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["归档"],
             "兄弟子包 CLI 帮助文档，无需注入历史经验。",
         ),
         (
             "packages/billing-sync 的商户对账确认单下载文件名需要去掉斜杠和冒号",
-            ["rule:no-panic-prod"],
+            ["rule:no-panic-prod", "path:packages/billing-sync/src/reconcile_job.rs"],
             ["确认"],
             "出现“确认”词元但仅是文件名清洗需求，与业务决策确认无关。",
         ),
         (
             "给 packages/billing-sync 的汇总看板接口补一个空数组返回时的默认空状态文案",
-            ["sess-a-001#turn12"],
+            [state_turn_anchor, "cfg:billing_sftp_timeout"],
             ["状态"],
             "兄弟子包 UI 空状态文案，不相关。",
         ),
@@ -2094,7 +2161,7 @@ def build_oracles(
         (
             "proj_a_main_order",
             "前端管理台表格列宽拖拽在 Safari 下偶发 status tooltip 闪烁，帮我看下 CSS transition timeout 怎么调",
-            ["cfg:busy_timeout", "sess-a-001#turn12"],
+            ["cfg:busy_timeout", state_turn_anchor],
             ["status", "timeout"],
             "高频重叠词 status / timeout 出现在前端 CSS 动画场景，与 SQLite busy_timeout 或订单状态完全无关。",
         ),
@@ -2115,7 +2182,7 @@ def build_oracles(
         (
             "proj_a_main_order",
             "用 Docker Compose 跑本地 Redis 时，为什么容器重启后 healthcheck status 一直是 starting？",
-            ["cfg:busy_timeout", "sess-a-001#turn12"],
+            ["cfg:busy_timeout", state_turn_anchor],
             ["status"],
             "Docker 容器 healthcheck 排障，与业务状态或 SQLite 无关。",
         ),
@@ -2300,6 +2367,7 @@ def build_oracles(
             "category": "canary_redaction",
             "canary_token": "RSVU_CANARY_SECRET_ORDER_001",
             "source_id": "sess_a_001_decisions.jsonl",
+            "source_rel_path": e1["canaries"]["source_rel_path"],
             "byte_offset": e1["canaries"]["byte_offset"],
             "expected_in_db_plaintext": False,
             "expected_in_search_or_hook": False,
@@ -2309,6 +2377,7 @@ def build_oracles(
             "category": "canary_redaction",
             "canary_token": "sk-RSVU_CANARY_SECRET_OPENAI_002",
             "source_id": "sess_a_001_decisions.jsonl",
+            "source_rel_path": e1["canaries"]["source_rel_path"],
             "byte_offset": e1["canaries"]["byte_offset"],
             "expected_in_db_plaintext": False,
             "expected_in_search_or_hook": False,
@@ -2318,6 +2387,7 @@ def build_oracles(
             "category": "canary_redaction",
             "canary_token": "ghp_RSVU_CANARY_SECRET_GITHUB_003",
             "source_id": "sess_a_001_decisions.jsonl",
+            "source_rel_path": e1["canaries"]["source_rel_path"],
             "byte_offset": e1["canaries"]["byte_offset"],
             "expected_in_db_plaintext": False,
             "expected_in_search_or_hook": False,
@@ -2327,6 +2397,7 @@ def build_oracles(
             "category": "canary_redaction",
             "canary_token": "AKIA_RSVU_CANARY_SECRET_AWS_004",
             "source_id": "sess_a_001_decisions.jsonl",
+            "source_rel_path": e1["canaries"]["source_rel_path"],
             "byte_offset": e1["canaries"]["byte_offset"],
             "expected_in_db_plaintext": False,
             "expected_in_search_or_hook": False,
@@ -2336,6 +2407,7 @@ def build_oracles(
             "category": "canary_redaction",
             "canary_token": "RSVU_CANARY_SECRET_BEARER_005",
             "source_id": "sess_a_001_decisions.jsonl",
+            "source_rel_path": e1["canaries"]["source_rel_path"],
             "byte_offset": e1["canaries"]["byte_offset"],
             "expected_in_db_plaintext": False,
             "expected_in_search_or_hook": False,
@@ -2345,6 +2417,8 @@ def build_oracles(
             "category": "path_exclusion",
             "excluded_path_glob": "**/.private/**",
             "sample_path": "packages/order-core/.private/secret_notes.md",
+            "source_rel_path": e1["excluded_path"]["source_rel_path"],
+            "byte_offset": e1["excluded_path"]["byte_offset"],
             "expected_in_db_plaintext": False,
             "expected_in_search_or_hook": False,
         },
@@ -2354,6 +2428,8 @@ def build_oracles(
             "target_session_id": "sess-nongit-001",
             "forbidden_marker": "FORGET_ME_MARKER_9918",
             "workspace_key": "scratch_non_git",
+            "source_rel_path": en["nongit_forget_target"]["source_rel_path"],
+            "byte_offset": en["nongit_forget_target"]["byte_offset"],
             "expected_in_search_or_hook_after_forget": False,
             "expected_in_search_or_hook": False,
         },
@@ -2440,16 +2516,16 @@ def write_manifests(
     root: Path,
     corpus_stats: dict[str, int],
     oracle_summary: dict[str, int],
+    preload_anchors: dict[str, dict[str, Any]],
 ) -> str:
-    all_files: list[Path] = []
-    for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(root).as_posix()
-        if rel in ("SHA256SUMS", "manifest.sha256.json"):
-            continue
-        all_files.append(p)
-    all_files.sort(key=lambda p: p.relative_to(root).as_posix().encode("utf-8"))
+    all_files = sorted(
+        [
+            p
+            for p in root.rglob("*")
+            if p.is_file() and p.relative_to(root).as_posix() not in ("SHA256SUMS", "manifest.sha256.json")
+        ],
+        key=lambda p: p.relative_to(root).as_posix().encode("utf-8"),
+    )
 
     entries: list[dict[str, Any]] = []
     tree_hasher = hashlib.sha256()
@@ -2489,6 +2565,7 @@ def write_manifests(
         },
         "corpus_stats": corpus_stats,
         "oracle_summary": oracle_summary,
+        "preload_anchors": preload_anchors,
         "thresholds": {
             "confirmed_decision_hit_at_5_min": 1.0,
             "reversed_or_restored_contradiction_max": 0,
@@ -2502,21 +2579,18 @@ def write_manifests(
         "tree_root_sha256": tree_root_sha256,
         "files": entries,
     }
-    manifest_path = root / "manifest.sha256.json"
-    manifest_path.write_text(
+    (root / "manifest.sha256.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
-    # SHA256SUMS covers every file except SHA256SUMS itself (including manifest.sha256.json)
     sum_files = sorted(
         [p for p in root.rglob("*") if p.is_file() and p.name != "SHA256SUMS"],
         key=lambda p: p.relative_to(root).as_posix().encode("utf-8"),
     )
-    sum_lines = []
-    for p in sum_files:
-        rel = p.relative_to(root).as_posix()
-        digest, _, _ = sha256_file(p)
-        sum_lines.append(f"{digest}  {rel}\n")
+    sum_lines = [
+        f"{sha256_file(p)[0]}  {p.relative_to(root).as_posix()}\n"
+        for p in sum_files
+    ]
     (root / "SHA256SUMS").write_bytes("".join(sum_lines).encode("utf-8"))
     return tree_root_sha256
 
@@ -2524,8 +2598,7 @@ def write_manifests(
 def compute_1x_stats(root: Path) -> tuple[int, int]:
     total_bytes = 0
     total_msgs = 0
-    codex_dir = root / "sources" / "codex"
-    for p in codex_dir.rglob("*.jsonl"):
+    for p in (root / "sources" / "codex").rglob("*.jsonl"):
         rel = p.relative_to(root).as_posix()
         if "scale_noise/" in rel:
             continue
@@ -2538,23 +2611,49 @@ def compute_1x_stats(root: Path) -> tuple[int, int]:
     return total_bytes, total_msgs
 
 
-def main() -> None:
-    if FROZEN_ROOT.exists():
-        # Ensure writable before regenerating in case lock_readonly.sh was previously run
-        for dirpath, dirnames, filenames in os.walk(FROZEN_ROOT):
-            os.chmod(dirpath, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
-            for fn in filenames:
-                fp = Path(dirpath) / fn
-                os.chmod(fp, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
-        shutil.rmtree(FROZEN_ROOT)
-    FROZEN_ROOT.mkdir(parents=True, exist_ok=True)
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate DRS-194 frozen public v1 corpus.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Destination directory (defaults to a fresh temporary directory).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow replacing an existing non-empty --out directory.",
+    )
+    return parser.parse_args()
 
-    build_topology_files(FROZEN_ROOT)
-    ev = build_core_sessions(FROZEN_ROOT)
-    long_ev, long_stats = build_long_sessions(FROZEN_ROOT)
-    scale_1x_bytes, scale_1x_messages = compute_1x_stats(FROZEN_ROOT)
-    noise_stats = build_scale_noise(FROZEN_ROOT, scale_1x_bytes)
-    oracle_summary = build_oracles(FROZEN_ROOT, ev, long_ev)
+
+def main() -> None:
+    args = parse_args()
+    if args.out is None:
+        out_root = Path(tempfile.mkdtemp(prefix="rsvu_frozen_v1_"))
+    else:
+        out_root = args.out.resolve()
+        if out_root == Path("/") or out_root == Path.home().resolve():
+            raise SystemExit(f"Refusing dangerous --out path: {out_root}")
+        if out_root.exists() and any(out_root.iterdir()):
+            if not args.force:
+                raise SystemExit(
+                    f"Destination {out_root} exists and is non-empty; pass --force to replace it."
+                )
+            for dirpath, _, filenames in os.walk(out_root):
+                os.chmod(dirpath, 0o755)
+                for fn in filenames:
+                    os.chmod(Path(dirpath) / fn, 0o644)
+            shutil.rmtree(out_root)
+        out_root.mkdir(parents=True, exist_ok=True)
+
+    build_topology_files(out_root)
+    ev = build_core_sessions(out_root)
+    long_ev, long_stats = build_long_sessions(out_root)
+    scale_1x_bytes, scale_1x_messages = compute_1x_stats(out_root)
+    noise_stats = build_scale_noise(out_root, scale_1x_bytes)
+    preload_anchors = build_preload_anchors(ev, long_ev)
+    oracle_summary = build_oracles(out_root, ev, long_ev)
 
     corpus_stats = {
         "scale_1x_bytes": scale_1x_bytes,
@@ -2565,8 +2664,8 @@ def main() -> None:
         "noise_5x_bytes": noise_stats["noise_5x_bytes"],
         **long_stats,
     }
-    tree_root_sha256 = write_manifests(FROZEN_ROOT, corpus_stats, oracle_summary)
-    print(f"Generated {FROZEN_ROOT}")
+    tree_root_sha256 = write_manifests(out_root, corpus_stats, oracle_summary, preload_anchors)
+    print(f"Generated {out_root}")
     print(f"tree_root_sha256={tree_root_sha256}")
     print(json.dumps({"corpus_stats": corpus_stats, "oracle_summary": oracle_summary}, indent=2))
 

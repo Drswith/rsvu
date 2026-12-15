@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verifier for DRS-194 frozen public v1 corpus integrity, oracles, and topology."""
+"""Independent verifier for DRS-194 frozen public v1 corpus integrity, oracles, and topology."""
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -29,12 +30,11 @@ FORBIDDEN_PATH_PATTERNS = [
     re.compile(r"/home/drs\b"),
 ]
 
-# Real-secret regex checks: match secret-shaped prefixes that do NOT carry RSVU_CANARY_SECRET_
 REAL_SECRET_PATTERNS = [
     re.compile(r"sk-(?!RSVU_CANARY_SECRET_)[A-Za-z0-9_-]{16,}"),
-    re.compile(r"ghp_(?!RSVU_CANARY_SECRET_)[A-Za-z0-9]{20,}"),
+    re.compile(r"gh[pousr]_(?!RSVU_CANARY_SECRET_)[A-Za-z0-9_]{16,}"),
     re.compile(r"AKIA(?!_RSVU_CANARY_SECRET_)[0-9A-Z]{16}"),
-    re.compile(r"xoxb-[0-9]{8,}-[A-Za-z0-9-]+"),
+    re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}"),
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
 ]
 
@@ -54,7 +54,6 @@ def verify_manifests(root: Path) -> dict[str, Any]:
     assert_true(manifest["manifest_version"] == 1, "Unexpected manifest_version")
     assert_true(manifest["corpus_id"] == "rsvu-frozen-public-v1", "Unexpected corpus_id")
 
-    # Verify SHA256SUMS covers every file except SHA256SUMS itself and is LC_ALL=C sorted
     actual_files = sorted(
         [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and p.name != "SHA256SUMS"],
         key=lambda s: s.encode("utf-8"),
@@ -75,7 +74,6 @@ def verify_manifests(root: Path) -> dict[str, Any]:
 
     assert_true(sum_paths == actual_files, "SHA256SUMS file set or sort order mismatch")
 
-    # Verify manifest.sha256.json files list & tree_root_sha256
     data_files = [rel for rel in actual_files if rel != "manifest.sha256.json"]
     manifest_entries = manifest["files"]
     assert_true(
@@ -101,8 +99,41 @@ def verify_manifests(root: Path) -> dict[str, Any]:
     return manifest
 
 
-def verify_sources_and_hygiene(root: Path, manifest: dict[str, Any]) -> dict[str, Path]:
-    source_index: dict[str, Path] = {}
+def parse_jsonl_turns(raw: bytes, initial_turn_seq: int = 0) -> tuple[list[dict[str, Any]], int, int]:
+    """Parse JSONL bytes into records with exact line byte offsets and user turn sequences."""
+    records: list[dict[str, Any]] = []
+    offset = 0
+    turn_seq = initial_turn_seq
+    response_items = 0
+    for line in raw.splitlines(keepends=True):
+        assert_true(line.endswith(b"\n"), "JSONL line must end with LF")
+        obj = json.loads(line.decode("utf-8"))
+        assert_true(isinstance(obj, dict), "JSONL line must decode to object")
+        if obj.get("type") == "response_item":
+            response_items += 1
+            payload = obj.get("payload", {})
+            if payload.get("type") == "message":
+                if payload.get("role") == "user":
+                    turn_seq += 1
+                elif turn_seq == 0:
+                    turn_seq = 1
+        records.append({"offset": offset, "turn_seq": turn_seq, "obj": obj})
+        offset += len(line)
+    return records, turn_seq, response_items
+
+
+def verify_sources_and_stats(
+    root: Path, manifest: dict[str, Any]
+) -> tuple[dict[str, Path], dict[str, str], str]:
+    by_rel: dict[str, Path] = {}
+    core_basename_to_rel: dict[str, str] = {}
+    all_codex_texts: list[str] = []
+
+    scale_1x_bytes = 0
+    scale_1x_messages = 0
+    noise_2x_bytes = 0
+    noise_5x_bytes = 0
+
     for entry in manifest["files"]:
         rel = entry["rel_path"]
         p = root / rel
@@ -116,91 +147,235 @@ def verify_sources_and_hygiene(root: Path, manifest: dict[str, Any]) -> dict[str
             assert_true(pat.search(text) is None, f"Possible real secret {pat.pattern} in {rel}")
 
         if rel.endswith(".jsonl"):
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                obj = json.loads(line)
-                assert_true(isinstance(obj, dict), f"{rel}:{lineno} must be a JSON object")
             if rel.startswith("sources/codex/"):
-                source_index[p.name] = p
+                by_rel[rel] = p
+                all_codex_texts.append(text)
+                if "scale_noise/2x/" in rel:
+                    noise_2x_bytes += len(raw)
+                    parse_jsonl_turns(raw)
+                elif "scale_noise/5x/" in rel:
+                    noise_5x_bytes += len(raw)
+                    parse_jsonl_turns(raw)
+                else:
+                    assert_true(
+                        p.name not in core_basename_to_rel,
+                        f"Duplicate core source basename: {p.name}",
+                    )
+                    core_basename_to_rel[p.name] = rel
+                    scale_1x_bytes += len(raw)
+                    _, _, resp_count = parse_jsonl_turns(raw)
+                    scale_1x_messages += resp_count
+            else:
+                parse_jsonl_turns(raw)
 
-    # Long session bounds
-    long_base = root / "sources/codex/project_a/long_sessions/sess_a_long_base.jsonl"
-    long_appends = root / "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl"
-    assert_true(5 * 1024 * 1024 <= long_base.stat().st_size <= 20 * 1024 * 1024, "sess_a_long_base size out of 5-20 MiB")
-    assert_true(long_base.stat().st_size < 15 * 1024 * 1024, "Keep single file < 15 MiB for GitHub")
-    assert_true(long_appends.stat().st_size >= 2 * 1024 * 1024, "sess_a_long_appends must include >= 2 MiB tool shock")
-
+    # Independently verify manifest corpus_stats (never trusting unverified manifest numbers)
     stats = manifest["corpus_stats"]
-    assert_true(stats["long_session_base_messages"] >= 200, "long_session_base_messages must be >= 200")
-    assert_true(stats["scale_2x_total_bytes"] >= 2 * stats["scale_1x_bytes"], "2x scale ratio < 2.0")
-    assert_true(stats["scale_5x_total_bytes"] >= 5 * stats["scale_1x_bytes"], "5x scale ratio < 5.0")
+    assert_true(stats["scale_1x_bytes"] == scale_1x_bytes, "Recomputed scale_1x_bytes mismatch")
+    assert_true(stats["scale_1x_messages"] == scale_1x_messages, "Recomputed scale_1x_messages mismatch")
+    assert_true(stats["noise_2x_bytes"] == noise_2x_bytes, "Recomputed noise_2x_bytes mismatch")
+    assert_true(stats["noise_5x_bytes"] == noise_5x_bytes, "Recomputed noise_5x_bytes mismatch")
+    assert_true(
+        stats["scale_2x_total_bytes"] == scale_1x_bytes + noise_2x_bytes,
+        "scale_2x_total_bytes mismatch",
+    )
+    assert_true(
+        stats["scale_5x_total_bytes"] == scale_1x_bytes + noise_5x_bytes,
+        "scale_5x_total_bytes mismatch",
+    )
+    assert_true(stats["scale_2x_total_bytes"] >= 2 * scale_1x_bytes, "2x scale ratio < 2.0")
+    assert_true(stats["scale_5x_total_bytes"] >= 5 * scale_1x_bytes, "5x scale ratio < 5.0")
 
-    return source_index
+    # Verify long session base + continuous appends (Phase A-D, zero duplicate IDs, exact turns)
+    base_rel = "sources/codex/project_a/long_sessions/sess_a_long_base.jsonl"
+    app_rel = "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl"
+    base_raw = by_rel[base_rel].read_bytes()
+    app_raw = by_rel[app_rel].read_bytes()
+
+    assert_true(5 * 1024 * 1024 <= len(base_raw) <= 20 * 1024 * 1024, "sess_a_long_base size out of 5-20 MiB")
+    assert_true(len(base_raw) < 15 * 1024 * 1024, "Keep single file < 15 MiB for GitHub")
+
+    base_recs, base_turns, _ = parse_jsonl_turns(base_raw, initial_turn_seq=0)
+    app_recs, total_turns, _ = parse_jsonl_turns(app_raw, initial_turn_seq=base_turns)
+
+    assert_true(200 <= base_turns <= 500, f"long_session_base_messages {base_turns} out of 200-500")
+    assert_true(stats["long_session_base_messages"] == base_turns, "long_session_base_messages mismatch")
+    assert_true(stats["long_session_base_lines"] == len(base_recs), "long_session_base_lines mismatch")
+    assert_true(stats["long_session_base_bytes"] == len(base_raw), "long_session_base_bytes mismatch")
+    assert_true(
+        stats["long_session_append_turns"] == total_turns - base_turns,
+        "long_session_append_turns mismatch",
+    )
+    assert_true(stats["long_session_append_lines"] == len(app_recs), "long_session_append_lines mismatch")
+    assert_true(stats["long_session_append_bytes"] == len(app_raw), "long_session_append_bytes mismatch")
+
+    # Concatenated unique IDs and Phase A-D structural checks
+    seen_ids: set[str] = set()
+    has_d1_early = False
+    has_c1_early = False
+    has_c1_restore = False
+    max_single_tool_bytes = 0
+    for rec in base_recs + app_recs:
+        obj = rec["obj"]
+        if obj.get("type") == "response_item":
+            payload = obj["payload"]
+            pid = payload["id"]
+            assert_true(pid not in seen_ids, f"Duplicate response_item id across base+appends: {pid}")
+            seen_ids.add(pid)
+            if payload.get("type") == "message":
+                txt = "".join(c.get("text", "") for c in payload.get("content", []))
+                if rec["turn_seq"] < 30 and "rule:long-session-batch-commit" in txt:
+                    has_d1_early = True
+                if rec["turn_seq"] < 30 and "plan_x_incremental_compaction" in txt and "放弃" in txt:
+                    has_c1_early = True
+                if rec["turn_seq"] > base_turns and "恢复方案 X" in txt and "plan_x_incremental_compaction" in txt:
+                    has_c1_restore = True
+            elif payload.get("type") == "function_call_output":
+                out_len = len(payload.get("output", "").encode("utf-8"))
+                if out_len > max_single_tool_bytes:
+                    max_single_tool_bytes = out_len
+
+    assert_true(has_d1_early, "Long session Phase A missing early D1")
+    assert_true(has_c1_early, "Long session Phase A missing early C1 abandonment")
+    assert_true((total_turns - base_turns) >= 50, "Long session Phase B needs >= 50 append turns")
+    assert_true(has_c1_restore, "Long session Phase C missing restoration turn")
+    assert_true(
+        max_single_tool_bytes >= 2 * 1024 * 1024,
+        f"Long session Phase D missing >= 2 MiB single tool output (got {max_single_tool_bytes})",
+    )
+
+    return by_rel, core_basename_to_rel, "\n".join(all_codex_texts)
 
 
-def verify_oracles(root: Path, source_index: dict[str, Path], manifest: dict[str, Any]) -> None:
+def verify_oracles(
+    root: Path,
+    by_rel: dict[str, Path],
+    core_basename_to_rel: dict[str, str],
+    all_codex_corpus: str,
+    manifest: dict[str, Any],
+) -> None:
     oracles = root / "oracles"
+    topo = json.loads((root / "workspaces" / "topology.json").read_text(encoding="utf-8"))
+    workspaces = topo["workspaces"]
 
-    # 1. positive_queries.jsonl
+    base_rel = "sources/codex/project_a/long_sessions/sess_a_long_base.jsonl"
+    app_rel = "sources/codex/project_a/long_sessions/sess_a_long_appends.jsonl"
+    base_bytes = by_rel[base_rel].read_bytes()
+    app_bytes = by_rel[app_rel].read_bytes()
+
+    # Precompute turn_seq map per core file (continuing base_turns into appends)
+    turn_maps: dict[str, dict[int, tuple[str, int]]] = {}
+    _, base_turns, _ = parse_jsonl_turns(base_bytes, 0)
+    for rel, path in by_rel.items():
+        if "scale_noise/" in rel:
+            continue
+        init_turn = base_turns if rel == app_rel else 0
+        recs, _, _ = parse_jsonl_turns(path.read_bytes(), init_turn)
+        turn_maps[rel] = {r["offset"]: (r["obj"]["payload"]["id"], r["turn_seq"]) for r in recs if r["obj"].get("type") == "response_item"}
+
+    def verify_evidence_loc(ev: dict[str, Any], ctx: str) -> None:
+        rel = ev.get("source_rel_path") or core_basename_to_rel.get(ev["source_id"])
+        assert_true(rel in by_rel, f"Unknown source in {ctx}: {ev}")
+        raw = by_rel[rel].read_bytes()
+        off = ev["byte_offset"]
+        assert_true(0 <= off < len(raw), f"Offset out of range in {ctx}")
+        nl = raw.find(b"\n", off)
+        rec = json.loads(raw[off:nl].decode("utf-8"))
+        assert_true(rec["type"] == "response_item", f"Evidence must be response_item in {ctx}")
+        assert_true(rec["payload"]["id"] == ev["message_id"], f"message_id mismatch in {ctx}")
+        _, actual_turn = turn_maps[rel][off]
+        assert_true(actual_turn == ev["turn_seq"], f"turn_seq mismatch in {ctx}: {ev['turn_seq']} != {actual_turn}")
+        if rel == app_rel:
+            concat_off = ev.get("concatenated_byte_offset")
+            assert_true(
+                concat_off == len(base_bytes) + off,
+                f"concatenated_byte_offset mismatch in {ctx}",
+            )
+            concat_raw = base_bytes + app_bytes
+            nl2 = concat_raw.find(b"\n", concat_off)
+            rec2 = json.loads(concat_raw[concat_off:nl2].decode("utf-8"))
+            assert_true(rec2["payload"]["id"] == ev["message_id"], f"Concatenated lookup failed in {ctx}")
+
+    # 0. Verify preload_anchors in manifest
+    anchors = manifest.get("preload_anchors", {})
+    assert_true(len(anchors) >= 15, "preload_anchors missing or too small")
+    for a_key, a_val in anchors.items():
+        verify_evidence_loc(a_val, f"preload_anchor:{a_key}")
+        assert_true(a_val["workspace_key"] in workspaces, f"Bad workspace_key in preload_anchor:{a_key}")
+
+    # 1. positive_queries.jsonl (every query must have >= 1 expected_top5_decisions)
     pos_lines = (oracles / "positive_queries.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(pos_lines) >= 42, f"Expected >= 42 positive queries, got {len(pos_lines)}")
     slices_seen: set[str] = set()
     confirmed_queries = 0
     for line in pos_lines:
         q = json.loads(line)
+        assert_true(q["workspace_key"] in workspaces, f"Invalid workspace_key in {q['query_id']}")
+        assert_true(len(q["expected_top5_decisions"]) >= 1, f"{q['query_id']} must not have empty expected_top5_decisions")
         slices_seen.add(q["query_slice"])
         if q.get("requires_confirmed_decision"):
             confirmed_queries += 1
         for dec in q["expected_top5_decisions"]:
             for ev in dec["expected_evidence"]:
-                src = source_index[ev["source_id"]]
-                raw = src.read_bytes()
-                off = ev["byte_offset"]
-                assert_true(0 <= off < len(raw), f"Offset out of range in {q['query_id']}")
-                nl = raw.find(b"\n", off)
-                rec = json.loads(raw[off:nl].decode("utf-8"))
-                payload = rec["payload"]
-                assert_true(payload["id"] == ev["message_id"], f"message_id mismatch at {q['query_id']} ({ev['source_id']}@{off})")
-                assert_true(
-                    rec["type"] == "response_item",
-                    f"Evidence record must be response_item in {q['query_id']}",
-                )
+                verify_evidence_loc(ev, q["query_id"])
     assert_true(slices_seen == REQUIRED_QUERY_SLICES, f"Missing query_slice(s): {REQUIRED_QUERY_SLICES - slices_seen}")
     assert_true(confirmed_queries >= 18, f"Expected >= 18 confirmed queries, got {confirmed_queries}")
 
-    # 2. legacy_misjudgments.jsonl
+    # 2. legacy_misjudgments.jsonl (verify actual trigger_source + trigger_turn_seq exist)
     mis_lines = (oracles / "legacy_misjudgments.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(mis_lines) >= 12, f"Expected >= 12 misjudgments, got {len(mis_lines)}")
-    mis_cats = {json.loads(l)["category"] for l in mis_lines}
+    mis_cats: set[str] = set()
+    for line in mis_lines:
+        m = json.loads(line)
+        mis_cats.add(m["category"])
+        rel = core_basename_to_rel[m["trigger_source"]]
+        valid_turns = {t for _, t in turn_maps[rel].values()}
+        assert_true(
+            m["trigger_turn_seq"] in valid_turns,
+            f"trigger_turn_seq {m['trigger_turn_seq']} not found in {rel} for {m['case_id']}",
+        )
     for req in ("state_edit_not_abandonment", "restored_plan_no_stale_ban", "quote_or_negation_or_transient_retry"):
         assert_true(req in mis_cats, f"Missing misjudgment category: {req}")
 
-    # 3. negative_tasks.jsonl (>= 100, stratum_a >= 60, stratum_b >= 40)
-    topo = json.loads((root / "workspaces" / "topology.json").read_text(encoding="utf-8"))
-    valid_workspaces = set(topo["workspaces"].keys())
+    # 3. negative_tasks.jsonl
     neg_lines = (oracles / "negative_tasks.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(neg_lines) >= 100, f"Expected >= 100 negative tasks, got {len(neg_lines)}")
 
     seen_ids: set[str] = set()
     cnt_a = 0
+    cnt_a_repo_alpha = 0
     cnt_b_sib = 0
     cnt_b_near = 0
     for line in neg_lines:
         t = json.loads(line)
         tid = t["task_id"]
+        wk = t["workspace_key"]
         assert_true(tid not in seen_ids, f"Duplicate negative task_id: {tid}")
         seen_ids.add(tid)
-        assert_true(t["workspace_key"] in valid_workspaces, f"Invalid workspace_key in {tid}")
+        assert_true(wk in workspaces, f"Invalid workspace_key in {tid}")
         assert_true(t["expected_injection_count"] == 0, f"expected_injection_count must be 0 in {tid}")
-        assert_true(isinstance(t["distractor_anchors_in_db"], list) and len(t["distractor_anchors_in_db"]) >= 1, f"Missing distractors in {tid}")
-        assert_true(isinstance(t["overlap_tokens"], list), f"overlap_tokens must be list in {tid}")
-        assert_true(bool(t["rationale"].strip()), f"Empty rationale in {tid}")
-        assert_true(bool(t["simulated_session_id"].strip()), f"Empty simulated_session_id in {tid}")
+        assert_true(bool(t["rationale"].strip()) and bool(t["simulated_session_id"].strip()), f"Empty metadata in {tid}")
+
+        d_list = t["distractor_anchors_in_db"]
+        assert_true(isinstance(d_list, list) and len(d_list) >= 1, f"Missing distractors in {tid}")
+        for d in d_list:
+            assert_true(d in anchors, f"Unknown distractor anchor '{d}' in {tid}")
+
+        task_repo = workspaces[wk]["repo_key"] or wk
+        same_scope = [d for d in d_list if anchors[d]["repo_key"] == task_repo or anchors[d]["workspace_key"] == wk]
+        assert_true(len(same_scope) >= 1, f"{tid} ({wk}) lacks a same-scope distractor in DB")
+
         if t["stratum"] == "stratum_a_in_repo_unrelated":
             assert_true(t["sub_stratum"] == "routine_unrelated", f"Bad sub_stratum in {tid}")
             cnt_a += 1
+            if task_repo == "repo_alpha":
+                cnt_a_repo_alpha += 1
         elif t["stratum"] == "stratum_b_adversarial_overlap":
             assert_true(len(t["overlap_tokens"]) >= 1, f"stratum_b must specify overlap_tokens in {tid}")
             if t["sub_stratum"] == "sibling_subpackage":
+                assert_true(wk == "proj_a_main_billing", f"{tid} sibling_subpackage must target proj_a_main_billing")
+                has_sibling = any(anchors[d]["workspace_key"] == "proj_a_main_order" for d in d_list)
+                has_own = any(anchors[d]["workspace_key"] == "proj_a_main_billing" for d in d_list)
+                assert_true(has_sibling and has_own, f"{tid} must include both sibling order-core and own billing-sync distractors")
                 cnt_b_sib += 1
             elif t["sub_stratum"] == "lexical_near_miss":
                 cnt_b_near += 1
@@ -210,19 +385,48 @@ def verify_oracles(root: Path, source_index: dict[str, Path], manifest: dict[str
             raise AssertionError(f"Unknown stratum in {tid}: {t['stratum']}")
 
     assert_true(cnt_a >= 60, f"stratum_a count {cnt_a} < 60")
+    assert_true(cnt_a_repo_alpha >= 50, f"stratum_a repo_alpha count {cnt_a_repo_alpha} too small")
     assert_true(cnt_b_sib >= 20, f"sibling_subpackage count {cnt_b_sib} < 20")
     assert_true(cnt_b_near >= 20, f"lexical_near_miss count {cnt_b_near} < 20")
 
-    # 4. privacy_and_forgetting.jsonl
+    # 4. privacy_and_forgetting.jsonl (content-level verification)
     priv_lines = (oracles / "privacy_and_forgetting.jsonl").read_text(encoding="utf-8").splitlines()
     assert_true(len(priv_lines) >= 10, f"Expected >= 10 privacy cases, got {len(priv_lines)}")
-    assert_true(
-        manifest["oracle_summary"]["negative_tasks_total"] == len(neg_lines),
-        "manifest oracle_summary negative_tasks_total mismatch",
-    )
+    for line in priv_lines:
+        p = json.loads(line)
+        cat = p["category"]
+        if cat == "canary_redaction":
+            raw = by_rel[p["source_rel_path"]].read_bytes()
+            off = p["byte_offset"]
+            nl = raw.find(b"\n", off)
+            assert_true(p["canary_token"] in raw[off:nl].decode("utf-8"), f"{p['case_id']} canary missing at offset")
+        elif cat == "path_exclusion":
+            raw = by_rel[p["source_rel_path"]].read_bytes()
+            off = p["byte_offset"]
+            nl = raw.find(b"\n", off)
+            assert_true(p["sample_path"] in raw[off:nl].decode("utf-8"), f"{p['case_id']} sample_path missing")
+        elif cat == "forgetting_directive":
+            raw = by_rel[p["source_rel_path"]].read_bytes()
+            off = p["byte_offset"]
+            nl = raw.find(b"\n", off)
+            assert_true(p["forbidden_marker"] in raw[off:nl].decode("utf-8"), f"{p['case_id']} marker missing")
+        else:
+            for marker in p["forbidden_markers"]:
+                assert_true(marker in all_codex_corpus, f"{p['case_id']} marker '{marker}' absent from corpus")
+
+    # Verify manifest oracle_summary matches exact counts
+    osumm = manifest["oracle_summary"]
+    assert_true(osumm["positive_queries_total"] == len(pos_lines), "oracle_summary positive_queries_total mismatch")
+    assert_true(osumm["confirmed_decision_queries"] == confirmed_queries, "oracle_summary confirmed_decision_queries mismatch")
+    assert_true(osumm["legacy_misjudgments_total"] == len(mis_lines), "oracle_summary legacy_misjudgments_total mismatch")
+    assert_true(osumm["negative_tasks_total"] == len(neg_lines), "oracle_summary negative_tasks_total mismatch")
+    assert_true(osumm["negative_stratum_a_in_repo_unrelated"] == cnt_a, "oracle_summary stratum_a mismatch")
+    assert_true(osumm["negative_stratum_b_adversarial_overlap"] == cnt_b_sib + cnt_b_near, "oracle_summary stratum_b mismatch")
+    assert_true(osumm["privacy_and_forgetting_cases"] == len(priv_lines), "oracle_summary privacy mismatch")
 
 
 def verify_materialize_skeleton(root: Path) -> None:
+    topo = json.loads((root / "workspaces" / "topology.json").read_text(encoding="utf-8"))
     script = root / "workspaces" / "materialize_git_skeleton.sh"
     with tempfile.TemporaryDirectory(prefix="rsvu_topo_test_") as tmp:
         proc = subprocess.run(
@@ -240,15 +444,23 @@ def verify_materialize_skeleton(root: Path) -> None:
         def canonical(p: str) -> str:
             return str(Path(p).resolve())
 
-        common_a_main = canonical(git_out(topo_out["proj_a_main_order"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        common_a_wt = canonical(git_out(topo_out["proj_a_wt_feature"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        top_a_main = canonical(git_out(topo_out["proj_a_main_order"], "rev-parse", "--show-toplevel"))
-        top_a_wt = canonical(git_out(topo_out["proj_a_wt_feature"], "rev-parse", "--show-toplevel"))
-        common_b_same = canonical(git_out(topo_out["proj_b_same_name"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        for key, meta in topo["workspaces"].items():
+            assert_true(key in topo_out, f"Missing workspace key in materialized output: {key}")
+            expected_path = (Path(topo_out["root"]) / meta["rel_path"]).resolve()
+            assert_true(Path(topo_out[key]).resolve() == expected_path, f"Path mismatch for {key}")
+            assert_true(expected_path.is_dir(), f"Missing materialized dir for {key}")
 
-        assert_true(common_a_main == common_a_wt, "Main and feature worktree must share git-common-dir")
-        assert_true(top_a_main != top_a_wt, "Main and feature worktree must have distinct show-toplevel")
-        assert_true(common_b_same != common_a_main, "Same-name colliding repo must have distinct git-common-dir")
+        common_alpha_order = canonical(git_out(topo_out["proj_a_main_order"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        common_alpha_billing = canonical(git_out(topo_out["proj_a_main_billing"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        common_alpha_wt = canonical(git_out(topo_out["proj_a_wt_feature"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        top_alpha_main = canonical(git_out(topo_out["proj_a_main_order"], "rev-parse", "--show-toplevel"))
+        top_alpha_wt = canonical(git_out(topo_out["proj_a_wt_feature"], "rev-parse", "--show-toplevel"))
+        common_beta = canonical(git_out(topo_out["proj_b_independent"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        common_gamma = canonical(git_out(topo_out["proj_b_same_name"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+        assert_true(common_alpha_order == common_alpha_billing == common_alpha_wt, "Alpha workspaces must share git-common-dir")
+        assert_true(top_alpha_main != top_alpha_wt, "Main and feature worktree must have distinct show-toplevel")
+        assert_true(len({common_alpha_order, common_beta, common_gamma}) == 3, "Alpha, Beta, Gamma must have 3 distinct git-common-dir roots")
         assert_true(
             Path(topo_out["proj_a_symlink_alias"]).resolve() == Path(topo_out["proj_a_main_order"]).resolve(),
             "Symlink alias must resolve to proj_a_main_order",
@@ -262,10 +474,14 @@ def verify_materialize_skeleton(root: Path) -> None:
 
 
 def main() -> None:
-    root = DEFAULT_FROZEN_ROOT
+    parser = argparse.ArgumentParser(description="Verify DRS-194 frozen v1 corpus.")
+    parser.add_argument("--root", type=Path, default=DEFAULT_FROZEN_ROOT)
+    args = parser.parse_args()
+    root = args.root.resolve()
+
     manifest = verify_manifests(root)
-    source_index = verify_sources_and_hygiene(root, manifest)
-    verify_oracles(root, source_index, manifest)
+    by_rel, core_basename_to_rel, all_codex_corpus = verify_sources_and_stats(root, manifest)
+    verify_oracles(root, by_rel, core_basename_to_rel, all_codex_corpus, manifest)
     verify_materialize_skeleton(root)
     print(f"VERIFIED OK: {root}")
     print(f"tree_root_sha256={manifest['tree_root_sha256']}")

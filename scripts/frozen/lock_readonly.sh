@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lock a frozen directory strictly read-only (0444 files, 0555 directories),
-# or pass --unlock before regenerating/checkout if needed.
+# Lock a frozen directory strictly read-only without stripping execute bits
+# (preserves +x on executables like materialize_git_skeleton.sh: 0555/0444),
+# or pass --unlock to restore ONLY owner write bit (never widening group/other).
 TARGET="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/fixtures/frozen/v1}"
 MODE="${2:-lock}"
 
+if [ ! -d "$TARGET" ]; then
+  echo "ERROR: Target directory not found: $TARGET" >&2
+  exit 1
+fi
+
 if [ "$MODE" = "--unlock" ]; then
-  find "$TARGET" -type d -exec chmod u+rwx,go+rx {} +
-  find "$TARGET" -type f -exec chmod u+rw,go+r {} +
-  if [ -f "$TARGET/workspaces/materialize_git_skeleton.sh" ]; then
-    chmod 0755 "$TARGET/workspaces/materialize_git_skeleton.sh"
-  fi
-  echo "Unlocked: $TARGET"
+  chmod -R u+w "$TARGET"
+  echo "Unlocked owner write bit: $TARGET"
+elif [ "$MODE" = "lock" ]; then
+  chmod -R a-w "$TARGET"
+  echo "Locked read-only (a-w, preserving +x): $TARGET"
 else
-  find "$TARGET" -type f -exec chmod 0444 {} +
-  find "$TARGET" -type d -exec chmod 0555 {} +
-  echo "Locked read-only (0444/0555): $TARGET"
+  echo "Usage: $0 [target_dir] [lock|--unlock]" >&2
+  exit 2
 fi

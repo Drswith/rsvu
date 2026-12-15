@@ -27,7 +27,6 @@ init_repo() {
     git -C "$repo_dir" commit -q -m "init frozen skeleton"
 }
 
-# 1. org_alpha/core_platform (main worktree + monorepo subpackages + linked worktree)
 ALPHA_MAIN="$TARGET_ABS/org_alpha/core_platform"
 init_repo "$ALPHA_MAIN" "packages/order-core/src" "packages/billing-sync/src"
 
@@ -35,19 +34,15 @@ ALPHA_WT="$TARGET_ABS/org_alpha/core_platform_wt_feat"
 mkdir -p "$(dirname "$ALPHA_WT")"
 git -C "$ALPHA_MAIN" worktree add -q -b feat/order-refactor "$ALPHA_WT"
 
-# Symlink alias pointing to packages/order-core
 mkdir -p "$TARGET_ABS/aliases"
 ln -sfn "$ALPHA_MAIN/packages/order-core" "$TARGET_ABS/aliases/order_core_link"
 
-# 2. org_beta/payment_gateway (independent repo B)
 BETA_MAIN="$TARGET_ABS/org_beta/payment_gateway"
 init_repo "$BETA_MAIN" "src"
 
-# 3. org_gamma/order-core (independent repo with colliding leaf directory name)
 GAMMA_MAIN="$TARGET_ABS/org_gamma/order-core"
 init_repo "$GAMMA_MAIN" "src"
 
-# 4. scratch/adhoc_scripts (non-Git plain directory)
 SCRATCH_DIR="$TARGET_ABS/scratch/adhoc_scripts"
 mkdir -p "$SCRATCH_DIR"
 printf '# non-git scratch workspace\n' > "$SCRATCH_DIR/README.txt"
