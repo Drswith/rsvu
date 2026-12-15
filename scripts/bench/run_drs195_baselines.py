@@ -79,11 +79,26 @@ def clone_private_index(private_root: Path, idx_parent: Path, *, keep_experience
     return db_dst
 
 
+def prepare_frozen_codex_inputs(private_root: Path, dst_codex_root: Path) -> Path:
+    """Materialize isolated frozen Codex JSONL inputs without reading live user stores."""
+    src_dir = private_root / "real_codex_sessions"
+    required = ("session_01.jsonl", "session_02.jsonl", "session_03.jsonl")
+    sess_dir = dst_codex_root / "sessions/2026/12/15"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    for name in required:
+        src = src_dir / name
+        if not src.is_file():
+            raise RuntimeError(f"Missing frozen private Codex input: {src}")
+        subprocess.run(["cp", "-c", str(src), str(sess_dir / f"rollout-frozen-{name}")], check=True)
+    subprocess.run(["chmod", "-R", "u+w", str(dst_codex_root)], check=True)
+    return dst_codex_root
+
+
 def build_isolated_env(
     sandbox: Path,
     idx_dir: Path,
     *,
-    home_dir: Path | None = None,
+    home_dir: Path,
     no_auto_index: bool = True,
     codex_root: Path | None = None,
     trace_jsonl: Path | None = None,
@@ -92,8 +107,7 @@ def build_isolated_env(
     for k in list(env):
         if k.startswith("DEJA_") or k in ("CODEX_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "RSVU_TRACE_JSONL"):
             env.pop(k, None)
-    if home_dir is not None:
-        env["HOME"] = str(home_dir)
+    env["HOME"] = str(home_dir)
     cache_d = sandbox / "xdg_cache"
     data_d = sandbox / "xdg_data"
     cfg_d = sandbox / "xdg_config"
@@ -174,6 +188,32 @@ def scrub_text(s: str, replacements: list[tuple[str, str]]) -> str:
     return out
 
 
+def scrub_obj(obj: Any, replacements: list[tuple[str, str]]) -> Any:
+    if isinstance(obj, str):
+        return scrub_text(obj, replacements)
+    if isinstance(obj, list):
+        return [scrub_obj(item, replacements) for item in obj]
+    if isinstance(obj, dict):
+        return {k: scrub_obj(v, replacements) for k, v in obj.items()}
+    return obj
+
+
+def assert_ok_sample(
+    label: str,
+    rc: int,
+    timed_out: bool,
+    metrics: dict[str, float],
+    *,
+    allowed_rcs: tuple[int, ...] = (0,),
+) -> None:
+    if timed_out:
+        raise RuntimeError(f"{label} timed out")
+    if rc not in allowed_rcs:
+        raise RuntimeError(f"{label} failed with exit_code={rc}")
+    if metrics.get("peak_mib", 0.0) <= 0.0:
+        raise RuntimeError(f"{label} produced invalid peak_mib={metrics.get('peak_mib')}")
+
+
 def collect_public_oracles(
     *,
     repo_root: Path,
@@ -184,7 +224,7 @@ def collect_public_oracles(
     frozen = repo_root / "fixtures/frozen/v1"
     topo = json.loads((frozen / "workspaces/topology.json").read_text(encoding="utf-8"))
 
-    with tempfile.TemporaryDirectory(prefix="rsvu_pub_oracle_") as td:
+    with tempfile.TemporaryDirectory(prefix="rsvu_pub_oracle_", ignore_cleanup_errors=True) as td:
         tmp = Path(td)
         pub_home = tmp / "home"
         pub_home.mkdir()
@@ -241,22 +281,14 @@ def collect_public_oracles(
             rel_path = topo["workspaces"][q["workspace_key"]]["rel_path"]
             cwd = ws_root / rel_path
             rc, stdout, metrics, timed_out = run_timed([official_bin, "--json", q["prompt"]], env=env, cwd=cwd, timeout=20.0)
+            assert_ok_sample(f"public oracle search {q['query_id']}", rc, timed_out, metrics)
             parsed = parse_json_stdout(stdout) or {}
             hits = parsed.get("hits", [])[:5]
-            hit_blob = json.dumps(hits, ensure_ascii=False)
+            san_hits = [scrub_obj(h, repls) for h in hits]
+            hit_blob = json.dumps(san_hits, ensure_ascii=False)
             concepts_ok = all(c in hit_blob for dec in q.get("expected_top5_decisions", []) for c in dec.get("must_contain_concepts", []))
-            if hits and concepts_ok:
+            if san_hits and concepts_ok:
                 top5_match_count += 1
-            san_hits = []
-            for h in hits:
-                s_obj = dict(h.get("session", {}))
-                if "path" in s_obj:
-                    s_obj["path"] = scrub_text(str(s_obj["path"]), repls)
-                san_hits.append({
-                    "session": s_obj,
-                    "score": h.get("score"),
-                    "snippet": scrub_text(str(h.get("snippet", "")), repls),
-                })
             search_out.append(json.dumps({
                 "query_id": q["query_id"],
                 "workspace_key": q["workspace_key"],
@@ -355,10 +387,29 @@ def collect_public_oracles(
                 "injected_bytes": len(ctx_n.encode("utf-8")),
             }, ensure_ascii=False))
 
-    (out_dir / "search_outputs.jsonl").write_text("\n".join(search_out) + "\n", encoding="utf-8")
+    search_out_path = out_dir / "search_outputs.jsonl"
+    search_out_path.write_text("\n".join(search_out) + "\n", encoding="utf-8")
     (out_dir / "hook_prompt_outputs.jsonl").write_text("\n".join(hook_out) + "\n", encoding="utf-8")
     (out_dir / "misjudgment_observations.jsonl").write_text("\n".join(mis_out) + "\n", encoding="utf-8")
     (out_dir / "negative_task_observations.jsonl").write_text("\n".join(neg_out) + "\n", encoding="utf-8")
+
+    # Verify serialized search_outputs.jsonl itself preserves all evidence needed for concept matching.
+    saved_rows = [json.loads(line) for line in search_out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    roundtrip_matches = 0
+    for q, saved in zip(pos_rows, saved_rows, strict=True):
+        top5 = saved.get("top5", [])
+        blob = json.dumps(top5, ensure_ascii=False)
+        ok = bool(top5) and all(
+            c in blob
+            for dec in q.get("expected_top5_decisions", [])
+            for c in dec.get("must_contain_concepts", [])
+        )
+        if ok != bool(saved.get("top5_concept_match")):
+            raise RuntimeError(f"Serialized search_outputs.jsonl evidence mismatch for {q['query_id']}")
+        if ok:
+            roundtrip_matches += 1
+    if roundtrip_matches != top5_match_count:
+        raise RuntimeError(f"Roundtrip top5_match_count mismatch: {roundtrip_matches} != {top5_match_count}")
 
     return {
         "positive_total": len(pos_rows),
@@ -374,7 +425,7 @@ def collect_public_oracles(
 
 def discover_private_projects(private_root: Path, official_bin: str) -> tuple[str, str]:
     """Dynamically pick 2 distinct projects from the private index without saving them to disk."""
-    with tempfile.TemporaryDirectory(prefix="rsvu_proj_disc_") as td:
+    with tempfile.TemporaryDirectory(prefix="rsvu_proj_disc_", ignore_cleanup_errors=True) as td:
         tmp = Path(td)
         home_d = tmp / "home"
         home_d.mkdir()
@@ -400,18 +451,30 @@ def discover_private_projects(private_root: Path, official_bin: str) -> tuple[st
 
 
 def collect_xctrace_profile(private_root: Path, target_bin: str) -> list[dict[str, Any]]:
-    """Run one xcrun xctrace Time Profiler sample on Cond_NoExp (same d3d33af code)."""
-    with tempfile.TemporaryDirectory(prefix="rsvu_xctrace_") as td:
+    """Run one xcrun xctrace Time Profiler sample on isolated frozen Cond_NoExp."""
+    with tempfile.TemporaryDirectory(prefix="rsvu_xctrace_", ignore_cleanup_errors=True) as td:
         tmp = Path(td)
+        home_d = tmp / "home"
+        home_d.mkdir()
+        codex_d = prepare_frozen_codex_inputs(private_root, tmp / "codex_root")
         idx_dir = clone_private_index(private_root, tmp / "idx", keep_experience=False)
-        env = build_isolated_env(tmp, idx_dir, no_auto_index=False)
+        env = build_isolated_env(tmp, idx_dir, home_dir=home_d, no_auto_index=False, codex_root=codex_d)
         trace_path = tmp / "tp.trace"
         xml_path = tmp / "tp.xml"
         cmd = [
             "xcrun", "xctrace", "record", "--template", "Time Profiler",
             "--output", str(trace_path), "--no-prompt",
         ]
-        for k in ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "DEJA_INDEX_DIR"):
+        for k in (
+            "HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "DEJA_INDEX_DIR",
+            "DEJA_CODEX_ROOT",
+            "CODEX_HOME",
+            "DEJA_STORES",
+        ):
             cmd.extend(["--env", f"{k}={env[k]}"])
         cmd.extend(["--launch", "--", target_bin, "index", "--quiet"])
         rec = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -453,7 +516,11 @@ def collect_xctrace_profile(private_root: Path, target_bin: str) -> list[dict[st
                 continue
             leaf = backtraces.get(bt.attrib.get("ref", ""), "") if "ref" in bt.attrib else first_frame_name(bt)
             if leaf:
-                pkg = "/".join(leaf.split("/")[:4]).split(".")[0] if leaf.startswith("github.com") else leaf.split(".(")[0].split(".")[0]
+                if "/" in leaf and not leaf.startswith("-"):
+                    head, _, tail = leaf.rpartition("/")
+                    pkg = f"{head}/{tail.split('.', 1)[0]}"
+                else:
+                    pkg = leaf.split(".(", 1)[0].split(".", 1)[0]
                 counts[pkg] += w
         tot = sum(counts.values()) or 1
         return [{"symbol_group": k, "weight": v, "share_pct": round(v / tot * 100.0, 2)} for k, v in counts.most_common(12)]
@@ -461,7 +528,7 @@ def collect_xctrace_profile(private_root: Path, target_bin: str) -> list[dict[st
 
 def collect_s5_17way_idle(private_root: Path, official_bin: str, *, ticks: int = 12) -> dict[str, float]:
     """Spawn 17 stdio MCP processes, initialize, hold idle 60s, sample combined footprint & CPU."""
-    with tempfile.TemporaryDirectory(prefix="rsvu_s5_") as td:
+    with tempfile.TemporaryDirectory(prefix="rsvu_s5_", ignore_cleanup_errors=True) as td:
         tmp = Path(td)
         home_d = tmp / "home"
         home_d.mkdir()
@@ -492,31 +559,52 @@ def collect_s5_17way_idle(private_root: Path, official_bin: str, *, ticks: int =
                 p.stdin.flush()
             for p in procs:
                 assert p.stdout is not None
-                p.stdout.readline()
+                line = p.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"S5 MCP pid={p.pid} closed stdout before initialize response (rc={p.poll()})")
+                resp = json.loads(line)
+                if not isinstance(resp, dict) or "result" not in resp:
+                    raise RuntimeError(f"S5 MCP pid={p.pid} returned invalid initialize response: {line.strip()}")
 
             pids = [str(p.pid) for p in procs]
             fp_totals_mib: list[float] = []
             cpu_means: list[float] = []
             for tick in range(ticks):
                 time.sleep(5.0)
+                exited = [(p.pid, p.poll()) for p in procs if p.poll() is not None]
+                if exited:
+                    raise RuntimeError(f"S5 MCP process(es) exited early at tick {tick}: {exited}")
                 fp_json = tmp / f"fp_{tick}.json"
                 fp_cmd = ["footprint", "-j", str(fp_json)]
                 for pid in pids:
                     fp_cmd.extend(["-p", pid])
-                subprocess.run(fp_cmd, capture_output=True, check=False)
-                if fp_json.exists():
-                    data = json.loads(fp_json.read_text(encoding="utf-8"))
-                    total_bytes = sum(int(proc_info.get("footprint", 0)) for proc_info in data.get("processes", []))
-                    fp_totals_mib.append(total_bytes / (1024.0 * 1024.0))
+                fp_res = subprocess.run(fp_cmd, capture_output=True, text=True, check=False)
+                if fp_res.returncode != 0 or not fp_json.exists():
+                    raise RuntimeError(f"footprint failed at tick {tick} rc={fp_res.returncode}: {fp_res.stderr}")
+                data = json.loads(fp_json.read_text(encoding="utf-8"))
+                proc_list = data.get("processes", [])
+                if len(proc_list) != len(clients):
+                    raise RuntimeError(f"footprint returned {len(proc_list)} processes at tick {tick}, expected {len(clients)}")
+                footprints = [int(proc_info.get("footprint", 0)) for proc_info in proc_list]
+                if any(fp <= 0 for fp in footprints):
+                    raise RuntimeError(f"footprint returned zero/invalid bytes at tick {tick}: {footprints}")
+                fp_totals_mib.append(sum(footprints) / (1024.0 * 1024.0))
+
                 ps_res = subprocess.run(
                     ["ps", "-o", "pid=,pcpu=", "-p", ",".join(pids)],
                     capture_output=True, text=True, check=False,
                 )
+                if ps_res.returncode != 0:
+                    raise RuntimeError(f"ps failed at tick {tick} rc={ps_res.returncode}: {ps_res.stderr}")
                 tick_cpu = 0.0
+                seen_ps = 0
                 for line in ps_res.stdout.splitlines():
                     parts = line.split()
                     if len(parts) == 2:
                         tick_cpu += float(parts[1])
+                        seen_ps += 1
+                if seen_ps != len(clients):
+                    raise RuntimeError(f"ps returned {seen_ps} rows at tick {tick}, expected {len(clients)}")
                 cpu_means.append(tick_cpu)
         finally:
             for p in procs:
@@ -527,11 +615,14 @@ def collect_s5_17way_idle(private_root: Path, official_bin: str, *, ticks: int =
                 except subprocess.TimeoutExpired:
                     p.kill()
 
+        if len(fp_totals_mib) != ticks or len(cpu_means) != ticks:
+            raise RuntimeError(f"Incomplete S5 ticks: fp={len(fp_totals_mib)}, cpu={len(cpu_means)}, expected={ticks}")
+
         return {
             "instances": len(clients),
             "steady_window_sec": ticks * 5,
-            "combined_footprint_mib_max": round(max(fp_totals_mib), 2) if fp_totals_mib else 0.0,
-            "idle_poll_cpu_pct_mean": round(sum(cpu_means) / max(len(cpu_means), 1), 3),
+            "combined_footprint_mib_max": round(max(fp_totals_mib), 2),
+            "idle_poll_cpu_pct_mean": round(sum(cpu_means) / len(cpu_means), 3),
         }
 
 
@@ -548,7 +639,7 @@ def run_s1_s3_private(
     s2w: list[dict[str, float]] = []
     s3: list[dict[str, float]] = []
 
-    with tempfile.TemporaryDirectory(prefix="rsvu_s123_") as td:
+    with tempfile.TemporaryDirectory(prefix="rsvu_s123_", ignore_cleanup_errors=True) as td:
         tmp = Path(td)
         home_d = tmp / "home"
         home_d.mkdir()
@@ -561,7 +652,8 @@ def run_s1_s3_private(
         queries = ["sqlite", "wal mode", "cargo test", "error timeout", "tokenizer"]
         for i in range(runs + 1):
             q = queries[i % len(queries)]
-            _, _, m, _ = run_timed([official_bin, "--json", q], env=env, timeout=20.0)
+            rc, _, m, to = run_timed([official_bin, "--json", q], env=env, timeout=20.0)
+            assert_ok_sample(f"S1_search iter={i}", rc, to, m)
             if i > 0:
                 s1.append(m)
 
@@ -577,18 +669,22 @@ def run_s1_s3_private(
         for i in range(runs + 1):
             clean_caches()
             p_cold = json.dumps({"prompt": "check sqlite busy_timeout and wal configuration", "session_id": f"s2-{i}", "cwd": str(tmp / "ws_a" / proj_a), "harness": "codex"})
-            _, _, mc, _ = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_cold, timeout=20.0)
+            rcc, _, mc, toc = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_cold, timeout=20.0)
+            assert_ok_sample(f"S2_hook_cold iter={i}", rcc, toc, mc)
             p_warm = json.dumps({"prompt": "verify retry timeout and transaction rollback behavior", "session_id": f"s2-{i}", "cwd": str(tmp / "ws_a" / proj_a), "harness": "codex"})
-            _, _, mw, _ = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_warm, timeout=20.0)
+            rcw, _, mw, tow = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_warm, timeout=20.0)
+            assert_ok_sample(f"S2_hook_warm iter={i}", rcw, tow, mw)
 
             clean_caches()
             p_b1 = json.dumps({"prompt": "check project schema rules and error handling", "session_id": f"s3b-{i}", "cwd": str(tmp / "ws_b" / proj_b), "harness": "codex"})
-            _, _, _, _ = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_b1, timeout=20.0)
+            rcb1, _, mb1, tob1 = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_b1, timeout=20.0)
+            assert_ok_sample(f"S3_pre iter={i}", rcb1, tob1, mb1)
             man_path = idx_dir / "manifest.gob"
             st = man_path.stat()
             os.utime(man_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
             p_b2 = json.dumps({"prompt": "what migration constraint applies to this project", "session_id": f"s3b-{i}", "cwd": str(tmp / "ws_b" / proj_b), "harness": "codex"})
-            _, _, ms3, _ = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_b2, timeout=20.0)
+            rcs3, _, ms3, tos3 = run_timed([official_bin, "hook-prompt"], env=env, stdin_text=p_b2, timeout=20.0)
+            assert_ok_sample(f"S3_touch iter={i}", rcs3, tos3, ms3)
             if i > 0:
                 s2c.append(mc)
                 s2w.append(mw)
@@ -611,24 +707,31 @@ def run_s4_abba(
     prb_noexp: list[dict[str, Any]] = []
 
     def one_official(keep_exp: bool) -> dict[str, float]:
-        with tempfile.TemporaryDirectory(prefix="rsvu_s4_off_") as td:
+        with tempfile.TemporaryDirectory(prefix="rsvu_s4_off_", ignore_cleanup_errors=True) as td:
             tmp = Path(td)
+            home_d = tmp / "home"
+            home_d.mkdir()
+            codex_d = prepare_frozen_codex_inputs(private_root, tmp / "codex_root")
             idx_dir = clone_private_index(private_root, tmp / "idx", keep_experience=keep_exp)
-            env = build_isolated_env(tmp, idx_dir, no_auto_index=False)
-            rc, _, m, _ = run_timed([official_bin, "index", "--quiet"], env=env, timeout=60.0)
-            if rc not in (0, 3):
-                raise RuntimeError(f"Official S4 failed rc={rc}")
+            env = build_isolated_env(tmp, idx_dir, home_dir=home_d, no_auto_index=False, codex_root=codex_d)
+            rc, _, m, to = run_timed([official_bin, "index", "--quiet"], env=env, timeout=60.0)
+            assert_ok_sample(f"S4 official keep_exp={keep_exp}", rc, to, m, allowed_rcs=(0, 3))
             return m
 
     def one_probe(keep_exp: bool) -> dict[str, Any]:
-        with tempfile.TemporaryDirectory(prefix="rsvu_s4_prb_") as td:
+        with tempfile.TemporaryDirectory(prefix="rsvu_s4_prb_", ignore_cleanup_errors=True) as td:
             tmp = Path(td)
+            home_d = tmp / "home"
+            home_d.mkdir()
+            codex_d = prepare_frozen_codex_inputs(private_root, tmp / "codex_root")
             idx_dir = clone_private_index(private_root, tmp / "idx", keep_experience=keep_exp)
             trace_f = tmp / "trace.jsonl"
-            env = build_isolated_env(tmp, idx_dir, no_auto_index=False, trace_jsonl=trace_f)
+            env = build_isolated_env(tmp, idx_dir, home_dir=home_d, no_auto_index=False, codex_root=codex_d, trace_jsonl=trace_f)
             res = subprocess.run([probe_bin, "index", "--quiet"], env=env, capture_output=True, text=True, timeout=60.0, check=False)
             if res.returncode not in (0, 3):
                 raise RuntimeError(f"Probe S4 failed rc={res.returncode}: {res.stderr}")
+            if not trace_f.is_file():
+                raise RuntimeError("Probe S4 completed without emitting RSVU_TRACE_JSONL output")
             return json.loads(trace_f.read_text(encoding="utf-8").splitlines()[-1])
 
     # Warmup run_0
@@ -731,12 +834,19 @@ def main() -> int:
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, check=True).stdout.strip()
     ram_bytes = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=True).stdout.strip())
 
+    ver_proc = subprocess.run([args.official_bin, "--version"], capture_output=True, text=True, check=True)
+    ver_text = (ver_proc.stdout + "\n" + ver_proc.stderr).strip()
+    m_ver = re.search(r"v?0\.25\.5", ver_text)
+    if not m_ver:
+        raise RuntimeError(f"Unexpected official binary version from `{args.official_bin} --version`: {ver_text!r}")
+
     host_env = {
         "os": f"macOS {mac_ver}",
         "arch": platform.machine(),
         "chip": chip,
         "ram_gib": ram_bytes // (1024**3),
         "dejavu_version": "v0.25.5",
+        "dejavu_version_output": ver_text.splitlines()[0] if ver_text else "v0.25.5",
         "dejavu_commit": "d3d33af",
         "dejavu_sha256": sha256_file(Path(args.official_bin)),
     }
@@ -767,6 +877,14 @@ def main() -> int:
     report_path = out_dir / "report.md"
     summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     report_path.write_text(report_md, encoding="utf-8")
+
+    if not summary["attribution_919s"]["calibration_gates_passed"]:
+        raise RuntimeError(
+            f"DRS-195 probe calibration gates FAILED: {summary['attribution_919s']['calibration_gates']} "
+            f"(with_exp={summary['attribution_919s']['probe_vs_official_with_exp_pct']}%, "
+            f"noexp={summary['attribution_919s']['probe_vs_official_no_exp_pct']}%, "
+            f"uncovered={summary['attribution_919s']['uncovered_pct']}%)"
+        )
 
     generated_files = [
         summary_path,

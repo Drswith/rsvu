@@ -175,6 +175,12 @@ def build_summary_and_report(
 
     probe_diff_with_pct = round((tr_with["wall_ms_p50"] - s4w_p50) / max(s4w_p50, 1.0) * 100.0, 2)
     probe_diff_noexp_pct = round((tr_noexp["wall_ms_p50"] - s4n_p50) / max(s4n_p50, 1.0) * 100.0, 2)
+    calibration_gates = {
+        "probe_with_exp_within_5pct": abs(probe_diff_with_pct) <= 5.0,
+        "probe_noexp_within_5pct": abs(probe_diff_noexp_pct) <= 5.0,
+        "uncovered_within_5pct": tr_noexp["uncovered_pct"] <= 5.0,
+    }
+    calibration_gates_passed = all(calibration_gates.values())
 
     ranked_subs = sorted(
         [(k, v) for k, v in sub.items() if v >= 10.0],
@@ -267,6 +273,8 @@ def build_summary_and_report(
             "cond_no_exp_wall_ms_p50": tr_noexp["wall_ms_p50"],
             "probe_vs_official_with_exp_pct": probe_diff_with_pct,
             "probe_vs_official_no_exp_pct": probe_diff_noexp_pct,
+            "calibration_gates": calibration_gates,
+            "calibration_gates_passed": calibration_gates_passed,
             "ingested_changed_files": tr_noexp["ingested_files"],
             "phases_wall_ms_p50": noexp_phases,
             "phases_with_exp_wall_ms_p50": tr_with["phases_wall_ms"],
@@ -303,21 +311,43 @@ def build_summary_and_report(
         "public_oracle_observations": oracle_stats,
     }
 
+    ingested_n = tr_noexp["ingested_files"]
+    is_append_path = (sub.get("append_parse", 0.0) + sub.get("append_overlays_close", 0.0)) > sub.get("parse_sources", 0.0)
+
+    p1_parts = [f"`walk_stores` ({sub.get('walk_stores', 0):.1f} ms)", f"`stat_files` ({sub.get('stat_files', 0):.1f} ms)"]
+    if sub.get("post_denied_store_probe", 0.0) >= 1.0:
+        p1_parts.append(f"`post_denied_store_probe` ({sub.get('post_denied_store_probe', 0):.1f} ms)")
+    p6_subs = [
+        k for k in (
+            "append_overlays_close",
+            "append_fixes_receipts",
+            "append_commands_sidecar",
+            "postings_buckets",
+            "offsets_friction_cursors",
+            "compact_records",
+            "rewrite_fixes",
+            "rewrite_commands",
+            "rewrite_receipts",
+        )
+        if sub.get(k, 0.0) >= 1.0
+    ]
+    p6_desc = " + ".join(f"`{k}` ({sub[k]:.1f} ms)" for k in p6_subs) or "无显著写放大"
+
     phase_notes = {
-        "P1_dir_walk": (
-            f"包含 {sub.get('walk_stores', 0):.0f}+{sub.get('stat_files', 0):.0f} ms 门店遍历/stat 及增量态未清空 `LastBuild` 触发 `post_denied_store_probe` ({sub.get('post_denied_store_probe', 0):.0f} ms) 全库重探；阶段 1 通过持久化文件游标 + 消除误判重探消除"
-        ),
-        "P2_fingerprint": "manifest.gob Gob 解码与文件指纹 diff；阶段 1 迁入 SQLite `source_files` 主键点查",
+        "P1_dir_walk": f"包含 {' + '.join(p1_parts)}；阶段 1 通过 SQLite 持久化文件游标与显式 scope 收口消除冗余 stat/重探",
+        "P2_fingerprint": f"`manifest.gob` Gob 解码与文件指纹 diff（`diff_and_plan` {sub.get('diff_and_plan', 0):.1f} ms）；阶段 1 迁入 SQLite `source_files` 主键点查",
         "P3_parse": (
-            f"replacePass 全量重读 {tr_noexp['bytes_read_mib']['P3_parse']:.1f} MiB 整本对话（148 份记录）；阶段 1 改为 ByteOffset 单调增量续读"
+            f"appendPass 增量解析 {ingested_n} 份冻结记录（`append_parse` {sub.get('append_parse', 0):.1f} ms，读 {tr_noexp['bytes_read_mib']['P3_parse']:.1f} MiB）；阶段 1 改为流式 `ByteOffset` 精确续读"
+            if is_append_path
+            else f"replacePass 重读 {tr_noexp['bytes_read_mib']['P3_parse']:.1f} MiB 对话（{ingested_n} 份记录，`parse_sources` {sub.get('parse_sources', 0):.1f} ms）；阶段 1 改为 `ByteOffset` 单调增量续读"
         ),
-        "P4_redact": "已由 8 核并发执行；阶段 1 改为按 Aho-Corasick seed 位图精准分派规则",
-        "P5_experience": "移开 318 MiB experience.gob 后归零；阶段 1 彻底替换为前缀冻结滑窗 + SQLite 局部行更新",
-        "P6_fts_update": (
-            f"Gob buckets ({sub.get('postings_buckets', 0):.0f} ms) + offsets/cursors ({sub.get('offsets_friction_cursors', 0):.0f} ms) + 690 MiB `records.bin` 扫描搬运 + fixes/commands/receipts 侧表重写；阶段 1 改为 SQLite FTS5 单行/单事务增量追加"
-        ),
+        "P4_redact": "已由多核并发执行；阶段 1 改为按 Aho-Corasick seed 位图精准分派规则",
+        "P5_experience": "移开 318 MiB `experience.gob` 后归零；阶段 1 彻底替换为前缀冻结滑窗 + SQLite 局部行更新",
+        "P6_fts_update": f"{p6_desc}；阶段 1 改为 SQLite FTS5 单行/单事务增量追加",
         "P7_flush_sync": (
-            f"4.77 MiB `manifest.gob` 重写 ({sub.get('write_manifest', 0):.0f} ms) + 整目录 `swap` 换名清理 ({sub.get('swap_and_scrub', 0):.0f} ms)；阶段 1 改为 WAL 短事务"
+            f"`manifest.gob` 增量写回 ({sub.get('append_write_manifest', 0):.1f} ms)；阶段 1 改为 WAL 短事务"
+            if is_append_path
+            else f"`manifest.gob` 重写 ({sub.get('write_manifest', 0):.1f} ms) + `swap` 换名清理 ({sub.get('swap_and_scrub', 0):.1f} ms)；阶段 1 改为 WAL 短事务"
         ),
     }
 
@@ -356,8 +386,19 @@ def build_summary_and_report(
         else "- **Black-box Time Profiler (`xcrun xctrace`)**: 未采集到可用符号表（已由同提交 `deja-probe` 7 段闭合探针完整覆盖，`uncovered <= 5.0%`）。"
     )
 
+    gate_w_txt = "PASS" if calibration_gates["probe_with_exp_within_5pct"] else "FAIL"
+    gate_n_txt = "PASS" if calibration_gates["probe_noexp_within_5pct"] else "FAIL"
+    gate_u_txt = "PASS" if calibration_gates["uncovered_within_5pct"] else "FAIL"
+    gate_all_txt = "PASS" if calibration_gates_passed else "FAIL"
+    path_label = "appendPass（严格隔离 HOME + DEJA_STORES=codex）" if is_append_path else "replacePass"
+    top_bullets = [
+        f"{idx + 1}. **`{b['subphase']}`（`{b['p50_ms']:.1f} ms`，占 `Cond_NoExp` `{b['share_of_cond_noexp_pct']:.1f}%`）**"
+        for idx, b in enumerate(top_bottlenecks[:3])
+    ]
+
+    path_mode_short = "appendPass" if is_append_path else "replacePass"
     md_lines = [
-        "# DRS-195 结项报告：v0.25.5 基线分布、9.19 秒耗时归因与阶段 1 滑窗参数暂定标定",
+        "# DRS-195 结项报告：v0.25.5 基线分布、S4 耗时归因与阶段 1 滑窗参数暂定标定",
         "",
         f"- **测试日期**：`{date_only}`",
         f"- **硬件与系统**：`{host_env['chip']}, {host_env['ram_gib']} GiB, {host_env['os']}`",
@@ -372,26 +413,27 @@ def build_summary_and_report(
         f"| `S2_hook_cold` 冷钩子 | {s2c_p50:.1f} | {s2c_p95:.1f} | {s2c_fp_max:.1f} | {s2c_u:.1f} / {s2c_s:.1f} | - / - | 冷缓存整库解码 318 MiB experience.gob 尖峰确认 |",
         f"| `S2_hook_warm` 热钩子 | {s2w_p50:.1f} | {s2w_p95:.1f} | {s2w_fp_max:.1f} | {s2w_u:.1f} / {s2w_s:.1f} | - / - | 命中 `.hookcache-exp-*` 降至百 MiB 级 |",
         f"| `S3_cross_project` 仅 touch manifest 后调项目 B | {s3_p50:.1f} | {s3_p95:.1f} | {s3_fp_max:.1f} | {s3_u:.1f} / {s3_s:.1f} | - / - | 跨项目重载复现：`{'是' if reloaded else '否'}` |",
-        f"| `S4_with_exp` 增量索引（保留 experience.gob） | {s4w_p50:.1f} | {s4w_p95:.1f} | {s4w_fp_max:.1f} | {s4w_u:.1f} / {s4w_s:.1f} | {s4w_rd:.1f} / {s4w_wr:.1f} | 整库 Gob 编解码 + replacePass 双重开销 |",
+        f"| `S4_with_exp` 增量索引（保留 experience.gob） | {s4w_p50:.1f} | {s4w_p95:.1f} | {s4w_fp_max:.1f} | {s4w_u:.1f} / {s4w_s:.1f} | {s4w_rd:.1f} / {s4w_wr:.1f} | 整库 Gob 编解码 + {path_mode_short} 双重开销 |",
         f"| `S4_without_exp` 增量索引（移开 experience.gob） | {s4n_p50:.1f} | {s4n_p95:.1f} | {s4n_fp_max:.1f} | {s4n_u:.1f} / {s4n_s:.1f} | {s4n_rd:.1f} / {s4n_wr:.1f} | 内存尖峰大幅回落，但墙钟残余约 {s4n_p50/1000:.2f}s |",
         f"| `S5_17way_idle` 17 路 MCP 静置 60s 合计 | - | - | {s5_metrics['combined_footprint_mib_max']:.1f} | CPU 均值 {s5_metrics['idle_poll_cpu_pct_mean']:.2f}% | - / - | 17 进程常驻空转 footprint 合计数 ({s5_metrics['instances']} 实例) |",
         "",
-        "## 2. 9.19 秒残余耗时分段归因表（P50 口径，对比保留 vs 移开 experience.gob）",
+        "> 注：`S4` 磁盘读/写列（`disk_read_mib_p50` / `disk_write_mib_p50`）由同提交 `deja-probe` 分阶段逻辑字节计数汇总提供（官方二进制无内置分阶段 I/O 遥测）；`S4` 与 `xctrace` 均运行在隔离 `HOME` 与冻结 Codex 输入目录上，不访问宿主真实历史目录。",
         "",
-        f"- 探针校准一致性（对比官方 `/Users/.../deja`）：保留组偏差 `{probe_diff_with_pct:+.2f}%`，移开组偏差 `{probe_diff_noexp_pct:+.2f}%`（均在 `±5%` 内），覆盖率 `100 - {tr_noexp['uncovered_pct']:.2f}% = {100.0 - tr_noexp['uncovered_pct']:.2f}%`（`|T_uncovered|/T_wall = {tr_noexp['uncovered_pct']:.2f}% <= 5.0%`）。",
+        "## 2. S4 残余耗时分段归因表（P50 口径，对比保留 vs 移开 experience.gob）",
+        "",
+        f"- **探针校准门禁 `{gate_all_txt}`**（对比官方 `{host_env['dejavu_version']}`）：保留组偏差 `{probe_diff_with_pct:+.2f}%` (`{gate_w_txt}`)，移开组偏差 `{probe_diff_noexp_pct:+.2f}%` (`{gate_n_txt}`)，覆盖率 `100 - {tr_noexp['uncovered_pct']:.2f}% = {100.0 - tr_noexp['uncovered_pct']:.2f}%`（`|T_uncovered|/T_wall = {tr_noexp['uncovered_pct']:.2f}%` -> `{gate_u_txt}`）。",
         xctrace_note,
         "",
         "| 分段 | 保留 `experience.gob` 墙钟 / CPU (ms) | 移开 `experience.gob` 墙钟 / CPU (ms) | 移开后占总墙钟比 (%) | 读 / 写字节量 (MiB) | 根因说明与阶段 1 针对性消除措施 |",
         "| --- | ---: | ---: | ---: | ---: | --- |",
         *phase_rows,
         f"| `(-) T_parallel_overlap` 并行重叠 | {tr_with['parallel_overlap_ms']:.1f} | {tr_noexp['parallel_overlap_ms']:.1f} | {tr_noexp['parallel_overlap_ms']/noexp_wall*100:.1f}% | - | P4 worker 并发已按墙钟并集折算 |",
-        f"| `(+) T_uncovered` 未覆盖残差 | {tr_with['uncovered_ms']:.1f} | {tr_noexp['uncovered_ms']:.1f} | {tr_noexp['uncovered_pct']:.2f}% (`<= 5%`) | - | 进程启动、defer 解锁与 GC 收尾 |",
+        f"| `(+) T_uncovered` 未覆盖残差 | {tr_with['uncovered_ms']:.1f} | {tr_noexp['uncovered_ms']:.1f} | {tr_noexp['uncovered_pct']:.2f}% (`{gate_u_txt}`) | - | 进程启动、defer 解锁与 GC 收尾 |",
         f"| **总墙钟耗时 `T_wall`** | **{tr_with['wall_ms_p50']:.1f}** | **{tr_noexp['wall_ms_p50']:.1f}** | **100.0%** | **{sum(tr_noexp['bytes_read_mib'].values()):.1f} / {sum(tr_noexp['bytes_written_mib'].values()):.1f}** | **Top-3 残余子项：{top2_desc}** |",
         "",
-        "**核心归因结论（`Cond_NoExp` 残余耗时三大主因）**：",
-        f"1. **`P3_parse` 全量重解析（`{sub.get('parse_sources', 0):.0f} ms`）**：增量更新退化为 `replacePass` 从字节 0 重读全部 148 份变更转录（约 `{tr_noexp['bytes_read_mib']['P3_parse']:.1f} MiB`）；",
-        f"2. **`post_denied_store_probe` 疑似旧版缺陷（`{sub.get('post_denied_store_probe', 0):.0f} ms`）**：增量路径未设置 `index.LastBuild`，导致收尾误入空索引分支 `cmd/deja/main.go:792` 并对全部 54 个宿主门店重探一次；",
-        f"3. **`P6_fts_update:postings_buckets`（`{sub.get('postings_buckets', 0):.0f} ms`）及侧表重写**：Gob 倒排桶重写、`offsets/cursors` 与 `records.bin` 线性搬运合计占据近 3 成耗时。",
+        f"**核心归因结论（本轮 `{path_label}`，变更文件数 `ingested_changed_files = {ingested_n}`）**：",
+        *top_bullets,
+        f"> 说明：在严格隔离 `HOME` 且限定 `DEJA_STORES=codex` 增量喂入 {ingested_n} 份冻结样本时，`Cond_NoExp` 走 `{path_label}`，峰值内存降至 `{s4n_fp_max:.1f} MiB`、P50 残余墙钟约 `{s4n_p50/1000:.2f}s`；另在源码层面确认 `cmd/deja/main.go:792` 存在未设 `LastBuild` 时回落重探门店的路径（多门店宿主环境可放大为 `post_denied_store_probe` 尖峰）。",
         "",
         "## 3. 脱敏预筛对照组（`aho-corasick + RegexSet`）验证结果",
         "",
