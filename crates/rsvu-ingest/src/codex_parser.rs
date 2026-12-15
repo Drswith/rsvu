@@ -26,12 +26,16 @@ pub(crate) enum ParsedCodexEvent {
         inline_action: Option<InlineAction>,
     },
     FunctionCall {
+        session_id: Option<String>,
+        cwd: Option<String>,
         call_id: String,
         name: String,
         arguments: String,
         timestamp: Option<i64>,
     },
     FunctionCallOutput {
+        session_id: Option<String>,
+        cwd: Option<String>,
         id: String,
         call_id: String,
         output: String,
@@ -154,6 +158,19 @@ pub(crate) fn parse_codex_line(
             let Some(pl) = ev.payload.as_ref().and_then(Value::as_object) else {
                 return Ok(ParsedCodexEvent::Ignored);
             };
+            let resolved_session_id =
+                ev.session_id.filter(|s| !s.trim().is_empty()).or_else(|| {
+                    pl.get("session_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                });
+            let resolved_cwd = ev.cwd.filter(|s| !s.trim().is_empty()).or_else(|| {
+                pl.get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            });
             match pl.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     let role = pl
@@ -171,11 +188,11 @@ pub(crate) fn parse_codex_line(
                         .map(extract_content_text)
                         .unwrap_or_default();
                     Ok(ParsedCodexEvent::Message {
-                        session_id: ev.session_id,
+                        session_id: resolved_session_id,
                         message_id,
                         turn_seq: ev.turn_seq,
                         role,
-                        cwd: ev.cwd,
+                        cwd: resolved_cwd,
                         timestamp: top_ts,
                         content,
                         inline_action: None,
@@ -199,6 +216,8 @@ pub(crate) fn parse_codex_line(
                         .unwrap_or("")
                         .to_owned();
                     Ok(ParsedCodexEvent::FunctionCall {
+                        session_id: resolved_session_id,
+                        cwd: resolved_cwd,
                         call_id,
                         name,
                         arguments,
@@ -230,6 +249,8 @@ pub(crate) fn parse_codex_line(
                         .to_owned();
                     let exit_code = extract_exit_code(&output);
                     Ok(ParsedCodexEvent::FunctionCallOutput {
+                        session_id: resolved_session_id,
+                        cwd: resolved_cwd,
                         id,
                         call_id,
                         output,
@@ -265,11 +286,11 @@ pub(crate) fn parse_codex_line(
                 reverted: a.reverted,
             });
             Ok(ParsedCodexEvent::Message {
-                session_id: env.session_id,
+                session_id: env.session_id.filter(|s| !s.trim().is_empty()),
                 message_id: env.id.filter(|s| !s.trim().is_empty()),
                 turn_seq: env.turn_seq,
                 role: env.role.unwrap_or_else(|| "user".to_owned()),
-                cwd: env.cwd,
+                cwd: env.cwd.filter(|s| !s.trim().is_empty()),
                 timestamp: flat_ts,
                 content,
                 inline_action,
