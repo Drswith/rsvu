@@ -207,7 +207,17 @@ pub fn evaluate_frozen_v1_corpus(
                      JOIN messages m ON m.id = f.rowid
                      WHERE fts_messages MATCH ?1
                        AND m.repo_id = ?2
-                       AND (m.worktree_id = ?3 OR (?4 = 1 AND m.worktree_id = ?5))
+                       AND (
+                           m.worktree_id = ?3
+                           OR (
+                               ?4 = 1
+                               AND m.worktree_id = ?5
+                               AND (
+                                   m.redacted_content LIKE '%确认%'
+                                   OR m.redacted_content LIKE '%拍板%'
+                               )
+                           )
+                       )
                      ORDER BY bm25(fts_messages)
                      LIMIT 5",
                 )

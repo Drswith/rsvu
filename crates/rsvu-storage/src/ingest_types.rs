@@ -103,6 +103,9 @@ pub struct PersistedIngestState {
     pub active_subpath: Option<String>,
     /// Whether the active directory was a Git worktree.
     pub active_is_git: bool,
+    /// Optional resolved active session working directory path for relative action path exclusion.
+    #[serde(default)]
+    pub active_workdir: Option<String>,
     /// Active `turn_seq` counter at the committed cursor offset.
     pub active_turn_seq: u32,
     /// True when the active session/cwd is excluded by privacy rules so subsequent records skip safely.

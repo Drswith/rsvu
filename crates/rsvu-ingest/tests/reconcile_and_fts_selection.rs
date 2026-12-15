@@ -484,5 +484,23 @@ fn fts5_tokenizer_selection_demonstrates_code_zh_advantage_on_synth_and_frozen_v
     assert!(f_cz.hits_at_5 > f_tri.hits_at_5);
     assert_eq!(f_cz.slice_breakdown["zh_bigram"].hits, 6);
     assert!(f_cz.write_amplification < f_tri.write_amplification);
+
+    let pool_cz = open_code_zh_pool(&frozen_scratch.join("frozen-fts-rsvu_code_zh.db"))?;
+    let ws_feat_scope = resolve_scope(
+        &frozen_scratch.join("ws/org_alpha/core_platform_wt_feat/packages/order-core"),
+    )?;
+    let ws_main_scope =
+        resolve_scope(&frozen_scratch.join("ws/org_alpha/core_platform/packages/order-core"))?;
+    let trap_hits: i64 = pool_cz.with_reader(|r| {
+        r.query_row(
+            "SELECT COUNT(*) FROM fts_messages f JOIN messages m ON m.id = f.rowid
+             WHERE fts_messages MATCH '\"poll\"' AND m.repo_id = ?1
+               AND (m.worktree_id = ?2 OR (m.worktree_id = ?3 AND (m.redacted_content LIKE '%确认%' OR m.redacted_content LIKE '%拍板%')))
+               AND m.session_id = 'sess-a-003'",
+            rusqlite::params![ws_feat_scope.repo_id.as_str(), ws_feat_scope.worktree_id.as_str(), ws_main_scope.worktree_id.as_str()],
+            |row| row.get(0),
+        ).map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))
+    })?;
+    assert_eq!(trap_hits, 0);
     Ok(())
 }

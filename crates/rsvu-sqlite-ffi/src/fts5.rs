@@ -465,34 +465,31 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let _guard = FTS_TEST_LOCK.lock().map_err(|_| "poisoned")?;
         let conn = Connection::open_in_memory()?;
-        // Tighten SQLite hard heap limit right above current usage so `fts5CreateTokenizer` OOMs.
+        // Force `fts5CreateTokenizer`'s `sqlite3_malloc64` to fail deterministically with SQLITE_NOMEM.
         let snap = crate::current_heap_limits();
         let used = u64::try_from(snap.memory_used_bytes.max(1024))?;
-        // SAFETY: Setting temporary process-wide limit back to `snap` before returning.
+        let long_name = "tok_".repeat(1024);
+        // SAFETY: Restores prior process-wide hard heap limit immediately below.
         #[allow(unsafe_code)]
         unsafe {
-            let _ = ffi::sqlite3_hard_heap_limit64(i64::try_from(used + 8)?);
+            let _ = ffi::sqlite3_hard_heap_limit64(i64::try_from(used)?);
         }
-        let res = register_fts5_tokenizer(
-            &conn,
-            &"long_name_".repeat(50),
-            test_whitespace_and_colocated,
-        );
-        // SAFETY: Restoring original hard heap limit (0 = unlimited when snap.hard_limit_bytes == 0).
+        let res = register_fts5_tokenizer(&conn, &long_name, test_whitespace_and_colocated);
+        // SAFETY: Restores prior process-wide hard heap limit (0 = unlimited when previously 0).
         #[allow(unsafe_code)]
         unsafe {
             let _ = ffi::sqlite3_hard_heap_limit64(snap.hard_limit_bytes);
         }
-        // Regardless of whether allocation succeeded or hit SQLITE_NOMEM, closing `conn` must not crash or double-free.
-        if let Err(err) = res {
-            assert!(matches!(
-                err,
-                RsvuError::Storage {
+        assert!(
+            matches!(
+                res,
+                Err(RsvuError::Storage {
                     category: "fts5_register",
                     ..
-                }
-            ));
-        }
+                })
+            ),
+            "expected deterministic SQLITE_NOMEM failure on fts5CreateTokenizer, got {res:?}"
+        );
         drop(conn);
         Ok(())
     }

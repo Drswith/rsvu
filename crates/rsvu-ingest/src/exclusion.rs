@@ -77,31 +77,38 @@ impl ExclusionPolicy {
     #[must_use]
     pub fn evaluate(&self, source_path: &Path, session_cwd: Option<&Path>) -> ExclusionDecision {
         if !source_path.as_os_str().is_empty()
-            && let Some(id) = self.match_path_with_canonical(source_path)
+            && let Some(id) = self.match_path_with_base(source_path, None)
         {
             return ExclusionDecision::Excluded { rule_id: id };
         }
         if let Some(cwd) = session_cwd
             && !cwd.as_os_str().is_empty()
-            && let Some(id) = self.match_path_with_canonical(cwd)
+            && let Some(id) = self.match_path_with_base(cwd, None)
         {
             return ExclusionDecision::Excluded { rule_id: id };
         }
         ExclusionDecision::Allow
     }
 
-    /// Evaluates a single repository-relative or action-referenced path lexicographically and canonically.
+    /// Evaluates a single action or referenced path using an explicit session `base_dir` for relative resolution.
+    ///
+    /// Never falls back to the process working directory (`AGENTS.md` §1.2).
     #[must_use]
-    pub fn evaluate_path(&self, path: &Path) -> Option<String> {
+    pub fn evaluate_path_with_base(&self, path: &Path, base_dir: Option<&Path>) -> Option<String> {
         if path.as_os_str().is_empty() {
             return None;
         }
-        self.match_path_with_canonical(path)
+        self.match_path_with_base(path, base_dir)
     }
 
-    /// Checks whether a message body or command argument references a path matching an excluded rule.
+    /// Checks whether a message body or command argument references a path matching an excluded rule,
+    /// resolving any symlink targets relative to `base_dir` (or directly if absolute).
     #[must_use]
-    pub fn contains_excluded_path_reference(&self, text: &str) -> Option<String> {
+    pub fn contains_excluded_path_reference_with_base(
+        &self,
+        text: &str,
+        base_dir: Option<&Path>,
+    ) -> Option<String> {
         if !text.contains('/') && !text.contains('\\') {
             return None;
         }
@@ -112,18 +119,33 @@ impl ExclusionPolicy {
                 continue;
             }
             let normalized = token.replace('\\', "/");
-            if let Some(rule_id) = self.match_lexical(Path::new(&normalized)) {
+            if let Some(rule_id) = self.match_path_with_base(Path::new(&normalized), base_dir) {
                 return Some(rule_id);
             }
         }
         None
     }
 
-    fn match_path_with_canonical(&self, path: &Path) -> Option<String> {
+    /// Lexical-only path reference scan when no session working directory is available.
+    #[must_use]
+    pub fn contains_excluded_path_reference(&self, text: &str) -> Option<String> {
+        self.contains_excluded_path_reference_with_base(text, None)
+    }
+
+    fn match_path_with_base(&self, path: &Path, base_dir: Option<&Path>) -> Option<String> {
         if let Some(id) = self.match_lexical(path) {
             return Some(id);
         }
-        if let Some(canon) = resolve_nearest_canonical(path)
+        // Only canonicalize when the path is absolute or anchored to an explicit `base_dir`.
+        let anchored: PathBuf = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base_dir?.join(path)
+        };
+        if let Some(id) = self.match_lexical(&anchored) {
+            return Some(id);
+        }
+        if let Some(canon) = resolve_nearest_canonical(&anchored)
             && let Some(id) = self.match_lexical(&canon)
         {
             return Some(id);

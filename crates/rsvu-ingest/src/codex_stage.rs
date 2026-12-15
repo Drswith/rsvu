@@ -18,6 +18,7 @@ use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 pub(crate) struct ActiveStreamState {
     pub session_id: SessionId,
     pub scope: ResolvedScope,
+    pub workdir: Option<PathBuf>,
     pub turn_seq: u32,
     pub excluded: bool,
 }
@@ -30,6 +31,10 @@ impl ActiveStreamState {
             active_worktree_id: self.scope.worktree_id.as_str().to_owned(),
             active_subpath: self.scope.subpath.clone(),
             active_is_git: self.scope.is_git,
+            active_workdir: self
+                .workdir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             active_turn_seq: self.turn_seq,
             active_excluded: self.excluded,
             reconciling,
@@ -92,17 +97,19 @@ pub(crate) fn apply_parsed_event(
                         ExclusionDecision::Excluded { .. }
                     ) {
                         state.excluded = true;
+                        state.workdir = None;
                         delta.state_after = state.snapshot(false);
                         return Ok(delta);
                     }
                     match resolve_scope(&mapped) {
                         Ok(resolved) => {
                             state.scope = resolved;
+                            state.workdir = Some(mapped);
                             state.excluded = false;
                         }
                         Err(_) => {
-                            // Fail closed: explicit unresolvable cwd MUST NOT fall back to default project.
                             state.excluded = true;
+                            state.workdir = None;
                             delta.state_after = state.snapshot(false);
                             return Ok(delta);
                         }
@@ -110,6 +117,7 @@ pub(crate) fn apply_parsed_event(
                 }
                 None => {
                     state.scope = ctx.default_scope.clone();
+                    state.workdir = None;
                     state.excluded = false;
                 }
             }
@@ -132,7 +140,28 @@ pub(crate) fn apply_parsed_event(
             content,
             inline_action,
         } => {
-            let record_scope = match cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+            let sid = match session_id.as_deref() {
+                Some(s) => {
+                    let parsed_sid = SessionId::parse(s)?;
+                    if parsed_sid != state.session_id {
+                        state.session_id = parsed_sid.clone();
+                        state.turn_seq = 0;
+                        state.excluded = false;
+                        state.workdir = None;
+                    }
+                    parsed_sid
+                }
+                None => state.session_id.clone(),
+            };
+
+            // Explicit `cwd` on a message inside an already-excluded session MUST NEVER bypass exclusion.
+            if state.excluded {
+                delta.state_after = state.snapshot(false);
+                return Ok(delta);
+            }
+
+            let (record_scope, active_base) = match cwd.as_deref().filter(|s| !s.trim().is_empty())
+            {
                 Some(raw_cwd) => {
                     let mapped = remap_cwd_path(raw_cwd, ctx.path_prefix_remap);
                     if matches!(
@@ -147,20 +176,15 @@ pub(crate) fn apply_parsed_event(
                         return Ok(delta);
                     };
                     state.scope = resolved.clone();
-                    resolved
+                    state.workdir = Some(mapped.clone());
+                    (resolved, Some(mapped))
                 }
-                None => {
-                    if state.excluded {
-                        delta.state_after = state.snapshot(false);
-                        return Ok(delta);
-                    }
-                    state.scope.clone()
-                }
+                None => (state.scope.clone(), state.workdir.clone()),
             };
 
             if ctx
                 .exclusion
-                .contains_excluded_path_reference(&content)
+                .contains_excluded_path_reference_with_base(&content, active_base.as_deref())
                 .is_some()
             {
                 delta.state_after = state.snapshot(false);
@@ -169,6 +193,7 @@ pub(crate) fn apply_parsed_event(
             if let Some(act) = &inline_action
                 && is_action_excluded(
                     ctx.exclusion,
+                    active_base.as_deref(),
                     act.rel_path.as_deref(),
                     act.command.as_deref(),
                 )
@@ -177,20 +202,6 @@ pub(crate) fn apply_parsed_event(
                 return Ok(delta);
             }
 
-            let sid = match session_id.as_deref() {
-                Some(s) => {
-                    let parsed_sid = SessionId::parse(s)?;
-                    if parsed_sid != state.session_id {
-                        state.session_id = parsed_sid.clone();
-                        state.turn_seq = 0;
-                        if cwd.is_none() {
-                            state.excluded = false;
-                        }
-                    }
-                    parsed_sid
-                }
-                None => state.session_id.clone(),
-            };
             let turn = match turn_seq {
                 Some(explicit) => {
                     state.turn_seq = state.turn_seq.max(explicit);
@@ -252,17 +263,18 @@ pub(crate) fn apply_parsed_event(
             arguments,
             timestamp,
         } => {
+            let base = state.workdir.as_deref();
             if state.excluded
                 || ctx
                     .exclusion
-                    .contains_excluded_path_reference(&arguments)
+                    .contains_excluded_path_reference_with_base(&arguments, base)
                     .is_some()
             {
                 delta.state_after = state.snapshot(false);
                 return Ok(delta);
             }
             let (kind, rel_path, cmd_raw) = extract_action_details(&name, &arguments);
-            if is_action_excluded(ctx.exclusion, rel_path.as_deref(), cmd_raw.as_deref()) {
+            if is_action_excluded(ctx.exclusion, base, rel_path.as_deref(), cmd_raw.as_deref()) {
                 delta.state_after = state.snapshot(false);
                 return Ok(delta);
             }
@@ -295,7 +307,7 @@ pub(crate) fn apply_parsed_event(
             if state.excluded
                 || ctx
                     .exclusion
-                    .contains_excluded_path_reference(&output)
+                    .contains_excluded_path_reference_with_base(&output, state.workdir.as_deref())
                     .is_some()
             {
                 delta.state_after = state.snapshot(false);
@@ -344,17 +356,24 @@ pub(crate) fn apply_parsed_event(
 
 fn is_action_excluded(
     exclusion: &ExclusionPolicy,
+    base_dir: Option<&Path>,
     rel_path: Option<&str>,
     command: Option<&str>,
 ) -> bool {
     if let Some(p) = rel_path
-        && (exclusion.evaluate_path(Path::new(p)).is_some()
-            || exclusion.contains_excluded_path_reference(p).is_some())
+        && (exclusion
+            .evaluate_path_with_base(Path::new(p), base_dir)
+            .is_some()
+            || exclusion
+                .contains_excluded_path_reference_with_base(p, base_dir)
+                .is_some())
     {
         return true;
     }
     if let Some(cmd) = command
-        && exclusion.contains_excluded_path_reference(cmd).is_some()
+        && exclusion
+            .contains_excluded_path_reference_with_base(cmd, base_dir)
+            .is_some()
     {
         return true;
     }

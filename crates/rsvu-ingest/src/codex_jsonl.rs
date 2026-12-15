@@ -5,11 +5,12 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use rsvu_core::{ByteOffset, RepoId, ResolvedScope, RsvuError, SessionId, SourceId, WorktreeId};
 use rsvu_storage::{
     IngestCommitReport, PersistedIngestState, SourceBatch, StoragePool, commit_source_batch,
-    load_source_cursor, load_source_resume_state, purge_source_rows_except,
+    load_source_cursor, purge_source_rows_except,
 };
 
 use crate::codex_batch::{
@@ -21,10 +22,10 @@ use crate::codex_parser::{hex_digest, parse_codex_line};
 use crate::codex_stage::{ActiveStreamState, EventDelta, StageContext, apply_parsed_event};
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
-/// Current Codex JSONL parser schema version; bumping triggers automatic source reconciliation.
+/// Current Codex JSONL parser schema version; bumping triggers automatic full reconciliation.
 pub const CODEX_PARSER_VERSION: u32 = BATCH_PARSER_VERSION;
 
-/// Fault-injection hook used by integration tests to simulate crashes during multi-batch reconciliation.
+/// Fault-injection hook used by integration tests to simulate crashes or transient OOMs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IngestFaultHook {
     /// Normal uninterrupted execution.
@@ -34,6 +35,8 @@ pub enum IngestFaultHook {
     AbortAfterFirstReconcileBatch,
     /// Abort immediately after all reconciliation batches are staged, before `purge_source_rows_except`.
     AbortBeforeReconcilePurge,
+    /// Simulate a single `SQLITE_NOMEM` on the first multi-event flush to exercise recursive halving.
+    InjectSingleBatchNoMemOnce,
 }
 
 /// Runtime tuning options for [`ingest_codex_jsonl_file_with_options`].
@@ -43,7 +46,7 @@ pub struct IngestOptions {
     pub batch_size: usize,
     /// Optional `(logical_prefix, physical_prefix)` remap applied to record `cwd` before scope resolution.
     pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
-    /// Crash-simulation hook (defaults to [`IngestFaultHook::None`]).
+    /// Crash/OOM simulation hook (defaults to [`IngestFaultHook::None`]).
     pub fault_hook: IngestFaultHook,
 }
 
@@ -162,11 +165,7 @@ pub fn ingest_codex_jsonl_file_with_options(
     let file_len = meta.len();
     let file_identity = compute_file_identity(jsonl_path, &meta);
 
-    let (prev_cursor, fallback_resume) = pool.with_reader(|r| {
-        let cur = load_source_cursor(r, CODEX_HOST, source_id)?;
-        let res = load_source_resume_state(r, CODEX_HOST, source_id)?;
-        Ok((cur, res))
-    })?;
+    let prev_cursor = pool.with_reader(|r| load_source_cursor(r, CODEX_HOST, source_id))?;
 
     let mut file = File::open(jsonl_path).map_err(|e| RsvuError::Storage {
         category: "jsonl_open",
@@ -182,19 +181,20 @@ pub fn ingest_codex_jsonl_file_with_options(
     };
 
     if let Some(prev) = &prev_cursor {
-        let persisted_state: Option<PersistedIngestState> = prev
+        let persisted_opt: Option<PersistedIngestState> = prev
             .db_cursor
             .as_deref()
             .and_then(|raw| serde_json::from_str(raw).ok());
-        let was_reconciling = persisted_state.as_ref().is_some_and(|s| s.reconciling)
-            || prev.fingerprint == RECONCILING_FINGERPRINT;
-
-        let prev_pos = prev.byte_offset.as_u64();
-        if !was_reconciling
+        // Require a valid, non-reconciling PersistedIngestState at the current parser version;
+        // missing/legacy/corrupt snapshots trigger safe full reconciliation from offset 0.
+        if let Some(persisted) = persisted_opt
+            && !persisted.reconciling
+            && prev.fingerprint != RECONCILING_FINGERPRINT
             && prev.file_identity == file_identity
             && prev.parser_version == CODEX_PARSER_VERSION
-            && file_len >= prev_pos
+            && file_len >= prev.byte_offset.as_u64()
         {
+            let prev_pos = prev.byte_offset.as_u64();
             let (prefix_hash, hasher_at_cursor) = hash_prefix(&mut file, prev_pos)?;
             if prefix_hash == prev.fingerprint {
                 if file_len == prev_pos {
@@ -206,8 +206,7 @@ pub fn ingest_codex_jsonl_file_with_options(
                         commit: IngestCommitReport::default(),
                     });
                 }
-                let active_state =
-                    restore_active_state(persisted_state, fallback_resume, default_scope)?;
+                let active_state = restore_active_state(persisted)?;
                 return ingest_from_offset(
                     pool,
                     &mut file,
@@ -227,6 +226,7 @@ pub fn ingest_codex_jsonl_file_with_options(
     let fresh_state = ActiveStreamState {
         session_id: SessionId::parse("codex-default")?,
         scope: default_scope.clone(),
+        workdir: None,
         turn_seq: 0,
         excluded: false,
     };
@@ -244,42 +244,18 @@ pub fn ingest_codex_jsonl_file_with_options(
     )
 }
 
-fn restore_active_state(
-    persisted: Option<PersistedIngestState>,
-    fallback: Option<rsvu_storage::SourceResumeState>,
-    default_scope: &ResolvedScope,
-) -> Result<ActiveStreamState, RsvuError> {
-    if let Some(p) = persisted {
-        return Ok(ActiveStreamState {
-            session_id: SessionId::parse(&p.active_session_id)?,
-            scope: ResolvedScope {
-                repo_id: RepoId::parse(&p.active_repo_id)?,
-                worktree_id: WorktreeId::parse(&p.active_worktree_id)?,
-                subpath: p.active_subpath,
-                is_git: p.active_is_git,
-            },
-            turn_seq: p.active_turn_seq,
-            excluded: p.active_excluded,
-        });
-    }
-    if let Some(res) = fallback {
-        return Ok(ActiveStreamState {
-            session_id: res.session_id,
-            scope: ResolvedScope {
-                repo_id: res.repo_id,
-                worktree_id: res.worktree_id,
-                subpath: res.subpath,
-                is_git: true,
-            },
-            turn_seq: res.last_turn_seq,
-            excluded: false,
-        });
-    }
+fn restore_active_state(p: PersistedIngestState) -> Result<ActiveStreamState, RsvuError> {
     Ok(ActiveStreamState {
-        session_id: SessionId::parse("codex-default")?,
-        scope: default_scope.clone(),
-        turn_seq: 0,
-        excluded: false,
+        session_id: SessionId::parse(&p.active_session_id)?,
+        scope: ResolvedScope {
+            repo_id: RepoId::parse(&p.active_repo_id)?,
+            worktree_id: WorktreeId::parse(&p.active_worktree_id)?,
+            subpath: p.active_subpath,
+            is_git: p.active_is_git,
+        },
+        workdir: p.active_workdir.map(PathBuf::from),
+        turn_seq: p.active_turn_seq,
+        excluded: p.active_excluded,
     })
 }
 
@@ -308,10 +284,15 @@ fn ingest_from_offset(
     let mut pending_incomplete_bytes = 0_usize;
 
     let batch_limit = opts.batch_size.max(1);
+    let max_events_per_batch = batch_limit.saturating_mul(4);
     let mut pending_events: Vec<EventDelta> = Vec::with_capacity(batch_limit.min(256));
+    let mut staged_msgs = 0_usize;
     let mut tracker = reconcile_full_source.then(ReconcileTracker::new);
     let mut total_commit = IngestCommitReport::default();
     let mut needs_final_purge = false;
+    let oom_flag = AtomicBool::new(opts.fault_hook == IngestFaultHook::InjectSingleBatchNoMemOnce);
+    let oom_hook =
+        (opts.fault_hook == IngestFaultHook::InjectSingleBatchNoMemOnce).then_some(&oom_flag);
 
     loop {
         raw_line.clear();
@@ -349,13 +330,12 @@ fn ingest_from_offset(
             ctx,
             &mut state,
         )?;
+        if delta.message.is_some() {
+            staged_msgs += 1;
+        }
         pending_events.push(delta);
 
-        let staged_msgs = pending_events
-            .iter()
-            .filter(|e| e.message.is_some())
-            .count();
-        if staged_msgs >= batch_limit {
+        if staged_msgs >= batch_limit || pending_events.len() >= max_events_per_batch {
             if let Some(tr) = tracker.as_mut() {
                 tr.record_slice(&pending_events);
             }
@@ -367,10 +347,13 @@ fn ingest_from_offset(
                 ctx.now_unix,
                 false,
                 reconcile_full_source,
+                None,
+                oom_hook,
             )?;
             merge_report(&mut total_commit, out.report);
             needs_final_purge |= reconcile_full_source;
             pending_events.clear();
+            staged_msgs = 0;
 
             if reconcile_full_source
                 && opts.fault_hook == IngestFaultHook::AbortAfterFirstReconcileBatch
@@ -397,6 +380,8 @@ fn ingest_from_offset(
             ctx.now_unix,
             single_shot_reconcile,
             reconcile_full_source && !single_shot_reconcile,
+            Some((cursor_pos, &final_hash_hex)),
+            oom_hook,
         )?;
         merge_report(&mut total_commit, out.report);
         needs_final_purge |= out.needs_final_purge;

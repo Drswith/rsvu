@@ -51,15 +51,27 @@ pub(crate) struct InlineAction {
     pub reverted: bool,
 }
 
+/// Minimal header deserialized first so unknown `type` events never fail parsing.
 #[derive(Debug, Deserialize)]
-struct Envelope {
+struct TypeHeader {
     #[serde(default)]
     r#type: Option<String>,
     #[serde(default)]
     timestamp: Option<Value>,
     #[serde(default)]
     payload: Option<Value>,
-    // Flat schema compatibility fields (only used when `type` is absent and content/action is set)
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    turn_seq: Option<u32>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FlatEnvelope {
+    #[serde(default)]
+    timestamp: Option<Value>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -92,15 +104,16 @@ pub(crate) fn parse_codex_line(
     line_offset: u64,
     default_now: i64,
 ) -> Result<ParsedCodexEvent, RsvuError> {
-    let env: Envelope = serde_json::from_slice(trimmed_json).map_err(|_| RsvuError::Storage {
-        category: "jsonl_parse",
-        detail: format!("malformed JSONL record at byte offset {line_offset}"),
-    })?;
-    let top_ts = env.timestamp.as_ref().and_then(parse_timestamp_value);
+    let header: TypeHeader =
+        serde_json::from_slice(trimmed_json).map_err(|_| RsvuError::Storage {
+            category: "jsonl_parse",
+            detail: format!("malformed JSONL record at byte offset {line_offset}"),
+        })?;
+    let top_ts = header.timestamp.as_ref().and_then(parse_timestamp_value);
 
-    match env.r#type.as_deref() {
+    match header.r#type.as_deref() {
         Some("session_meta") => {
-            let pl = env.payload.as_ref().and_then(Value::as_object);
+            let pl = header.payload.as_ref().and_then(Value::as_object);
             let session_id = pl
                 .and_then(|m| m.get("session_id").or_else(|| m.get("id")))
                 .and_then(Value::as_str)
@@ -123,7 +136,7 @@ pub(crate) fn parse_codex_line(
             })
         }
         Some("response_item") => {
-            let Some(pl) = env.payload.as_ref().and_then(Value::as_object) else {
+            let Some(pl) = header.payload.as_ref().and_then(Value::as_object) else {
                 return Ok(ParsedCodexEvent::Ignored);
             };
             match pl.get("type").and_then(Value::as_str) {
@@ -143,11 +156,11 @@ pub(crate) fn parse_codex_line(
                         .map(extract_content_text)
                         .unwrap_or_default();
                     Ok(ParsedCodexEvent::Message {
-                        session_id: env.session_id,
+                        session_id: header.session_id,
                         message_id,
-                        turn_seq: env.turn_seq,
+                        turn_seq: header.turn_seq,
                         role,
-                        cwd: env.cwd,
+                        cwd: header.cwd,
                         timestamp: top_ts,
                         content,
                         inline_action: None,
@@ -214,9 +227,15 @@ pub(crate) fn parse_codex_line(
         }
         Some(_) => Ok(ParsedCodexEvent::Ignored),
         None => {
+            let env: FlatEnvelope =
+                serde_json::from_slice(trimmed_json).map_err(|_| RsvuError::Storage {
+                    category: "jsonl_parse",
+                    detail: format!("malformed flat JSONL record at byte offset {line_offset}"),
+                })?;
             if env.content.is_none() && env.action.is_none() {
                 return Ok(ParsedCodexEvent::Ignored);
             }
+            let flat_ts = env.timestamp.as_ref().and_then(parse_timestamp_value);
             let content = env
                 .content
                 .as_ref()
@@ -236,7 +255,7 @@ pub(crate) fn parse_codex_line(
                 turn_seq: env.turn_seq,
                 role: env.role.unwrap_or_else(|| "user".to_owned()),
                 cwd: env.cwd,
-                timestamp: top_ts,
+                timestamp: flat_ts,
                 content,
                 inline_action,
             })

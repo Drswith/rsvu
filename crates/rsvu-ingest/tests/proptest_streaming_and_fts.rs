@@ -114,17 +114,26 @@ fn proptest_jsonl_random_chunk_resume_matches_single_pass_and_independent_oracle
                 }
 
                 if *with_call {
-                    // Omit `id` on function_call_output to also exercise unique fallback keys.
-                    let call_id = format!("call-{idx}");
+                    // Alternate between omitted `call_id` + `id` and explicit `call_id` with omitted `id`.
+                    let omit_call_id = idx % 2 == 1;
+                    let mut call_payload = serde_json::json!({
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "arguments": "{\"cmd\":\"cargo test --locked\"}"
+                    });
+                    let mut out_payload = serde_json::json!({
+                        "type": "function_call_output",
+                        "output": "Process exited with code 0\nok"
+                    });
+                    if !omit_call_id {
+                        let cid = format!("call-{idx}");
+                        call_payload["call_id"] = serde_json::Value::String(cid.clone());
+                        out_payload["call_id"] = serde_json::Value::String(cid);
+                    }
                     let call_line = serde_json::json!({
                         "timestamp": "2026-12-10T09:00:06Z",
                         "type": "response_item",
-                        "payload": {
-                            "type": "function_call",
-                            "name": "exec_command",
-                            "call_id": call_id,
-                            "arguments": "{\"cmd\":\"cargo test --locked\"}"
-                        }
+                        "payload": call_payload
                     });
                     full_stream.extend_from_slice(
                         &serde_json::to_vec(&call_line)
@@ -135,11 +144,7 @@ fn proptest_jsonl_random_chunk_resume_matches_single_pass_and_independent_oracle
                     let out_line = serde_json::json!({
                         "timestamp": "2026-12-10T09:00:07Z",
                         "type": "response_item",
-                        "payload": {
-                            "type": "function_call_output",
-                            "call_id": call_id,
-                            "output": "Process exited with code 0\nok"
-                        }
+                        "payload": out_payload
                     });
                     full_stream.extend_from_slice(
                         &serde_json::to_vec(&out_line)

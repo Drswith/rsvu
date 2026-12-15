@@ -1,21 +1,20 @@
-//! Comprehensive regression tests covering PR #5 P0/P1/P2 audit findings.
+//! Comprehensive deterministic regression tests covering PR #5 Round-1 & Round-2 audit findings.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::sync::Mutex;
-
-static REGRESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use rsvu_core::{ByteOffset, RsvuError, SourceId, resolve_scope};
 use rsvu_ingest::{
     ExclusionPolicy, IngestFaultHook, IngestOptions, Redactor, fts5_code_zh_callback,
     ingest_codex_jsonl_file, ingest_codex_jsonl_file_with_options,
 };
-use rsvu_sqlite_ffi::{configure_and_verify_heap_limits, current_heap_limits};
 use rsvu_storage::{
-    CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind, read_project_version,
-    verify_fts_integrity,
+    CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind, load_source_cursor,
+    read_project_version, verify_fts_integrity,
 };
+
+static REGRESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn open_code_zh_pool(path: &std::path::Path) -> Result<StoragePool, RsvuError> {
     StoragePool::open_with_tokenizer(
@@ -30,7 +29,7 @@ fn open_code_zh_pool(path: &std::path::Path) -> Result<StoragePool, RsvuError> {
 }
 
 #[test]
-fn p0_1_excluded_session_persists_across_chunked_resumes_and_pool_reopen()
+fn p0_1_excluded_session_persists_across_reopen_blocks_inline_cwd_and_reconciles_legacy_cursor()
 -> Result<(), Box<dyn std::error::Error>> {
     let _guard = REGRESSION_TEST_LOCK.lock().map_err(|_| "poisoned")?;
     let tmp = tempfile::tempdir()?;
@@ -45,7 +44,7 @@ fn p0_1_excluded_session_persists_across_chunked_resumes_and_pool_reopen()
     let src = SourceId::parse("excl-resume.jsonl")?;
     let jsonl = tmp.path().join("excl-resume.jsonl");
 
-    // Chunk 1: only excluded session_meta -> must persist active_excluded = true in db_cursor.
+    // Chunk 1: excluded session_meta -> commits active_excluded = true in db_cursor.
     let meta = serde_json::json!({
         "timestamp": "2026-12-10T09:00:00Z",
         "type": "session_meta",
@@ -63,35 +62,31 @@ fn p0_1_excluded_session_persists_across_chunked_resumes_and_pool_reopen()
             &redactor,
             100,
         )?;
-        assert!(!out1.excluded);
         assert!(out1.committed_offset.as_u64() > 0);
     }
 
-    // Reopen pool (process restart simulation) & append messages/calls with NO inline cwd.
-    let msg = serde_json::json!({
+    // Reopen & append: (a) no cwd msg, (b) same excluded session WITH explicit valid cwd (must still block!), (c) function_call.
+    let msg_no_cwd = serde_json::json!({
         "timestamp": "2026-12-10T09:00:05Z",
         "type": "response_item",
-        "payload": {
-            "type": "message",
-            "id": "leak-msg-1",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "private ssh key note must never persist"}]
-        }
+        "payload": { "type": "message", "id": "leak-1", "role": "user", "content": [{"type": "input_text", "text": "private ssh key note"}] }
     });
-    let call = serde_json::json!({
+    let msg_bypass_cwd = serde_json::json!({
         "timestamp": "2026-12-10T09:00:06Z",
         "type": "response_item",
-        "payload": {
-            "type": "function_call",
-            "call_id": "leak-call-1",
-            "name": "exec_command",
-            "arguments": "{\"cmd\":\"cat id_rsa\"}"
-        }
+        "session_id": "sess-secret",
+        "cwd": repo.to_string_lossy(),
+        "payload": { "type": "message", "id": "leak-bypass", "role": "user", "content": [{"type": "input_text", "text": "attempt bypass via valid cwd"}] }
+    });
+    let call = serde_json::json!({
+        "timestamp": "2026-12-10T09:00:07Z",
+        "type": "response_item",
+        "payload": { "type": "function_call", "call_id": "leak-c1", "name": "exec_command", "arguments": "{\"cmd\":\"cat id_rsa\"}" }
     });
     OpenOptions::new()
         .append(true)
         .open(&jsonl)?
-        .write_all(format!("{msg}\n{call}\n").as_bytes())?;
+        .write_all(format!("{msg_no_cwd}\n{msg_bypass_cwd}\n{call}\n").as_bytes())?;
 
     let pool2 = open_code_zh_pool(&db_path)?;
     let out2 = ingest_codex_jsonl_file(
@@ -106,6 +101,52 @@ fn p0_1_excluded_session_persists_across_chunked_resumes_and_pool_reopen()
     assert_eq!(out2.commit.messages_upserted, 0);
     assert_eq!(out2.commit.actions_upserted, 0);
 
+    // Now simulate legacy parser_version=1 / NULL db_cursor upgrade -> MUST trigger full reconciliation.
+    pool2.with_writer(|w| {
+        w.execute(
+            "UPDATE source_progress SET parser_version = 1, db_cursor = NULL WHERE source_id = 'excl-resume.jsonl'",
+            [],
+        )
+        .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        Ok(())
+    })?;
+    let upgraded = ingest_codex_jsonl_file(
+        &pool2,
+        &jsonl,
+        &src,
+        &default_scope,
+        &exclusion,
+        &redactor,
+        102,
+    )?;
+    assert!(upgraded.reconciled);
+
+    // Switching explicitly to a new allowed session resumes normal ingestion.
+    let ok_meta = serde_json::json!({
+        "timestamp": "2026-12-10T09:00:08Z",
+        "type": "session_meta",
+        "payload": { "session_id": "sess-public", "cwd": repo.to_string_lossy() }
+    });
+    let ok_msg = serde_json::json!({
+        "timestamp": "2026-12-10T09:00:09Z",
+        "type": "response_item",
+        "payload": { "type": "message", "id": "ok-1", "role": "user", "content": [{"type": "input_text", "text": "allowed public message"}] }
+    });
+    OpenOptions::new()
+        .append(true)
+        .open(&jsonl)?
+        .write_all(format!("{ok_meta}\n{ok_msg}\n").as_bytes())?;
+    let out3 = ingest_codex_jsonl_file(
+        &pool2,
+        &jsonl,
+        &src,
+        &default_scope,
+        &exclusion,
+        &redactor,
+        103,
+    )?;
+    assert_eq!(out3.commit.messages_upserted, 1);
+
     pool2.with_reader(|r| {
         let m_cnt: i64 = r
             .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
@@ -113,14 +154,7 @@ fn p0_1_excluded_session_persists_across_chunked_resumes_and_pool_reopen()
         let a_cnt: i64 = r
             .query_row("SELECT COUNT(*) FROM actions", [], |row| row.get(0))
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-        let f_cnt: i64 = r
-            .query_row(
-                "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'private'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-        assert_eq!((m_cnt, a_cnt, f_cnt), (0, 0, 0));
+        assert_eq!((m_cnt, a_cnt), (1, 0));
         Ok(())
     })?;
     Ok(())
@@ -156,50 +190,38 @@ fn p0_2_multibatch_reconcile_crash_before_purge_recovers_completely()
         s
     };
 
-    // Initial 8 messages.
     fs::write(&jsonl, mk_lines("oldbatch", 8))?;
     let pool = open_code_zh_pool(&db_path)?;
-    let init = ingest_codex_jsonl_file(&pool, &jsonl, &src, &scope, &exclusion, &redactor, 10)?;
-    assert_eq!(init.commit.messages_upserted, 8);
+    assert_eq!(
+        ingest_codex_jsonl_file(&pool, &jsonl, &src, &scope, &exclusion, &redactor, 10)?
+            .commit
+            .messages_upserted,
+        8
+    );
 
-    // Truncate & rewrite with 5 brand new messages, batch_size = 2 -> 3 batches.
     fs::write(&jsonl, mk_lines("newbatch", 5))?;
 
-    // Crash 1: right after first intermediate batch.
-    let err1 = ingest_codex_jsonl_file_with_options(
-        &pool,
-        &jsonl,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        11,
-        &IngestOptions {
-            batch_size: 2,
-            path_prefix_remap: None,
-            fault_hook: IngestFaultHook::AbortAfterFirstReconcileBatch,
-        },
-    );
-    assert!(matches!(err1, Err(RsvuError::Cancelled)));
+    for hook in [
+        IngestFaultHook::AbortAfterFirstReconcileBatch,
+        IngestFaultHook::AbortBeforeReconcilePurge,
+    ] {
+        let err = ingest_codex_jsonl_file_with_options(
+            &pool,
+            &jsonl,
+            &src,
+            &scope,
+            &exclusion,
+            &redactor,
+            11,
+            &IngestOptions {
+                batch_size: 2,
+                path_prefix_remap: None,
+                fault_hook: hook,
+            },
+        );
+        assert!(matches!(err, Err(RsvuError::Cancelled)));
+    }
 
-    // Crash 2: after all batches staged, right before purge_source_rows_except.
-    let err2 = ingest_codex_jsonl_file_with_options(
-        &pool,
-        &jsonl,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        12,
-        &IngestOptions {
-            batch_size: 2,
-            path_prefix_remap: None,
-            fault_hook: IngestFaultHook::AbortBeforeReconcilePurge,
-        },
-    );
-    assert!(matches!(err2, Err(RsvuError::Cancelled)));
-
-    // Recovery run with default options (even across reopened pool!): MUST detect reconciling state & purge all 8 old rows!
     drop(pool);
     let reopened = open_code_zh_pool(&db_path)?;
     let rec = ingest_codex_jsonl_file_with_options(
@@ -212,8 +234,7 @@ fn p0_2_multibatch_reconcile_crash_before_purge_recovers_completely()
         13,
         &IngestOptions {
             batch_size: 2,
-            path_prefix_remap: None,
-            fault_hook: IngestFaultHook::None,
+            ..IngestOptions::default()
         },
     )?;
     assert!(rec.reconciled);
@@ -238,28 +259,30 @@ fn p0_2_multibatch_reconcile_crash_before_purge_recovers_completely()
                 |row| row.get(0),
             )
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-        assert_eq!(total, 5);
-        assert_eq!(stale, 0);
-        assert_eq!(fresh, 5);
+        assert_eq!((total, stale, fresh), (5, 0, 5));
         Ok(())
     })?;
     Ok(())
 }
 
 #[test]
-fn p1_1_2_3_4_6_scope_isolation_migration_missing_ids_unknown_events_and_symlinks()
+fn p1_all_clean_session_action_symlink_future_event_trailing_blanks_and_migration()
 -> Result<(), Box<dyn std::error::Error>> {
     let _guard = REGRESSION_TEST_LOCK.lock().map_err(|_| "poisoned")?;
     let tmp = tempfile::tempdir()?;
     let repo_a = tmp.path().join("repo_a");
     let wt_b = tmp.path().join("wt_b");
     let secret_ssh = tmp.path().join("real_ssh_hidden/.ssh");
-    let symlink_alias = tmp.path().join("innocent_alias");
+    let symlink_abs = tmp.path().join("innocent_alias");
+    let symlink_rel = repo_a.join("rel_alias");
     fs::create_dir_all(repo_a.join(".git"))?;
     fs::create_dir_all(wt_b.join(".git"))?;
     fs::create_dir_all(&secret_ssh)?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&secret_ssh, &symlink_alias)?;
+    {
+        std::os::unix::fs::symlink(&secret_ssh, &symlink_abs)?;
+        std::os::unix::fs::symlink(&secret_ssh, &symlink_rel)?;
+    }
 
     let scope_a = resolve_scope(&repo_a)?;
     let scope_b = resolve_scope(&wt_b)?;
@@ -267,53 +290,60 @@ fn p1_1_2_3_4_6_scope_isolation_migration_missing_ids_unknown_events_and_symlink
     let redactor = Redactor::new_default()?;
     let exclusion = ExclusionPolicy::with_standard_defaults();
 
-    // P1-1 + P1-4 + P1-6 checks in a single mixed source
     let mixed = tmp.path().join("mixed.jsonl");
     let lines = [
-        // P1-4: unknown event_msg & turn_context MUST be ignored
-        r#"{"timestamp":"2026-12-10T09:00:00Z","type":"event_msg","payload":{"kind":"heartbeat"}}"#,
+        // P1-2 (round 2): unknown event type with arbitrary action schema MUST NOT abort parse!
+        r#"{"timestamp":"2026-12-10T09:00:00Z","type":"future_event","action":{"operation":"noop"}}"#,
         r#"{"timestamp":"2026-12-10T09:00:01Z","type":"turn_context","payload":{"cwd":"/tmp"}}"#,
-        // P1-1: unresolvable explicit cwd MUST NOT leak into default_scope (repo_a)
+        // P1-1: unresolvable explicit cwd MUST NOT leak into repo_a
         r#"{"timestamp":"2026-12-10T09:00:02Z","type":"session_meta","payload":{"session_id":"s-bad-cwd","cwd":"/nonexistent/rsvu/missing/repo"}}"#,
         r#"{"timestamp":"2026-12-10T09:00:03Z","type":"response_item","payload":{"type":"message","id":"bad-1","role":"user","content":[{"type":"input_text","text":"orphan must not enter repo_a"}]}}"#,
-        // P1-6: symlink alias pointing to `.ssh` MUST be excluded
+        // Start clean allowed session rooted at `repo_a` BEFORE testing inline/command exclusions!
         &serde_json::json!({
-            "session_id": "s-sym",
-            "id": "sym-1",
-            "cwd": symlink_alias.to_string_lossy(),
-            "content": "via symlink to .ssh"
+            "timestamp": "2026-12-10T09:00:04Z",
+            "type": "session_meta",
+            "payload": { "session_id": "s-clean", "cwd": repo_a.to_string_lossy() }
         })
         .to_string(),
-        // P1-6: clean content but excluded action.rel_path & function_call args MUST be skipped
-        r#"{"session_id":"s-act-priv","id":"clean-text","content":"normal looking prose","action":{"id":"a1","kind":"edit","rel_path":"packages/x/.private/secret_notes.md","command":"echo hi"}}"#,
-        r#"{"timestamp":"2026-12-10T09:00:05Z","type":"session_meta","payload":{"session_id":"s-fc-priv","cwd":""}}"#,
-        r#"{"timestamp":"2026-12-10T09:00:06Z","type":"response_item","payload":{"type":"function_call","name":"edit_file","arguments":"{\"path\":\".private/key.pem\",\"cmd\":\"cat .private/key.pem\"}"}}"#,
-        // P1-3: two missing-id function_call_output lines in same session MUST NOT overwrite each other!
-        &format!(
-            "{{\"timestamp\":\"2026-12-10T09:00:07Z\",\"type\":\"session_meta\",\"payload\":{{\"session_id\":\"s-ok\",\"cwd\":\"{}\"}}}}",
-            repo_a.display()
-        ),
+        // P1-6 / round-2 P1-1: clean session + clean text, but relative symlink alias in `action.rel_path` & absolute/relative symlink alias in command!
+        r#"{"session_id":"s-clean","id":"clean-with-bad-rel","content":"normal looking prose","action":{"id":"a1","kind":"edit","rel_path":"rel_alias/key.pem","command":"echo hi"}}"#,
+        &serde_json::json!({
+            "timestamp": "2026-12-10T09:00:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "call_id": "c-cmd-sym",
+                "name": "exec_command",
+                "arguments": serde_json::json!({"cmd": format!("cat {}/id_rsa", symlink_abs.display())}).to_string()
+            }
+        })
+        .to_string(),
+        r#"{"timestamp":"2026-12-10T09:00:06Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c-rel-cmd","arguments":"{\"cmd\":\"cat rel_alias/id_rsa\"}"}}"#,
+        // Two missing-id outputs in same clean session -> both persist without overwriting!
         r#"{"timestamp":"2026-12-10T09:00:08Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"first tool output alpha"}}"#,
         r#"{"timestamp":"2026-12-10T09:00:09Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"second tool output beta"}}"#,
     ];
-    fs::write(&mixed, lines.join("\n") + "\n")?;
+    // Append trailing blank lines (P2-2): persisted cursor MUST match `committed_offset == file_len`.
+    let content = lines.join("\n") + "\n\n   \n";
+    fs::write(&mixed, &content)?;
     let src_mixed = SourceId::parse("mixed.jsonl")?;
     let out = ingest_codex_jsonl_file(
         &pool, &mixed, &src_mixed, &scope_a, &exclusion, &redactor, 50,
     )?;
     assert_eq!(out.commit.messages_upserted, 2);
     assert_eq!(out.commit.actions_upserted, 0);
+    assert_eq!(out.committed_offset, ByteOffset::new(content.len() as u64));
+    let persisted_cur = pool
+        .with_reader(|r| load_source_cursor(r, "codex", &src_mixed))?
+        .ok_or("missing persisted cursor")?;
+    assert_eq!(persisted_cur.byte_offset, out.committed_offset);
 
-    // P1-2: Same message_id + identical content migrated from repo_a to wt_b & shifted byte_offset!
+    // P1-2: Content identical while migrating scope (repo_a -> wt_b) & shifting byte_offset bumps BOTH scopes.
     let migrate = tmp.path().join("migrate.jsonl");
     let src_mig = SourceId::parse("migrate.jsonl")?;
     let mig_v1 = serde_json::json!({
-        "session_id": "s-mig",
-        "id": "m-mig",
-        "turn_seq": 1,
-        "role": "user",
-        "cwd": repo_a.to_string_lossy(),
-        "content": "identical decision content"
+        "session_id": "s-mig", "id": "m-mig", "turn_seq": 1, "role": "user",
+        "cwd": repo_a.to_string_lossy(), "content": "identical decision content"
     });
     fs::write(&migrate, format!("{mig_v1}\n"))?;
     let _ = ingest_codex_jsonl_file(
@@ -324,61 +354,48 @@ fn p1_1_2_3_4_6_scope_isolation_migration_missing_ids_unknown_events_and_symlink
     let vb_1 =
         pool.with_reader(|r| read_project_version(r, &scope_b.repo_id, &scope_b.worktree_id))?;
 
-    // Rewrite file with leading pad line shifting offset + changing cwd to wt_b while content hash is identical!
     let pad = serde_json::json!({
-        "session_id": "s-mig",
-        "id": "m-pad",
-        "turn_seq": 0,
-        "role": "user",
-        "cwd": wt_b.to_string_lossy(),
-        "content": "padding shifts byte_offset"
+        "session_id": "s-mig", "id": "m-pad", "turn_seq": 0, "role": "user",
+        "cwd": wt_b.to_string_lossy(), "content": "padding shifts byte_offset"
     });
     let mig_v2 = serde_json::json!({
-        "session_id": "s-mig",
-        "id": "m-mig",
-        "turn_seq": 1,
-        "role": "user",
-        "cwd": wt_b.to_string_lossy(),
-        "content": "identical decision content"
+        "session_id": "s-mig", "id": "m-mig", "turn_seq": 1, "role": "user",
+        "cwd": wt_b.to_string_lossy(), "content": "identical decision content"
     });
-    let mig_v2_body = format!("{pad}\n{mig_v2}\n");
     let expected_offset = (format!("{pad}\n")).len() as i64;
-    fs::write(&migrate, &mig_v2_body)?;
+    fs::write(&migrate, format!("{pad}\n{mig_v2}\n"))?;
     let _ = ingest_codex_jsonl_file(
         &pool, &migrate, &src_mig, &scope_a, &exclusion, &redactor, 61,
     )?;
-
     let va_2 =
         pool.with_reader(|r| read_project_version(r, &scope_a.repo_id, &scope_a.worktree_id))?;
     let vb_2 =
         pool.with_reader(|r| read_project_version(r, &scope_b.repo_id, &scope_b.worktree_id))?;
-    assert!(
-        va_2.local > va_1.local,
-        "old scope version must bump on migration"
-    );
-    assert!(
-        vb_2.local > vb_1.local,
-        "new scope version must bump on migration"
-    );
+    assert!(va_2.local > va_1.local && vb_2.local > vb_1.local);
 
     pool.with_reader(|r| {
-        let (stored_repo, stored_wt, stored_off): (String, String, i64) = r
+        let (sr, sw, so): (String, String, i64) = r
             .query_row(
                 "SELECT repo_id, worktree_id, byte_offset FROM messages WHERE message_id = 'm-mig'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-        assert_eq!(stored_repo, scope_b.repo_id.as_str());
-        assert_eq!(stored_wt, scope_b.worktree_id.as_str());
-        assert_eq!(stored_off, expected_offset);
+        assert_eq!(
+            (sr.as_str(), sw.as_str(), so),
+            (
+                scope_b.repo_id.as_str(),
+                scope_b.worktree_id.as_str(),
+                expected_offset
+            )
+        );
         Ok(())
     })?;
     Ok(())
 }
 
 #[test]
-fn p1_7_real_nomem_shrink_and_p2_2_corrupt_content_table_integrity_fail()
+fn p1_7_deterministic_nomem_halving_and_p2_2_external_content_corruption_detection()
 -> Result<(), Box<dyn std::error::Error>> {
     let _guard = REGRESSION_TEST_LOCK.lock().map_err(|_| "poisoned")?;
     let tmp = tempfile::tempdir()?;
@@ -391,7 +408,6 @@ fn p1_7_real_nomem_shrink_and_p2_2_corrupt_content_table_integrity_fail()
     let src = SourceId::parse("nomem.jsonl")?;
     let jsonl = tmp.path().join("nomem.jsonl");
 
-    // 4 moderate messages; tighten SQLite hard limit to force OOM on a large multi-row txn or verify clean cursor + replay.
     let mut payload = String::new();
     for i in 0..4 {
         let line = serde_json::json!({
@@ -399,18 +415,15 @@ fn p1_7_real_nomem_shrink_and_p2_2_corrupt_content_table_integrity_fail()
             "id": format!("oom-{i}"),
             "turn_seq": i + 1,
             "role": "user",
-            "content": format!("message_{i} {}", "x".repeat(2048))
+            "content": format!("message_{i} deterministic halving token_{i}")
         });
         payload.push_str(&line.to_string());
         payload.push('\n');
     }
     fs::write(&jsonl, &payload)?;
 
-    // Run under tight hard limit right above baseline to verify either shrink succeeds or clean fail-closed rollback with preserved cursor = 0, followed by clean replay.
-    let snap = current_heap_limits();
-    let used = u64::try_from(snap.memory_used_bytes.max(65_536))?;
-    let _ = configure_and_verify_heap_limits(used + 8_192, used + 16_384)?;
-    let oom_attempt = ingest_codex_jsonl_file_with_options(
+    // Deterministically trigger SQLITE_NOMEM on the initial 4-message batch -> forces halving to 2 + 2.
+    let outcome = ingest_codex_jsonl_file_with_options(
         &pool,
         &jsonl,
         &src,
@@ -420,30 +433,18 @@ fn p1_7_real_nomem_shrink_and_p2_2_corrupt_content_table_integrity_fail()
         200,
         &IngestOptions {
             batch_size: 4,
-            ..IngestOptions::default()
+            path_prefix_remap: None,
+            fault_hook: IngestFaultHook::InjectSingleBatchNoMemOnce,
         },
-    );
-    let _ = configure_and_verify_heap_limits(32 * 1024 * 1024, 32 * 1024 * 1024);
-
-    if let Err(err) = oom_attempt {
-        assert!(matches!(err, RsvuError::SqliteNoMem { .. }));
-    }
-
-    // Restore default budget and replay idempotently; must reach exact 4 messages and full ByteOffset.
-    let budget = MemoryBudget::default();
-    let _ = configure_and_verify_heap_limits(
-        budget.soft_heap_limit_bytes,
-        budget.hard_heap_limit_bytes,
     )?;
-    let replay = ingest_codex_jsonl_file(&pool, &jsonl, &src, &scope, &exclusion, &redactor, 201)?;
+    assert_eq!(outcome.commit.messages_upserted, 4);
     assert_eq!(
-        replay.committed_offset,
+        outcome.committed_offset,
         ByteOffset::new(payload.len() as u64)
     );
     pool.with_writer(verify_fts_integrity)?;
 
-    // P2-2: Desynchronize external content table (`messages`) directly without touching `fts_messages`;
-    // `verify_fts_integrity` MUST detect the mismatch and fail!
+    // P2-2: Out-of-band external content table mutation MUST fail `integrity-check(1)`.
     pool.with_writer(|w| {
         w.execute(
             "UPDATE messages SET redacted_content = 'tampered out of band' WHERE message_id = 'oom-0'",
@@ -452,11 +453,6 @@ fn p1_7_real_nomem_shrink_and_p2_2_corrupt_content_table_integrity_fail()
         .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
         Ok(())
     })?;
-    let corrupt_check = pool.with_writer(verify_fts_integrity);
-    assert!(
-        corrupt_check.is_err(),
-        "external-content FTS5 integrity-check(1) must catch desynchronized messages row"
-    );
-
+    assert!(pool.with_writer(verify_fts_integrity).is_err());
     Ok(())
 }

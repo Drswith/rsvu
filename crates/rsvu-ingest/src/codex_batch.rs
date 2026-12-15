@@ -1,5 +1,7 @@
 //! Event-slice flushing and recursive halving retry under `SQLITE_NOMEM`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rsvu_core::{ByteOffset, RsvuError, SourceId};
 use rsvu_sqlite_ffi::release_reclaimable_memory;
 use rsvu_storage::{
@@ -10,7 +12,7 @@ use rsvu_storage::{
 use crate::codex_stage::EventDelta;
 
 pub(crate) const CODEX_HOST: &str = "codex";
-pub(crate) const CODEX_PARSER_VERSION: u32 = 1;
+pub(crate) const CODEX_PARSER_VERSION: u32 = 2;
 pub(crate) const RECONCILING_FINGERPRINT: &str = "__reconciling__";
 
 pub(crate) struct FlushOutcome {
@@ -18,6 +20,7 @@ pub(crate) struct FlushOutcome {
     pub needs_final_purge: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_events_with_nomem_shrink(
     pool: &StoragePool,
     source_id: &SourceId,
@@ -26,6 +29,8 @@ pub(crate) fn flush_events_with_nomem_shrink(
     now_unix: i64,
     reconcile_full_source: bool,
     intermediate_reconciling_cursor: bool,
+    eof_override: Option<(u64, &str)>,
+    inject_oom_once: Option<&AtomicBool>,
 ) -> Result<FlushOutcome, RsvuError> {
     let Some(last) = events.last() else {
         return Ok(FlushOutcome {
@@ -65,6 +70,8 @@ pub(crate) fn flush_events_with_nomem_shrink(
     let cursor = if intermediate_reconciling_cursor {
         snap.reconciling = true;
         build_cursor(file_identity, 0, RECONCILING_FINGERPRINT.to_owned(), &snap)?
+    } else if let Some((eof_off, eof_hash)) = eof_override {
+        build_cursor(file_identity, eof_off, eof_hash.to_owned(), &snap)?
     } else {
         build_cursor(
             file_identity,
@@ -74,22 +81,32 @@ pub(crate) fn flush_events_with_nomem_shrink(
         )?
     };
 
-    let res = pool.with_writer(|w| {
-        commit_source_batch(
-            w,
-            CODEX_HOST,
-            source_id,
-            &SourceBatch {
-                sessions: &sessions,
-                messages: &messages,
-                actions: &actions,
-                action_exit_updates: &action_exits,
-                new_cursor: &cursor,
-                now_unix,
-                reconcile_full_source,
-            },
-        )
-    });
+    let simulated_oom =
+        inject_oom_once.is_some_and(|flag| events.len() > 1 && flag.swap(false, Ordering::SeqCst));
+    let res = if simulated_oom {
+        Err(RsvuError::SqliteNoMem {
+            committed_items: 0,
+            remaining_items: messages.len(),
+            retries: 0,
+        })
+    } else {
+        pool.with_writer(|w| {
+            commit_source_batch(
+                w,
+                CODEX_HOST,
+                source_id,
+                &SourceBatch {
+                    sessions: &sessions,
+                    messages: &messages,
+                    actions: &actions,
+                    action_exit_updates: &action_exits,
+                    new_cursor: &cursor,
+                    now_unix,
+                    reconcile_full_source,
+                },
+            )
+        })
+    };
 
     match res {
         Ok(report) => Ok(FlushOutcome {
@@ -99,8 +116,6 @@ pub(crate) fn flush_events_with_nomem_shrink(
         Err(RsvuError::SqliteNoMem { .. }) => {
             let _ = release_reclaimable_memory(4 * 1024 * 1024);
             if events.len() > 1 {
-                // Whether incremental or single-shot reconcile, halving degrades safely to
-                // intermediate chunks; if we were reconciling, final purge publishes EOF cursor.
                 let mid = events.len() / 2;
                 let sub_intermediate = intermediate_reconciling_cursor || reconcile_full_source;
                 let left = flush_events_with_nomem_shrink(
@@ -111,6 +126,8 @@ pub(crate) fn flush_events_with_nomem_shrink(
                     now_unix,
                     false,
                     sub_intermediate,
+                    None,
+                    None,
                 )?;
                 let right = flush_events_with_nomem_shrink(
                     pool,
@@ -120,6 +137,8 @@ pub(crate) fn flush_events_with_nomem_shrink(
                     now_unix,
                     false,
                     sub_intermediate,
+                    eof_override,
+                    None,
                 )?;
                 let mut combined = left.report;
                 merge_report(&mut combined, right.report);
