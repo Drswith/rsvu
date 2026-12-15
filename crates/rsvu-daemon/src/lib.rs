@@ -7,6 +7,8 @@ pub(crate) mod conn;
 pub mod handler;
 pub(crate) mod handler_helpers;
 pub mod inflight;
+pub(crate) mod mcp_conn;
+pub(crate) mod mcp_handler;
 pub mod server;
 pub mod watcher;
 pub(crate) mod worker_pool;

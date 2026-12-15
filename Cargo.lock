@@ -555,6 +555,7 @@ dependencies = [
 name = "rsvu-ipc"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "rsvu-core",
  "rustix",
  "serde",

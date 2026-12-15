@@ -13,8 +13,8 @@ use rsvu_core::RsvuError;
 use crate::lock::AdvisoryLock;
 use crate::protocol::{
     IPC_PROTOCOL_VERSION, IpcEnvelope, IpcError, IpcErrorCode, IpcRequest, IpcResponse,
-    IpcResponseEnvelope, MAX_IPC_FRAME_BYTES, MIN_COMPAT_PROTOCOL_VERSION, read_frame_bounded,
-    write_frame_bounded,
+    IpcResponseEnvelope, MAX_IPC_FRAME_BYTES, MIN_COMPAT_PROTOCOL_VERSION, RequestContext,
+    read_frame_bounded, write_frame_bounded,
 };
 use crate::runtime_paths::RuntimePaths;
 
@@ -82,7 +82,10 @@ impl IpcClient {
             }),
             other => Err(RsvuError::Storage {
                 category: "ipc_handshake",
-                detail: format!("unexpected hello response: {other:?}"),
+                detail: format!(
+                    "unexpected hello response kind: {}",
+                    response_kind_tag(&other)
+                ),
             }),
         }
     }
@@ -132,6 +135,69 @@ impl IpcClient {
             detail: e.kind().to_string(),
         })?;
         Ok(IpcCancelSender { writer })
+    }
+
+    /// Performs `Hello` + `AttachMcpSession { ctx }` handshake on `self`, returning the raw
+    /// underlying `UnixStream` plus any trailing bytes already buffered by [`BufReader`].
+    pub fn into_mcp_stream(
+        mut self,
+        ctx: RequestContext,
+    ) -> Result<(UnixStream, Vec<u8>), RsvuError> {
+        ctx.validate()
+            .map_err(|err| RsvuError::InvalidDomainValue {
+                field: "request_context",
+                reason: err.message,
+            })?;
+        let _ = self.hello()?;
+        match self.call(IpcRequest::AttachMcpSession { ctx })? {
+            IpcResponse::McpSessionAttached { .. } => {}
+            IpcResponse::Error(IpcError {
+                code: IpcErrorCode::ProtocolMismatch,
+                message,
+            }) => {
+                return Err(RsvuError::ProtocolMismatch {
+                    client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    server_version: message,
+                });
+            }
+            IpcResponse::Error(err) => {
+                return Err(RsvuError::Storage {
+                    category: "ipc_attach_mcp",
+                    detail: err.to_string(),
+                });
+            }
+            other => {
+                return Err(RsvuError::Storage {
+                    category: "ipc_attach_mcp",
+                    detail: format!(
+                        "unexpected attach response kind: {}",
+                        response_kind_tag(&other)
+                    ),
+                });
+            }
+        }
+        let trailing = self.reader.buffer().to_vec();
+        drop(self.writer);
+        let stream = self.reader.into_inner();
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        Ok((stream, trailing))
+    }
+}
+
+fn response_kind_tag(resp: &IpcResponse) -> &'static str {
+    match resp {
+        IpcResponse::HelloAck { .. } => "hello_ack",
+        IpcResponse::Pong { .. } => "pong",
+        IpcResponse::HookPrompt { .. } => "hook_prompt",
+        IpcResponse::Search { .. } => "search",
+        IpcResponse::IngestAck { .. } => "ingest_ack",
+        IpcResponse::ForgetAck { .. } => "forget_ack",
+        IpcResponse::CancelAck => "cancel_ack",
+        IpcResponse::DrainAck => "drain_ack",
+        IpcResponse::McpProxyResult { .. } => "mcp_proxy_result",
+        IpcResponse::McpSessionAttached { .. } => "mcp_session_attached",
+        IpcResponse::Error(_) => "error",
     }
 }
 
