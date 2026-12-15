@@ -327,6 +327,10 @@ pub(crate) fn apply_parsed_event(
             });
             set_state_delta(&mut delta, state, None);
         }
+        ParsedCodexEvent::TurnContext { session_id, cwd } => {
+            let _ = apply_session_and_cwd(session_id.as_deref(), cwd.as_deref(), ctx, state)?;
+            set_state_delta(&mut delta, state, None);
+        }
         ParsedCodexEvent::Ignored => {}
     }
 

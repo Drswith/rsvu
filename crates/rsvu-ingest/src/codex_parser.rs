@@ -42,6 +42,10 @@ pub(crate) enum ParsedCodexEvent {
         exit_code: Option<i32>,
         timestamp: Option<i64>,
     },
+    TurnContext {
+        session_id: Option<String>,
+        cwd: Option<String>,
+    },
     Ignored,
 }
 
@@ -259,6 +263,41 @@ pub(crate) fn parse_codex_line(
                     })
                 }
                 _ => Ok(ParsedCodexEvent::Ignored),
+            }
+        }
+        Some("turn_context") => {
+            let val: Value =
+                serde_json::from_slice(trimmed_json).map_err(|_| RsvuError::Storage {
+                    category: "jsonl_parse",
+                    detail: format!("malformed turn_context at byte offset {line_offset}"),
+                })?;
+            let pl = val.get("payload").and_then(Value::as_object);
+            let session_id = val
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    pl.and_then(|m| m.get("session_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                });
+            let cwd = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    pl.and_then(|m| m.get("cwd"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                });
+            if session_id.is_none() && cwd.is_none() {
+                Ok(ParsedCodexEvent::Ignored)
+            } else {
+                Ok(ParsedCodexEvent::TurnContext { session_id, cwd })
             }
         }
         Some(_) => Ok(ParsedCodexEvent::Ignored),

@@ -13,7 +13,7 @@ use crate::codex_stage::EventDelta;
 use crate::codex_state::ActiveStreamState;
 
 pub(crate) const CODEX_HOST: &str = "codex";
-pub(crate) const CODEX_PARSER_VERSION: u32 = 5;
+pub(crate) const CODEX_PARSER_VERSION: u32 = 6;
 pub(crate) const RECONCILING_FINGERPRINT: &str = "__reconciling__";
 
 pub(crate) struct FlushOutcome {
@@ -41,6 +41,103 @@ pub(crate) fn flush_events_with_nomem_shrink(
         });
     };
 
+    let attempt = try_commit_event_slice(
+        pool,
+        source_id,
+        file_identity,
+        events,
+        last,
+        committed_state,
+        now_unix,
+        reconcile_full_source,
+        intermediate_reconciling_cursor,
+        eof_override,
+        inject_oom_once,
+    );
+
+    match attempt {
+        Ok((report, next_state)) => {
+            *committed_state = next_state;
+            Ok(FlushOutcome {
+                report,
+                needs_final_purge: intermediate_reconciling_cursor,
+            })
+        }
+        Err(RsvuError::SqliteNoMem { .. }) => {
+            // `try_commit_event_slice` has already returned and dropped all failed-attempt allocations.
+            let _ = release_reclaimable_memory(4 * 1024 * 1024);
+            if events.len() > 1 {
+                let mid = events.len() / 2;
+                let sub_intermediate = intermediate_reconciling_cursor || reconcile_full_source;
+                let left = flush_events_with_nomem_shrink(
+                    pool,
+                    source_id,
+                    file_identity,
+                    &events[..mid],
+                    committed_state,
+                    now_unix,
+                    false,
+                    sub_intermediate,
+                    None,
+                    None,
+                )?;
+                let right = flush_events_with_nomem_shrink(
+                    pool,
+                    source_id,
+                    file_identity,
+                    &events[mid..],
+                    committed_state,
+                    now_unix,
+                    false,
+                    sub_intermediate,
+                    eof_override,
+                    None,
+                )?;
+                let mut combined = left.report;
+                merge_report(&mut combined, right.report);
+                return Ok(FlushOutcome {
+                    report: combined,
+                    needs_final_purge: sub_intermediate,
+                });
+            }
+
+            let (report, next_state) = try_commit_event_slice(
+                pool,
+                source_id,
+                file_identity,
+                events,
+                last,
+                committed_state,
+                now_unix,
+                reconcile_full_source,
+                intermediate_reconciling_cursor,
+                eof_override,
+                None,
+            )?;
+            *committed_state = next_state;
+            Ok(FlushOutcome {
+                report,
+                needs_final_purge: intermediate_reconciling_cursor,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_commit_event_slice(
+    pool: &StoragePool,
+    source_id: &SourceId,
+    file_identity: &str,
+    events: &[EventDelta],
+    last: &EventDelta,
+    committed_state: &ActiveStreamState,
+    now_unix: i64,
+    reconcile_full_source: bool,
+    intermediate_reconciling_cursor: bool,
+    eof_override: Option<(u64, &str)>,
+    inject_oom_once: Option<&AtomicBool>,
+) -> Result<(IngestCommitReport, ActiveStreamState), RsvuError> {
     let mut sessions = Vec::new();
     let mut messages = Vec::new();
     let mut actions = Vec::new();
@@ -85,103 +182,35 @@ pub(crate) fn flush_events_with_nomem_shrink(
             &snap,
         )?
     };
+    drop(snap);
 
     let simulated_oom =
         inject_oom_once.is_some_and(|flag| events.len() > 1 && flag.swap(false, Ordering::SeqCst));
-    let res = if simulated_oom {
-        Err(RsvuError::SqliteNoMem {
+    if simulated_oom {
+        return Err(RsvuError::SqliteNoMem {
             committed_items: 0,
             remaining_items: messages.len(),
             retries: 0,
-        })
-    } else {
-        pool.with_writer(|w| {
-            commit_source_batch(
-                w,
-                CODEX_HOST,
-                source_id,
-                &SourceBatch {
-                    sessions: &sessions,
-                    messages: &messages,
-                    actions: &actions,
-                    action_exit_updates: &action_exits,
-                    new_cursor: &cursor,
-                    now_unix,
-                    reconcile_full_source,
-                },
-            )
-        })
-    };
-
-    match res {
-        Ok(report) => {
-            *committed_state = candidate_state;
-            Ok(FlushOutcome {
-                report,
-                needs_final_purge: intermediate_reconciling_cursor,
-            })
-        }
-        Err(RsvuError::SqliteNoMem { .. }) => {
-            let _ = release_reclaimable_memory(4 * 1024 * 1024);
-            if events.len() > 1 {
-                let mid = events.len() / 2;
-                let sub_intermediate = intermediate_reconciling_cursor || reconcile_full_source;
-                let left = flush_events_with_nomem_shrink(
-                    pool,
-                    source_id,
-                    file_identity,
-                    &events[..mid],
-                    committed_state,
-                    now_unix,
-                    false,
-                    sub_intermediate,
-                    None,
-                    None,
-                )?;
-                let right = flush_events_with_nomem_shrink(
-                    pool,
-                    source_id,
-                    file_identity,
-                    &events[mid..],
-                    committed_state,
-                    now_unix,
-                    false,
-                    sub_intermediate,
-                    eof_override,
-                    None,
-                )?;
-                let mut combined = left.report;
-                merge_report(&mut combined, right.report);
-                return Ok(FlushOutcome {
-                    report: combined,
-                    needs_final_purge: sub_intermediate,
-                });
-            }
-
-            let report = pool.with_writer(|w| {
-                commit_source_batch(
-                    w,
-                    CODEX_HOST,
-                    source_id,
-                    &SourceBatch {
-                        sessions: &sessions,
-                        messages: &messages,
-                        actions: &actions,
-                        action_exit_updates: &action_exits,
-                        new_cursor: &cursor,
-                        now_unix,
-                        reconcile_full_source,
-                    },
-                )
-            })?;
-            *committed_state = candidate_state;
-            Ok(FlushOutcome {
-                report,
-                needs_final_purge: intermediate_reconciling_cursor,
-            })
-        }
-        Err(err) => Err(err),
+        });
     }
+
+    let report = pool.with_writer(|w| {
+        commit_source_batch(
+            w,
+            CODEX_HOST,
+            source_id,
+            &SourceBatch {
+                sessions: &sessions,
+                messages: &messages,
+                actions: &actions,
+                action_exit_updates: &action_exits,
+                new_cursor: &cursor,
+                now_unix,
+                reconcile_full_source,
+            },
+        )
+    })?;
+    Ok((report, candidate_state))
 }
 
 pub(crate) fn build_cursor(

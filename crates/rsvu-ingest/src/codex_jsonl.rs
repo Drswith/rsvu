@@ -190,7 +190,7 @@ pub fn ingest_codex_jsonl_file_with_options(
             && prev.file_identity == file_identity
             && prev.parser_version == CODEX_PARSER_VERSION
             && file_len >= prev.byte_offset.as_u64()
-            && let Ok(active_state) = restore_active_state(persisted)
+            && let Ok(active_state) = restore_active_state(persisted, default_scope)
         {
             let prev_pos = prev.byte_offset.as_u64();
             let (prefix_hash, hasher_at_cursor) = hash_prefix(&mut file, prev_pos)?;

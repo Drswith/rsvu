@@ -241,6 +241,7 @@ pub(crate) fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState
 
 pub(crate) fn restore_active_state(
     p: PersistedIngestState,
+    default_scope: &ResolvedScope,
 ) -> Result<ActiveStreamState, RsvuError> {
     let workdir = validate_optional_abs_path(p.active_workdir, "persisted active_workdir")?;
     for entry in &p.excluded_call_ids {
@@ -303,13 +304,15 @@ pub(crate) fn restore_active_state(
         }
         None => {
             if !(active_sid.as_str() == "codex-default"
+                && active_scope == *default_scope
                 && p.active_turn_seq == 0
                 && !p.active_excluded
                 && workdir.is_none())
             {
                 return Err(RsvuError::Storage {
                     category: "invalid_cursor",
-                    detail: "active session missing from sessions map".to_owned(),
+                    detail: "active session missing from sessions map or default scope mismatch"
+                        .to_owned(),
                 });
             }
         }
