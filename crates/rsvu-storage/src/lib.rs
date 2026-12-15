@@ -18,8 +18,8 @@ pub use ingest_store::{
     verify_fts_integrity,
 };
 pub use ingest_types::{
-    ActionExitUpdate, IngestCommitReport, PersistedIngestState, SourceBatch, SourceCursor,
-    SourceResumeState, StagedAction, StagedMessage, StagedSession,
+    ActionExitUpdate, IngestCommitReport, PersistedIngestState, PersistedSessionState, SourceBatch,
+    SourceCursor, SourceResumeState, StagedAction, StagedMessage, StagedSession,
 };
 pub use nomem::{BatchCommitStats, commit_chunks_with_nomem_retry, is_sqlite_nomem};
 pub use pool::StoragePool;

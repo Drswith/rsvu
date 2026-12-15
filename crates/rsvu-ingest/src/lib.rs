@@ -5,6 +5,7 @@ pub(crate) mod codex_batch;
 pub mod codex_jsonl;
 pub(crate) mod codex_parser;
 pub(crate) mod codex_stage;
+pub(crate) mod codex_state;
 pub mod exclusion;
 pub mod fts_bench;
 pub mod fts_bench_frozen;

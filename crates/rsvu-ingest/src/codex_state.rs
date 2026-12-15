@@ -1,0 +1,281 @@
+//! Validated stream state management, per-session context persistence, and excluded call tracking.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use rsvu_core::{RepoId, ResolvedScope, RsvuError, SessionId, WorktreeId};
+use rsvu_storage::{PersistedIngestState, PersistedSessionState};
+
+use crate::codex_batch::CODEX_PARSER_VERSION;
+use crate::codex_parser::InlineAction;
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionContext {
+    pub scope: ResolvedScope,
+    pub workdir: Option<PathBuf>,
+    pub turn_seq: u32,
+    pub excluded: bool,
+}
+
+impl SessionContext {
+    fn to_persisted(&self) -> PersistedSessionState {
+        PersistedSessionState {
+            repo_id: self.scope.repo_id.as_str().to_owned(),
+            worktree_id: self.scope.worktree_id.as_str().to_owned(),
+            subpath: self.scope.subpath.clone(),
+            is_git: self.scope.is_git,
+            workdir: self
+                .workdir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            turn_seq: self.turn_seq,
+            excluded: self.excluded,
+        }
+    }
+}
+
+pub(crate) struct ActiveStreamState {
+    pub session_id: SessionId,
+    pub scope: ResolvedScope,
+    pub workdir: Option<PathBuf>,
+    pub turn_seq: u32,
+    pub excluded: bool,
+    pub sessions: BTreeMap<String, SessionContext>,
+    pub excluded_call_ids: Vec<String>,
+}
+
+impl ActiveStreamState {
+    pub fn fresh(default_scope: &ResolvedScope) -> Result<Self, RsvuError> {
+        Ok(Self {
+            session_id: SessionId::parse("codex-default")?,
+            scope: default_scope.clone(),
+            workdir: None,
+            turn_seq: 0,
+            excluded: false,
+            sessions: BTreeMap::new(),
+            excluded_call_ids: Vec::new(),
+        })
+    }
+
+    pub fn save_active_session(&mut self) {
+        if self.is_untouched_default() && !self.sessions.contains_key(self.session_id.as_str()) {
+            return;
+        }
+        self.sessions.insert(
+            self.session_id.as_str().to_owned(),
+            SessionContext {
+                scope: self.scope.clone(),
+                workdir: self.workdir.clone(),
+                turn_seq: self.turn_seq,
+                excluded: self.excluded,
+            },
+        );
+    }
+
+    pub fn switch_to_session(
+        &mut self,
+        next_sid: SessionId,
+        default_scope: &ResolvedScope,
+    ) -> (bool, bool) {
+        if next_sid == self.session_id {
+            return (false, true);
+        }
+        self.save_active_session();
+        if let Some(existing) = self.sessions.get(next_sid.as_str()).cloned() {
+            self.session_id = next_sid;
+            self.scope = existing.scope;
+            self.workdir = existing.workdir;
+            self.turn_seq = existing.turn_seq;
+            self.excluded = existing.excluded;
+            (true, true)
+        } else {
+            self.session_id = next_sid;
+            self.scope = default_scope.clone();
+            self.workdir = None;
+            self.turn_seq = 0;
+            self.excluded = false;
+            (true, false)
+        }
+    }
+
+    pub fn snapshot(&self, reconciling: bool) -> PersistedIngestState {
+        let mut sessions = BTreeMap::new();
+        for (sid, ctx) in &self.sessions {
+            sessions.insert(sid.clone(), ctx.to_persisted());
+        }
+        if !self.is_untouched_default() || sessions.contains_key(self.session_id.as_str()) {
+            sessions.insert(
+                self.session_id.as_str().to_owned(),
+                SessionContext {
+                    scope: self.scope.clone(),
+                    workdir: self.workdir.clone(),
+                    turn_seq: self.turn_seq,
+                    excluded: self.excluded,
+                }
+                .to_persisted(),
+            );
+        }
+
+        PersistedIngestState {
+            state_schema: CODEX_PARSER_VERSION,
+            active_session_id: self.session_id.as_str().to_owned(),
+            active_repo_id: self.scope.repo_id.as_str().to_owned(),
+            active_worktree_id: self.scope.worktree_id.as_str().to_owned(),
+            active_subpath: self.scope.subpath.clone(),
+            active_is_git: self.scope.is_git,
+            active_workdir: self
+                .workdir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            active_turn_seq: self.turn_seq,
+            active_excluded: self.excluded,
+            sessions,
+            excluded_call_ids: self.excluded_call_ids.clone(),
+            reconciling,
+        }
+    }
+
+    fn is_untouched_default(&self) -> bool {
+        self.session_id.as_str() == "codex-default"
+            && self.turn_seq == 0
+            && !self.excluded
+            && self.workdir.is_none()
+    }
+}
+
+pub(crate) fn scoped_call_key(session_id: &SessionId, call_id: &str) -> String {
+    format!("{}\x1f{call_id}", session_id.as_str())
+}
+
+pub(crate) fn record_excluded_call_id(state: &mut ActiveStreamState, call_id: &str) {
+    if call_id.trim().is_empty() {
+        return;
+    }
+    let key = scoped_call_key(&state.session_id, call_id);
+    if !state
+        .excluded_call_ids
+        .iter()
+        .any(|existing| existing == &key)
+    {
+        state.excluded_call_ids.push(key);
+    }
+}
+
+pub(crate) fn is_excluded_call_id(state: &ActiveStreamState, call_id: &str) -> bool {
+    if call_id.trim().is_empty() {
+        return false;
+    }
+    let key = scoped_call_key(&state.session_id, call_id);
+    state
+        .excluded_call_ids
+        .iter()
+        .any(|existing| existing == &key)
+}
+
+pub(crate) fn record_excluded_inline_action(
+    state: &mut ActiveStreamState,
+    inline_action: Option<&InlineAction>,
+) {
+    if let Some(id) = inline_action.and_then(|a| a.id.as_deref()) {
+        record_excluded_call_id(state, id);
+    }
+}
+
+pub(crate) fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    if !obj.contains_key("active_workdir")
+        || !obj.contains_key("excluded_call_ids")
+        || !obj.contains_key("sessions")
+    {
+        return None;
+    }
+    let sessions_obj = obj.get("sessions")?.as_object()?;
+    for session_val in sessions_obj.values() {
+        let sess_obj = session_val.as_object()?;
+        if !sess_obj.contains_key("workdir") {
+            return None;
+        }
+    }
+    let state: PersistedIngestState = serde_json::from_value(val).ok()?;
+    if state.state_schema != CODEX_PARSER_VERSION {
+        return None;
+    }
+    Some(state)
+}
+
+pub(crate) fn restore_active_state(
+    p: PersistedIngestState,
+) -> Result<ActiveStreamState, RsvuError> {
+    let workdir = validate_optional_abs_path(p.active_workdir, "persisted active_workdir")?;
+    for entry in &p.excluded_call_ids {
+        let Some((sid, cid)) = entry.split_once('\x1f') else {
+            return Err(RsvuError::Storage {
+                category: "invalid_cursor",
+                detail: "malformed excluded_call_ids entry".to_owned(),
+            });
+        };
+        let _ = SessionId::parse(sid)?;
+        if cid.trim().is_empty() {
+            return Err(RsvuError::Storage {
+                category: "invalid_cursor",
+                detail: "empty call_id in excluded_call_ids".to_owned(),
+            });
+        }
+    }
+
+    let mut sessions = BTreeMap::new();
+    for (sid_str, ps) in p.sessions {
+        let sid = SessionId::parse(&sid_str)?;
+        let scope = ResolvedScope {
+            repo_id: RepoId::parse(&ps.repo_id)?,
+            worktree_id: WorktreeId::parse(&ps.worktree_id)?,
+            subpath: ps.subpath,
+            is_git: ps.is_git,
+        };
+        let sess_workdir = validate_optional_abs_path(ps.workdir, "persisted session workdir")?;
+        sessions.insert(
+            sid.as_str().to_owned(),
+            SessionContext {
+                scope,
+                workdir: sess_workdir,
+                turn_seq: ps.turn_seq,
+                excluded: ps.excluded,
+            },
+        );
+    }
+
+    Ok(ActiveStreamState {
+        session_id: SessionId::parse(&p.active_session_id)?,
+        scope: ResolvedScope {
+            repo_id: RepoId::parse(&p.active_repo_id)?,
+            worktree_id: WorktreeId::parse(&p.active_worktree_id)?,
+            subpath: p.active_subpath,
+            is_git: p.active_is_git,
+        },
+        workdir,
+        turn_seq: p.active_turn_seq,
+        excluded: p.active_excluded,
+        sessions,
+        excluded_call_ids: p.excluded_call_ids,
+    })
+}
+
+fn validate_optional_abs_path(
+    opt: Option<String>,
+    label: &str,
+) -> Result<Option<PathBuf>, RsvuError> {
+    match opt {
+        Some(raw) => {
+            let path = PathBuf::from(&raw);
+            if raw.trim().is_empty() || !Path::new(&raw).is_absolute() {
+                return Err(RsvuError::Storage {
+                    category: "invalid_cursor",
+                    detail: format!("{label} must be absolute"),
+                });
+            }
+            Ok(Some(path))
+        }
+        None => Ok(None),
+    }
+}

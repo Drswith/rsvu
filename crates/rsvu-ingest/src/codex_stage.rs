@@ -13,37 +13,10 @@ use crate::codex_parser::{
     ParsedCodexEvent, build_compact_summary, extract_action_details, hash_message_fields,
     remap_cwd_path,
 };
+use crate::codex_state::{
+    ActiveStreamState, is_excluded_call_id, record_excluded_call_id, record_excluded_inline_action,
+};
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
-
-pub(crate) struct ActiveStreamState {
-    pub session_id: SessionId,
-    pub scope: ResolvedScope,
-    pub workdir: Option<PathBuf>,
-    pub turn_seq: u32,
-    pub excluded: bool,
-    pub excluded_call_ids: Vec<String>,
-}
-
-impl ActiveStreamState {
-    pub fn snapshot(&self, reconciling: bool) -> PersistedIngestState {
-        PersistedIngestState {
-            state_schema: crate::codex_batch::CODEX_PARSER_VERSION,
-            active_session_id: self.session_id.as_str().to_owned(),
-            active_repo_id: self.scope.repo_id.as_str().to_owned(),
-            active_worktree_id: self.scope.worktree_id.as_str().to_owned(),
-            active_subpath: self.scope.subpath.clone(),
-            active_is_git: self.scope.is_git,
-            active_workdir: self
-                .workdir
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            active_turn_seq: self.turn_seq,
-            active_excluded: self.excluded,
-            excluded_call_ids: self.excluded_call_ids.clone(),
-            reconciling,
-        }
-    }
-}
 
 pub(crate) struct EventDelta {
     pub session: Option<StagedSession>,
@@ -89,11 +62,12 @@ pub(crate) fn apply_parsed_event(
             cwd,
             timestamp,
         } => {
-            state.session_id = SessionId::parse(&session_id)?;
-            state.scope = ctx.default_scope.clone();
-            state.workdir = None;
-            state.turn_seq = 0;
-            state.excluded = false;
+            let new_sid = SessionId::parse(&session_id)?;
+            let (_switched, was_known) = state.switch_to_session(new_sid, ctx.default_scope);
+            if was_known && state.excluded {
+                delta.state_after = state.snapshot(false);
+                return Ok(delta);
+            }
 
             match cwd.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(raw_cwd) => {
@@ -106,6 +80,7 @@ pub(crate) fn apply_parsed_event(
                     {
                         state.excluded = true;
                         state.workdir = None;
+                        state.save_active_session();
                         delta.state_after = state.snapshot(false);
                         return Ok(delta);
                     }
@@ -118,17 +93,21 @@ pub(crate) fn apply_parsed_event(
                         Err(_) => {
                             state.excluded = true;
                             state.workdir = None;
+                            state.save_active_session();
                             delta.state_after = state.snapshot(false);
                             return Ok(delta);
                         }
                     }
                 }
                 None => {
-                    state.scope = ctx.default_scope.clone();
-                    state.workdir = None;
-                    state.excluded = false;
+                    if !was_known {
+                        state.scope = ctx.default_scope.clone();
+                        state.workdir = None;
+                        state.excluded = false;
+                    }
                 }
             }
+            state.save_active_session();
 
             delta.session = Some(StagedSession {
                 session_id: state.session_id.clone(),
@@ -363,24 +342,13 @@ fn apply_session_and_cwd(
     ctx: &StageContext<'_>,
     state: &mut ActiveStreamState,
 ) -> Result<Option<EventScopeGuard>, RsvuError> {
-    let switched_session = match session_id {
-        Some(s) => {
-            let parsed_sid = SessionId::parse(s)?;
-            let diff = parsed_sid != state.session_id;
-            if diff {
-                state.session_id = parsed_sid;
-                state.scope = ctx.default_scope.clone();
-                state.turn_seq = 0;
-                state.workdir = None;
-                state.excluded = false;
-            }
-            diff
-        }
-        None => false,
+    let (switched_session, was_known) = match session_id {
+        Some(s) => state.switch_to_session(SessionId::parse(s)?, ctx.default_scope),
+        None => (false, true),
     };
 
-    // Never allow an already-excluded session to bypass exclusion via inline `cwd`.
-    if !switched_session && state.excluded {
+    // Protect both active excluded sessions and re-entered excluded sessions regardless of inline `cwd`.
+    if state.excluded {
         return Ok(None);
     }
 
@@ -393,75 +361,38 @@ fn apply_session_and_cwd(
                     ExclusionDecision::Excluded { .. }
                 )
             {
-                if switched_session {
+                if switched_session && !was_known {
                     state.excluded = true;
                     state.workdir = None;
+                    state.save_active_session();
                 }
                 return Ok(None);
             }
             let Ok(resolved) = resolve_scope(&mapped) else {
-                if switched_session {
+                if switched_session && !was_known {
                     state.excluded = true;
                     state.workdir = None;
+                    state.save_active_session();
                 }
                 return Ok(None);
             };
             state.excluded = false;
             state.scope = resolved.clone();
             state.workdir = Some(mapped.clone());
+            state.save_active_session();
             Ok(Some(EventScopeGuard {
                 scope: resolved,
                 workdir: Some(mapped),
             }))
         }
         None => {
-            if switched_session {
-                state.excluded = false;
-            }
+            state.save_active_session();
             Ok(Some(EventScopeGuard {
                 scope: state.scope.clone(),
                 workdir: state.workdir.clone(),
             }))
         }
     }
-}
-
-fn record_excluded_inline_action(
-    state: &mut ActiveStreamState,
-    inline_action: Option<&crate::codex_parser::InlineAction>,
-) {
-    if let Some(id) = inline_action.and_then(|a| a.id.as_deref()) {
-        record_excluded_call_id(state, id);
-    }
-}
-
-fn scoped_call_key(session_id: &SessionId, call_id: &str) -> String {
-    format!("{}\x1f{call_id}", session_id.as_str())
-}
-
-fn record_excluded_call_id(state: &mut ActiveStreamState, call_id: &str) {
-    if call_id.trim().is_empty() {
-        return;
-    }
-    let key = scoped_call_key(&state.session_id, call_id);
-    if !state
-        .excluded_call_ids
-        .iter()
-        .any(|existing| existing == &key)
-    {
-        state.excluded_call_ids.push(key);
-    }
-}
-
-fn is_excluded_call_id(state: &ActiveStreamState, call_id: &str) -> bool {
-    if call_id.trim().is_empty() {
-        return false;
-    }
-    let key = scoped_call_key(&state.session_id, call_id);
-    state
-        .excluded_call_ids
-        .iter()
-        .any(|existing| existing == &key)
 }
 
 fn is_action_excluded(

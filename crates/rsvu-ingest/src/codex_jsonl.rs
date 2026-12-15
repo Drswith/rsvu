@@ -7,10 +7,10 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use rsvu_core::{ByteOffset, RepoId, ResolvedScope, RsvuError, SessionId, SourceId, WorktreeId};
+use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, SourceId};
 use rsvu_storage::{
-    IngestCommitReport, PersistedIngestState, SourceBatch, StoragePool, commit_source_batch,
-    load_source_cursor, purge_source_rows_except,
+    IngestCommitReport, SourceBatch, StoragePool, commit_source_batch, load_source_cursor,
+    purge_source_rows_except,
 };
 
 use crate::codex_batch::{
@@ -19,7 +19,8 @@ use crate::codex_batch::{
     trim_ascii_line,
 };
 use crate::codex_parser::{hex_digest, parse_codex_line};
-use crate::codex_stage::{ActiveStreamState, EventDelta, StageContext, apply_parsed_event};
+use crate::codex_stage::{EventDelta, StageContext, apply_parsed_event};
+use crate::codex_state::{ActiveStreamState, parse_validated_snapshot, restore_active_state};
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
 /// Current Codex JSONL parser schema version; bumping triggers automatic full reconciliation.
@@ -181,8 +182,7 @@ pub fn ingest_codex_jsonl_file_with_options(
     };
 
     if let Some(prev) = &prev_cursor {
-        let persisted_opt: Option<PersistedIngestState> =
-            prev.db_cursor.as_deref().and_then(parse_validated_snapshot);
+        let persisted_opt = prev.db_cursor.as_deref().and_then(parse_validated_snapshot);
         // Validate snapshot structure AND domain Newtypes before accepting EOF fast-return or incremental continuation.
         if let Some(persisted) = persisted_opt
             && !persisted.reconciling
@@ -220,14 +220,7 @@ pub fn ingest_codex_jsonl_file_with_options(
         }
     }
 
-    let fresh_state = ActiveStreamState {
-        session_id: SessionId::parse("codex-default")?,
-        scope: default_scope.clone(),
-        workdir: None,
-        turn_seq: 0,
-        excluded: false,
-        excluded_call_ids: Vec::new(),
-    };
+    let fresh_state = ActiveStreamState::fresh(default_scope)?;
     ingest_from_offset(
         pool,
         &mut file,
@@ -240,62 +233,6 @@ pub fn ingest_codex_jsonl_file_with_options(
         opts,
         prev_cursor.is_some(),
     )
-}
-
-fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let obj = val.as_object()?;
-    if !obj.contains_key("active_workdir") || !obj.contains_key("excluded_call_ids") {
-        return None;
-    }
-    let state: PersistedIngestState = serde_json::from_value(val).ok()?;
-    if state.state_schema != CODEX_PARSER_VERSION {
-        return None;
-    }
-    Some(state)
-}
-
-fn restore_active_state(p: PersistedIngestState) -> Result<ActiveStreamState, RsvuError> {
-    let workdir = match p.active_workdir {
-        Some(raw) => {
-            let path = PathBuf::from(&raw);
-            if raw.trim().is_empty() || !path.is_absolute() {
-                return Err(RsvuError::Storage {
-                    category: "invalid_cursor",
-                    detail: "persisted active_workdir must be absolute".to_owned(),
-                });
-            }
-            Some(path)
-        }
-        None => None,
-    };
-    for entry in &p.excluded_call_ids {
-        let Some((sid, cid)) = entry.split_once('\x1f') else {
-            return Err(RsvuError::Storage {
-                category: "invalid_cursor",
-                detail: "malformed excluded_call_ids entry".to_owned(),
-            });
-        };
-        if sid.trim().is_empty() || cid.trim().is_empty() {
-            return Err(RsvuError::Storage {
-                category: "invalid_cursor",
-                detail: "empty session or call_id in excluded_call_ids".to_owned(),
-            });
-        }
-    }
-    Ok(ActiveStreamState {
-        session_id: SessionId::parse(&p.active_session_id)?,
-        scope: ResolvedScope {
-            repo_id: RepoId::parse(&p.active_repo_id)?,
-            worktree_id: WorktreeId::parse(&p.active_worktree_id)?,
-            subpath: p.active_subpath,
-            is_git: p.active_is_git,
-        },
-        workdir,
-        turn_seq: p.active_turn_seq,
-        excluded: p.active_excluded,
-        excluded_call_ids: p.excluded_call_ids,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

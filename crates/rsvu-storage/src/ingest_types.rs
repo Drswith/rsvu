@@ -1,5 +1,7 @@
 //! Strongly typed staging records, resume state, and commit audit types for incremental ingest.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use rsvu_core::{ByteOffset, MessageId, RepoId, SessionId, TurnSeq, WorktreeId};
@@ -90,6 +92,25 @@ pub struct ActionExitUpdate {
     pub exit_code: i32,
 }
 
+/// Established per-session scope, working directory, turn counter, and exclusion state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSessionState {
+    /// Repository identity (`RepoId`) established for this session.
+    pub repo_id: String,
+    /// Worktree identity (`WorktreeId`) established for this session.
+    pub worktree_id: String,
+    /// Optional Monorepo subpath of this session's scope.
+    pub subpath: Option<String>,
+    /// Whether this session's directory was a Git worktree.
+    pub is_git: bool,
+    /// Optional absolute working directory path for relative action exclusion.
+    pub workdir: Option<String>,
+    /// Highest `turn_seq` observed for this session.
+    pub turn_seq: u32,
+    /// True when this session has been excluded by privacy/unresolvable-cwd rules.
+    pub excluded: bool,
+}
+
 /// Exact parser stream state atomically persisted alongside `source_progress.byte_offset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedIngestState {
@@ -111,6 +132,8 @@ pub struct PersistedIngestState {
     pub active_turn_seq: u32,
     /// True when the active session/cwd is excluded by privacy rules so subsequent records skip safely.
     pub active_excluded: bool,
+    /// Established per-session contexts keyed by `session_id` for interleaved re-entry.
+    pub sessions: BTreeMap<String, PersistedSessionState>,
     /// Scoped `<session_id>\x1f<call_id>` keys for excluded calls whose outputs must be suppressed.
     pub excluded_call_ids: Vec<String>,
     /// True while a multi-batch full reconciliation is still awaiting final stale-row purge.
