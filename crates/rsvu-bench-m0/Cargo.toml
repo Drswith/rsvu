@@ -1,0 +1,17 @@
+[package]
+name = "rsvu-bench-m0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "M0 baseline benchmarks for rsvu (DRS-195): AC+RegexSet redaction equivalence & long-session sliding-window calibration."
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick = "1.1"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
