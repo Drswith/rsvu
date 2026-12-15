@@ -14,7 +14,7 @@ use rsvu_storage::{SelfCheckReport, open_readonly_query_connection};
 use crate::nomem_probe::verify_real_c_allocator_nomem_rollback;
 use crate::query_cmds::{
     has_flag, open_default_pool, parse_path_flag, parse_str_flag, parse_usize_flag,
-    run_ingest_codex, run_query_project, run_search, write_json_stdout,
+    run_forget_session, run_ingest_codex, run_query_project, run_search, write_json_stdout,
 };
 
 #[derive(Debug, Serialize)]
@@ -199,6 +199,7 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
         "ingest-codex" => run_ingest_codex(&db_path, flags),
         "query-project" => run_query_project(&db_path, flags),
         "search" => run_search(&db_path, flags),
+        "forget-session" => run_forget_session(&db_path, flags),
         other => Err(RsvuError::InvalidDomainValue {
             field: "subcommand",
             reason: format!("unknown subcommand '{other}'"),

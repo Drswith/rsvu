@@ -73,7 +73,83 @@ pub struct ScopedSearchResponse {
     pub elapsed_us: u64,
 }
 
+/// Returns the SQL used by [`search_project_with_conn`] for scoped FTS5 fallback queries.
+#[must_use]
+pub const fn scoped_fts_search_sql() -> &'static str {
+    SCOPED_FTS_SEARCH_SQL
+}
+
+const SCOPED_FTS_SEARCH_SQL: &str =
+    "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
+        m.created_at, m.redacted_content, bm25(fts_messages) AS bm
+ FROM fts_messages f
+ JOIN messages m ON m.id = f.rowid
+ WHERE fts_messages MATCH ?1
+   AND m.repo_id = ?2
+   AND m.worktree_id = ?3
+   AND NOT EXISTS (
+       SELECT 1
+       FROM decision_evidence de2
+       JOIN decisions d2 ON d2.decision_id = de2.decision_id
+       WHERE de2.host = m.host
+         AND de2.source_id = m.source_id
+         AND de2.session_id = m.session_id
+         AND de2.message_id = m.message_id
+         AND d2.status != 'active'
+   )
+ ORDER BY bm ASC
+ LIMIT 64";
+
 /// Executes a read-only project-scoped search over active decisions and `fts_messages`.
+///
+/// # Examples
+///
+/// ```
+/// use rsvu_core::{SessionId, resolve_scope};
+/// use rsvu_experience::{ScopedSearchRequest, search_project_with_conn};
+/// use rsvu_ingest::fts5_code_zh_callback;
+/// use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let tmp = tempfile::tempdir()?;
+/// let repo = tmp.path().join("repo");
+/// std::fs::create_dir_all(&repo)?;
+/// let _ = resolve_scope(&repo)?;
+///
+/// let db_path = tmp.path().join("search.db");
+/// let _pool = StoragePool::open_with_tokenizer(
+///     &db_path,
+///     MemoryBudget::default(),
+///     TokenizerKind::RsvuCodeZhV1,
+///     Some(CustomTokenizer {
+///         name: "rsvu_code_zh",
+///         callback: fts5_code_zh_callback,
+///     }),
+/// )?;
+/// let ro = rsvu_storage::open_readonly_query_connection_with_tokenizer(
+///     &db_path,
+///     4096,
+///     1000,
+///     Some(CustomTokenizer {
+///         name: "rsvu_code_zh",
+///         callback: fts5_code_zh_callback,
+///     }),
+/// )?;
+/// let res = search_project_with_conn(
+///     &ro,
+///     &ScopedSearchRequest {
+///         cwd: repo,
+///         host: "codex".to_owned(),
+///         session_id: SessionId::parse("doc-s1")?,
+///         query: "qualification".to_owned(),
+///         limit: 5,
+///         include_global_rules: false,
+///     },
+/// )?;
+/// assert!(res.hits.is_empty());
+/// # Ok(())
+/// # }
+/// ```
 pub fn search_project_with_conn(
     conn: &Connection,
     req: &ScopedSearchRequest,
@@ -126,42 +202,7 @@ pub fn search_project_with_conn(
 
     if let Some(fts_expr) = build_fts_or_query(&req.query) {
         let mut st = conn
-            .prepare(
-                "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-                        m.created_at, m.redacted_content, bm25(fts_messages) AS bm
-                 FROM fts_messages f
-                 JOIN messages m ON m.id = f.rowid
-                 WHERE fts_messages MATCH ?1
-                   AND m.repo_id = ?2
-                   AND (
-                       m.worktree_id = ?3
-                       OR EXISTS (
-                           SELECT 1
-                           FROM decision_evidence de
-                           JOIN decisions d ON d.decision_id = de.decision_id
-                           WHERE de.host = m.host
-                             AND de.source_id = m.source_id
-                             AND de.session_id = m.session_id
-                             AND de.message_id = m.message_id
-                             AND d.repo_id = ?2
-                             AND d.scope_kind = 'repo'
-                             AND d.confirmation_state = 'confirmed'
-                             AND d.status = 'active'
-                       )
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM decision_evidence de2
-                       JOIN decisions d2 ON d2.decision_id = de2.decision_id
-                       WHERE de2.host = m.host
-                         AND de2.source_id = m.source_id
-                         AND de2.session_id = m.session_id
-                         AND de2.message_id = m.message_id
-                         AND d2.status != 'active'
-                   )
-                 ORDER BY bm ASC
-                 LIMIT 64",
-            )
+            .prepare(SCOPED_FTS_SEARCH_SQL)
             .map_err(|e| RsvuError::Storage {
                 category: "search_fts_prep",
                 detail: e.to_string(),

@@ -10,6 +10,7 @@ use rsvu_core::{RsvuError, SessionId, SourceId, TurnSeq, resolve_scope};
 use rsvu_experience::{
     IngestExtractMode, ProjectExperienceEngine, ProjectQueryRequest, QueryMode,
     ScopedSearchRequest, WindowBudget, ingest_codex_file_and_extract, search_project_with_conn,
+    tighten_privacy_forget_session,
 };
 use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor, fts5_code_zh_callback};
 use rsvu_storage::{
@@ -176,6 +177,41 @@ pub(crate) fn run_search(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuE
         },
     )?;
     write_json_stdout(&resp)
+}
+
+#[derive(Serialize)]
+struct ForgetSessionOutput {
+    purged_messages: usize,
+}
+
+pub(crate) fn run_forget_session(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
+    if !db_path.is_file() {
+        return Err(RsvuError::Storage {
+            category: "db_missing",
+            detail: format!("database does not exist at {}", db_path.display()),
+        });
+    }
+    let host = parse_str_flag(flags, "--host")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| RsvuError::InvalidDomainValue {
+            field: "--host",
+            reason: "missing required --host <HOST> argument".to_owned(),
+        })?;
+    let source_raw =
+        parse_str_flag(flags, "--source-id").ok_or_else(|| RsvuError::InvalidDomainValue {
+            field: "--source-id",
+            reason: "missing required --source-id <ID> argument".to_owned(),
+        })?;
+    let source_id = SourceId::parse(&source_raw)?;
+    let sess_raw =
+        parse_str_flag(flags, "--session").ok_or_else(|| RsvuError::InvalidDomainValue {
+            field: "--session",
+            reason: "missing required --session <ID> argument".to_owned(),
+        })?;
+    let session_id = SessionId::parse(&sess_raw)?;
+    let pool = open_default_pool(db_path)?;
+    let purged_messages = tighten_privacy_forget_session(&pool, &host, &source_id, &session_id)?;
+    write_json_stdout(&ForgetSessionOutput { purged_messages })
 }
 
 fn parse_query_identity(

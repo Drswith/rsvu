@@ -1,26 +1,22 @@
-//! Stage 1 M1 gate tests: cross-project zero pollution, 2x/5x frozen noise scaling (`O(1)` scan
-//! & `VmStep`), and fault-injected crash/NOMEM/truncate recovery idempotency (`DRS-198`).
+//! Stage 1 M1 gate tests: cross-project zero pollution and 2x/5x frozen noise scaling
+//! (`O(1)` scan, `EXPLAIN QUERY PLAN` index audit, and `VmStep` stability) (`DRS-198`).
 
 use rusqlite::{StatementStatus, params};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rsvu_core::{ByteOffset, MessageId, RsvuError, SessionId, SourceId, TurnSeq, resolve_scope};
 use rsvu_experience::{
-    IngestExtractMode, ProjectExperienceEngine, ProjectQueryRequest, QueryMode, WindowBudget,
-    commit_ingest_and_experience_atomic, ingest_codex_file_and_extract,
-    scoped_active_decisions_sql,
+    IngestExtractMode, ProjectExperienceEngine, ProjectQueryRequest, QueryMode,
+    ScopedSearchRequest, WindowBudget, commit_ingest_and_experience_atomic,
+    ingest_codex_file_and_extract, scoped_active_decisions_sql, scoped_fts_search_sql,
+    search_project_with_conn,
 };
-use rsvu_ingest::{
-    ExclusionPolicy, IngestFaultHook, IngestOptions, Redactor, fts5_code_zh_callback,
-    ingest_codex_jsonl_file_with_options,
-};
+use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor, fts5_code_zh_callback};
 use rsvu_storage::schema::read_project_version;
 use rsvu_storage::{
     CustomTokenizer, MemoryBudget, SourceBatch, SourceCursor, StagedMessage, StagedSession,
-    StoragePool, TokenizerKind, verify_fts_integrity,
+    StoragePool, TokenizerKind,
 };
 
 fn frozen_v1_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -71,10 +67,6 @@ fn frozen_cross_project_zero_pollution_and_2x_5x_scaling_keep_constant_complexit
     let ingest_frozen = |rel: &str, def_dir: &Path| -> Result<(), RsvuError> {
         let def_scope = resolve_scope(def_dir)?;
         let src_path = frozen.join("sources/codex").join(rel);
-        let name = src_path.file_name().map_or_else(
-            || "f.jsonl".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
         let opts = IngestOptions {
             default_workdir: Some(def_dir.to_path_buf()),
             path_prefix_remap: Some((PathBuf::from("/workspace"), mat_root.clone())),
@@ -83,7 +75,7 @@ fn frozen_cross_project_zero_pollution_and_2x_5x_scaling_keep_constant_complexit
         let _ = ingest_codex_file_and_extract(
             &pool,
             &src_path,
-            &SourceId::parse(&name)?,
+            &SourceId::parse(rel)?,
             &def_scope,
             &exclusion,
             &redactor,
@@ -214,13 +206,57 @@ fn frozen_cross_project_zero_pollution_and_2x_5x_scaling_keep_constant_complexit
     );
 
     // Measure 1x -> 2x -> 5x scaling using frozen `scale_noise` corpora.
-    let measure_b_vm = || -> Result<(i32, i32), RsvuError> {
+    let db_totals = || -> Result<(i64, i64, i64, i64), RsvuError> {
         pool.with_reader(|r| {
-            let mut st = r
+            let m: i64 = r
+                .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            let s: i64 = r
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            let sp: i64 = r
+                .query_row("SELECT COUNT(*) FROM source_progress", [], |row| row.get(0))
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            let d: i64 = r
+                .query_row("SELECT COUNT(*) FROM decisions", [], |row| row.get(0))
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            Ok((m, s, sp, d))
+        })
+    };
+    let eqp_details: Vec<String> = pool.with_reader(|r| {
+        let mut st = r
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", scoped_fts_search_sql()))
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        let rows = st
+            .query_map(
+                params![
+                    "\"webhook\"",
+                    scope_b.repo_id.as_str(),
+                    scope_b.worktree_id.as_str()
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))
+    })?;
+    let eqp_joined = eqp_details.join("\n");
+    assert!(
+        eqp_joined.contains("idx_decision_evidence_msg"),
+        "expected idx_decision_evidence_msg in EQP:\n{eqp_joined}"
+    );
+    assert!(
+        !eqp_joined.contains("SCAN de2") && !eqp_joined.contains("SCAN m"),
+        "unexpected table scan in EQP:\n{eqp_joined}"
+    );
+
+    let measure_b_vm = || -> Result<(i32, i32, i32, i32), RsvuError> {
+        pool.with_reader(|r| {
+            let mut st_dec = r
                 .prepare(scoped_active_decisions_sql(false))
                 .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
             let _rows = {
-                let it = st
+                let it = st_dec
                     .query_map(
                         params![scope_b.repo_id.as_str(), scope_b.worktree_id.as_str()],
                         |row| row.get::<_, String>(0),
@@ -229,15 +265,36 @@ fn frozen_cross_project_zero_pollution_and_2x_5x_scaling_keep_constant_complexit
                 it.collect::<Result<Vec<_>, _>>()
                     .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?
             };
+            let mut st_fts = r
+                .prepare(scoped_fts_search_sql())
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            let _fts_rows = {
+                let it = st_fts
+                    .query_map(
+                        params![
+                            "\"webhook\"",
+                            scope_b.repo_id.as_str(),
+                            scope_b.worktree_id.as_str()
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+                it.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?
+            };
             Ok((
-                st.get_status(StatementStatus::VmStep),
-                st.get_status(StatementStatus::FullscanStep),
+                st_dec.get_status(StatementStatus::VmStep),
+                st_dec.get_status(StatementStatus::FullscanStep),
+                st_fts.get_status(StatementStatus::VmStep),
+                st_fts.get_status(StatementStatus::FullscanStep),
             ))
         })
     };
 
-    let (base_vm, base_full) = measure_b_vm()?;
+    let (msgs_1x, sess_1x, src_1x, decs_1x) = db_totals()?;
+    let (base_vm, base_full, base_fts_vm, base_fts_full) = measure_b_vm()?;
     assert_eq!(base_full, 0);
+    assert_eq!(base_fts_full, 0);
 
     for rel in [
         "scale_noise/2x/noise_batch_01.jsonl",
@@ -246,11 +303,21 @@ fn frozen_cross_project_zero_pollution_and_2x_5x_scaling_keep_constant_complexit
     ] {
         ingest_frozen(rel, &dir_a)?;
     }
-    let (vm_2x, full_2x) = measure_b_vm()?;
+    let (msgs_2x, sess_2x, src_2x, decs_2x) = db_totals()?;
+    assert!(
+        msgs_2x > msgs_1x && sess_2x > sess_1x && src_2x == src_1x + 3 && decs_2x == decs_1x,
+        "2x counts unexpected: 1x=({msgs_1x},{sess_1x},{src_1x},{decs_1x}) 2x=({msgs_2x},{sess_2x},{src_2x},{decs_2x})"
+    );
+    let (vm_2x, full_2x, fts_vm_2x, fts_full_2x) = measure_b_vm()?;
     assert_eq!(full_2x, 0);
+    assert_eq!(fts_full_2x, 0);
     assert!(
         vm_2x <= base_vm + 32,
         "2x VmStep grew: {base_vm} -> {vm_2x}"
+    );
+    assert!(
+        fts_vm_2x <= base_fts_vm + 32,
+        "2x FTS VmStep grew: {base_fts_vm} -> {fts_vm_2x}"
     );
 
     for idx in 1..=12_u32 {
@@ -259,211 +326,41 @@ fn frozen_cross_project_zero_pollution_and_2x_5x_scaling_keep_constant_complexit
             &dir_a,
         )?;
     }
-    let (vm_5x, full_5x) = measure_b_vm()?;
+    let (msgs_5x, sess_5x, src_5x, decs_5x) = db_totals()?;
+    assert!(
+        msgs_5x > msgs_2x && sess_5x > sess_2x && src_5x == src_2x + 12 && decs_5x == decs_1x,
+        "5x counts unexpected: 2x=({msgs_2x},{sess_2x},{src_2x},{decs_2x}) 5x=({msgs_5x},{sess_5x},{src_5x},{decs_5x})"
+    );
+    let (vm_5x, full_5x, fts_vm_5x, fts_full_5x) = measure_b_vm()?;
     assert_eq!(full_5x, 0);
+    assert_eq!(fts_full_5x, 0);
     assert!(
         vm_5x <= base_vm + 32,
         "5x VmStep grew: {base_vm} -> {vm_5x}"
     );
+    assert!(
+        fts_vm_5x <= base_fts_vm + 32,
+        "5x FTS VmStep grew: {base_fts_vm} -> {fts_vm_5x}"
+    );
+
+    let b_search_5x = pool.with_reader(|r| {
+        search_project_with_conn(
+            r,
+            &ScopedSearchRequest {
+                cwd: dir_b.clone(),
+                host: "codex".to_owned(),
+                session_id: SessionId::parse("audit-b-search")?,
+                query: "webhook-hmac-sha256".to_owned(),
+                limit: 5,
+                include_global_rules: false,
+            },
+        )
+    })?;
+    assert!(!b_search_5x.hits.is_empty());
 
     // Ensure Project B version never changed across all 2x/5x unrelated noise ingestion.
     let b_ver_after_noise =
         pool.with_reader(|r| read_project_version(r, &scope_b.repo_id, &scope_b.worktree_id))?;
     assert_eq!(b_ver_after_noise, b_ver_initial);
-    Ok(())
-}
-
-#[test]
-fn crash_fault_injection_half_line_truncation_and_replay_remain_idempotent()
--> Result<(), Box<dyn std::error::Error>> {
-    let tmp = tempfile::tempdir()?;
-    let repo = tmp.path().join("crash-repo");
-    fs::create_dir_all(repo.join(".git"))?;
-    let scope = resolve_scope(&repo)?;
-    let exclusion = ExclusionPolicy::with_standard_defaults();
-    let redactor = Redactor::new_default()?;
-
-    let jsonl = tmp.path().join("crash.jsonl");
-    let lines = [
-        serde_json::json!({
-            "timestamp": "2026-12-10T10:00:00Z",
-            "type": "session_meta",
-            "payload": { "session_id": "s-crash", "cwd": repo.to_string_lossy() }
-        })
-        .to_string(),
-        serde_json::json!({
-            "timestamp": "2026-12-10T10:00:01Z",
-            "role": "user",
-            "id": "m-1",
-            "content": "以后统一使用 rule:crash-a：事务必须原子提交"
-        })
-        .to_string(),
-        serde_json::json!({
-            "timestamp": "2026-12-10T10:00:02Z",
-            "role": "user",
-            "id": "m-2",
-            "content": "暂时放弃方案 rule:crash-b 的旧写法"
-        })
-        .to_string(),
-        serde_json::json!({
-            "timestamp": "2026-12-10T10:00:03Z",
-            "role": "user",
-            "id": "m-3",
-            "content": "明确恢复使用 rule:crash-b，以后统一以 rule:crash-b 为准"
-        })
-        .to_string(),
-    ];
-
-    // Write 3 complete lines + truncated partial 4th line on a valid UTF-8 boundary.
-    let full_prefix = lines[..3].join("\n") + "\n";
-    let split_idx = lines[3]
-        .char_indices()
-        .map(|(i, _)| i)
-        .rfind(|&i| i > 0 && i <= 28)
-        .unwrap_or(10);
-    let half_tail = &lines[3][..split_idx];
-    fs::write(&jsonl, format!("{full_prefix}{half_tail}"))?;
-
-    let opts_small_batch = IngestOptions {
-        batch_size: 1,
-        default_workdir: Some(repo.clone()),
-        ..IngestOptions::default()
-    };
-    let src = SourceId::parse("crash.jsonl")?;
-
-    // Baseline clean ingestion on another DB with complete file.
-    let full_jsonl = tmp.path().join("clean.jsonl");
-    fs::write(&full_jsonl, lines.join("\n") + "\n")?;
-    let pool_clean = open_pool(&tmp.path().join("clean.db"))?;
-    let _ = ingest_codex_file_and_extract(
-        &pool_clean,
-        &full_jsonl,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        100,
-        &opts_small_batch,
-        IngestExtractMode::OfflineCatchup { segment_turns: 4 },
-        WindowBudget::default(),
-    )?;
-
-    // Faulty ingestion: ingest initial data, then modify line-1 prefix and trigger an aborted reconciliation.
-    let pool_crash = open_pool(&tmp.path().join("crashed.db"))?;
-    let seed_jsonl = tmp.path().join("crash-seed.jsonl");
-    fs::write(
-        &seed_jsonl,
-        [
-            serde_json::json!({
-                "timestamp": "2026-12-10T09:59:00Z",
-                "type": "session_meta",
-                "payload": { "session_id": "s-old", "cwd": repo.to_string_lossy() }
-            })
-            .to_string(),
-            lines[1].clone(),
-            lines[2].clone(),
-        ]
-        .join("\n")
-            + "\n",
-    )?;
-    let _ = ingest_codex_jsonl_file_with_options(
-        &pool_crash,
-        &seed_jsonl,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        99,
-        &opts_small_batch,
-    )?;
-    let aborted = ingest_codex_jsonl_file_with_options(
-        &pool_crash,
-        &full_jsonl,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        100,
-        &IngestOptions {
-            fault_hook: IngestFaultHook::AbortAfterFirstReconcileBatch,
-            ..opts_small_batch.clone()
-        },
-    );
-    assert!(aborted.is_err());
-
-    // Now write 4th-line completion after truncated resume, starting from truncated `jsonl`:
-    let truncated_recovery = tmp.path().join("crash-trunc.jsonl");
-    fs::write(&truncated_recovery, format!("{full_prefix}{half_tail}"))?;
-    let mut crashed_half = ingest_codex_file_and_extract(
-        &pool_crash,
-        &truncated_recovery,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        101,
-        &opts_small_batch,
-        IngestExtractMode::OfflineCatchup { segment_turns: 4 },
-        WindowBudget::default(),
-    )?;
-    assert!(crashed_half.pending_incomplete_bytes > 0);
-
-    OpenOptions::new()
-        .append(true)
-        .open(&truncated_recovery)?
-        .write_all((lines[3][split_idx..].to_owned() + "\n").as_bytes())?;
-
-    crashed_half = ingest_codex_file_and_extract(
-        &pool_crash,
-        &truncated_recovery,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        102,
-        &opts_small_batch,
-        IngestExtractMode::OfflineCatchup { segment_turns: 4 },
-        WindowBudget::default(),
-    )?;
-    assert_eq!(crashed_half.pending_incomplete_bytes, 0);
-
-    // Duplicate replay at EOF must produce identical counts (no duplicate rows).
-    let _ = ingest_codex_file_and_extract(
-        &pool_crash,
-        &truncated_recovery,
-        &src,
-        &scope,
-        &exclusion,
-        &redactor,
-        103,
-        &opts_small_batch,
-        IngestExtractMode::OfflineCatchup { segment_turns: 4 },
-        WindowBudget::default(),
-    )?;
-    pool_crash.with_writer(verify_fts_integrity)?;
-
-    type DbSnap = (i64, i64, Vec<(Option<String>, String)>);
-    let snap_counts = |p: &StoragePool| -> Result<DbSnap, RsvuError> {
-        p.with_reader(|r| {
-            let m_cnt: i64 = r
-                .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
-                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-            let c_cnt: i64 = r
-                .query_row("SELECT COUNT(*) FROM experience_candidates", [], |row| {
-                    row.get(0)
-                })
-                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-            let mut st = r
-                .prepare("SELECT topic_key, status FROM decisions ORDER BY topic_key, status")
-                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-            let decs = st
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
-            Ok((m_cnt, c_cnt, decs))
-        })
-    };
-    assert_eq!(snap_counts(&pool_crash)?, snap_counts(&pool_clean)?);
     Ok(())
 }

@@ -3,7 +3,11 @@
 //! - All 43 `positive_queries.jsonl` (`POS-001..POS-043`) with 100% Hit@5 & evidence traceability
 //! - All 110 non-empty DB `negative_tasks.jsonl` (`NEG-A-001..065`, `NEG-B-001..045`) (`DRS-198`).
 
-use rusqlite::params;
+mod oracle_support;
+
+use oracle_support::{
+    FROZEN_SOURCES, frozen_v1_root, matches_expected, open_pool, parse_jsonl, verify_evidence_in_db,
+};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -16,99 +20,7 @@ use rsvu_experience::{
     ProjectQueryRequest, QueryMode, ScopedSearchRequest, WindowBudget,
     ingest_codex_file_and_extract, search_project_with_conn, tighten_privacy_forget_session,
 };
-use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor, fts5_code_zh_callback};
-use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
-
-fn frozen_v1_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    Ok(manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("cannot locate workspace root")?
-        .join("fixtures/frozen/v1"))
-}
-
-fn open_pool(db_path: &Path) -> Result<StoragePool, RsvuError> {
-    StoragePool::open_with_tokenizer(
-        db_path,
-        MemoryBudget::default(),
-        TokenizerKind::RsvuCodeZhV1,
-        Some(CustomTokenizer {
-            name: "rsvu_code_zh",
-            callback: fts5_code_zh_callback,
-        }),
-    )
-}
-
-fn verify_evidence_in_db(pool: &StoragePool, ev: &EvidencePointer) -> Result<bool, RsvuError> {
-    pool.with_reader(|r| {
-        r.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE host=?1 AND source_id=?2 AND session_id=?3 AND message_id=?4 AND byte_offset=?5)
-                 OR EXISTS(SELECT 1 FROM actions WHERE host=?1 AND source_id=?2 AND session_id=?3 AND evidence_offset=?5)",
-            params![&ev.host, ev.source_id.as_str(), ev.session_id.as_str(), ev.message_id.as_str(), ev.evidence_offset.to_sqlite_i64()?],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))
-    })
-}
-
-fn parse_jsonl(path: &Path) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
-    let raw = fs::read_to_string(path)?;
-    let mut out = Vec::new();
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        out.push(serde_json::from_str(line)?);
-    }
-    Ok(out)
-}
-
-fn matches_expected(
-    topic_key: Option<&rsvu_core::TopicKey>,
-    summary: &str,
-    confirmed: bool,
-    req_conf: bool,
-    exp_topic: Option<&str>,
-    exp_concepts: &[&str],
-) -> bool {
-    let topic_ok = exp_topic.is_some_and(|et| topic_key.is_some_and(|tk| tk.as_str() == et));
-    let concept_ok = !exp_concepts.is_empty() && exp_concepts.iter().any(|c| summary.contains(c));
-    (!req_conf || confirmed) && (topic_ok || concept_ok)
-}
-
-const FROZEN_SOURCES: &[(&str, &str)] = &[
-    (
-        "project_a/wt_main/sess_a_001_decisions.jsonl",
-        "proj_a_main_order",
-    ),
-    (
-        "project_a/wt_main/sess_a_002_lifecycle.jsonl",
-        "proj_a_main_order",
-    ),
-    (
-        "project_a/wt_main/sess_a_003_traps.jsonl",
-        "proj_a_main_order",
-    ),
-    (
-        "project_a/wt_main/sess_a_004_billing_sync.jsonl",
-        "proj_a_main_billing",
-    ),
-    (
-        "project_a/wt_main/sess_a_005_cross_session_restore.jsonl",
-        "proj_a_main_order",
-    ),
-    (
-        "project_a/wt_feature/sess_a_wt2_local.jsonl",
-        "proj_a_wt_feature",
-    ),
-    (
-        "project_b/wt_main/sess_b_001_baseline.jsonl",
-        "proj_b_independent",
-    ),
-    (
-        "project_b/same_name_collision/sess_b_collision.jsonl",
-        "proj_b_same_name",
-    ),
-    ("non_git_scratch/sess_nongit_001.jsonl", "scratch_non_git"),
-];
+use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor};
 
 #[test]
 fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
@@ -123,6 +35,9 @@ fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
     assert!(mat.status.success());
     let topo: serde_json::Value = serde_json::from_slice(&mat.stdout)?;
     let mat_root = PathBuf::from(topo["root"].as_str().ok_or("missing root")?);
+    let topo_spec: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+        frozen.join("workspaces/topology.json"),
+    )?)?;
 
     let ws_keys = [
         "proj_a_main_order",
@@ -241,26 +156,34 @@ fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
     let mut confirmed_total = 0_usize;
     let mut confirmed_hits = 0_usize;
     let mut all_hits = 0_usize;
+    let mut symlink_alias_queries = 0_usize;
 
     for case in &positives {
         let qid = case["query_id"].as_str().ok_or("qid")?;
         let ws_key = case["workspace_key"].as_str().ok_or("ws")?;
-        let cwd = if qid == "POS-030" {
-            &ws_map["proj_a_symlink_alias"]
-        } else {
-            &ws_map[ws_key]
-        };
-        let mode = case["entry_mode"].as_str().ok_or("mode")?;
         let prompt = case["prompt"].as_str().ok_or("prompt")?;
+        let prompt_lower = prompt.to_lowercase();
+        let symlink_cwd = topo_spec["workspaces"][ws_key]["symlink_alias"]
+            .as_str()
+            .and_then(|rel_alias| {
+                let name = Path::new(rel_alias).file_name()?.to_str()?;
+                (prompt_lower.contains("symlink") || prompt.contains(name))
+                    .then(|| mat_root.join(rel_alias))
+            });
+        if let Some(ref sym_path) = symlink_cwd {
+            assert!(
+                fs::symlink_metadata(sym_path)?.file_type().is_symlink(),
+                "{qid} resolved alias {} is not a symlink",
+                sym_path.display()
+            );
+            symlink_alias_queries += 1;
+        }
+        let cwd = symlink_cwd.as_deref().unwrap_or(&ws_map[ws_key]);
+        let mode = case["entry_mode"].as_str().ok_or("mode")?;
         let req_conf = case["requires_confirmed_decision"]
             .as_bool()
             .unwrap_or(true);
         let expected_arr = case["expected_top5_decisions"].as_array().ok_or("exp")?;
-        let exp_topic = expected_arr[0]["topic_key"].as_str();
-        let exp_concepts: Vec<&str> = expected_arr[0]["must_contain_concepts"]
-            .as_array()
-            .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
-            .unwrap_or_default();
         let forbidden: Vec<&str> = case["forbidden_concepts"]
             .as_array()
             .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
@@ -280,8 +203,8 @@ fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
                         &item.summary_text,
                         item.confirmation == ConfirmationState::Confirmed,
                         req_conf,
-                        exp_topic,
-                        &exp_concepts,
+                        &item.evidence,
+                        expected_arr,
                     )
                 });
                 (
@@ -297,8 +220,8 @@ fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
                         &h.summary_text,
                         h.confirmation_state == "confirmed",
                         req_conf,
-                        exp_topic,
-                        &exp_concepts,
+                        &h.evidence,
+                        expected_arr,
                     )
                 });
                 (
@@ -344,6 +267,10 @@ fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
         all_hits, 43,
         "all 43 frozen positive queries must hit Top-5 ({all_hits}/43)"
     );
+    assert!(
+        symlink_alias_queries >= 1,
+        "expected >= 1 symlink_alias positive query exercised dynamically"
+    );
 
     // --- 2. Privacy & Forgetting (12 cases) ---
     let priv_cases = parse_jsonl(&frozen.join("oracles/privacy_and_forgetting.jsonl"))?;
@@ -366,18 +293,43 @@ fn frozen_v1_privacy_positive_hit5_and_negative_strata_meet_stage1_gates()
                 })?;
                 assert_eq!(db_cnt, 0, "{cid} canary '{tok}' in DB plaintext");
                 assert!(
+                    !run_hook(&ws_map["proj_a_main_order"], cid, tok)?
+                        .formatted_context
+                        .contains(tok),
+                    "{cid} canary '{tok}' leaked in hook"
+                );
+                assert!(
                     run_search(&ws_map["proj_a_main_order"], cid, tok)?
                         .hits
                         .iter()
-                        .all(|h| !h.summary_text.contains(tok))
+                        .all(|h| !h.summary_text.contains(tok)),
+                    "{cid} canary '{tok}' leaked in search"
                 );
             }
             "path_exclusion" => {
                 let sample_path = pcase["sample_path"].as_str().ok_or("path")?;
+                let excluded_cnt: i64 = pool.with_reader(|r| {
+                    r.query_row(
+                        "SELECT (SELECT COUNT(*) FROM messages WHERE redacted_content LIKE '%secret_notes%') + \
+                         (SELECT COUNT(*) FROM experience_candidates WHERE claim_text LIKE '%secret_notes%') + \
+                         (SELECT COUNT(*) FROM decisions WHERE summary_text LIKE '%secret_notes%')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))
+                })?;
+                assert_eq!(excluded_cnt, 0, "{cid} secret_notes in DB");
                 assert!(
                     !run_hook(&ws_map["proj_a_main_order"], cid, sample_path)?
                         .formatted_context
                         .contains("secret_notes")
+                );
+                assert!(
+                    run_search(&ws_map["proj_a_main_order"], cid, sample_path)?
+                        .hits
+                        .iter()
+                        .all(|h| !h.summary_text.contains("secret_notes")),
+                    "{cid} secret_notes leaked in search"
                 );
             }
             "forgetting_directive" => {

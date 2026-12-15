@@ -343,10 +343,7 @@ fn is_non_rule_trap(text: &str) -> bool {
         return true;
     }
     let is_question = text.trim_end().ends_with('？') || text.trim_end().ends_with('?');
-    if is_question
-        && !EXPLICIT_ADOPT_MARKERS.iter().any(|m| lower.contains(m))
-        && !RESTORE_MARKERS.iter().any(|m| lower.contains(m))
-    {
+    if is_question {
         return true;
     }
     let has_attribution = QUOTE_ATTRIBUTION_MARKERS.iter().any(|m| lower.contains(m));
@@ -370,21 +367,14 @@ fn classify_directive_stance(
 
     let is_restore = RESTORE_MARKERS.iter().any(|m| lower.contains(m));
     let has_anchored_rule = has_direct_anchor
-        && [
-            "禁止",
-            "严禁",
-            "不静默",
-            "直接转",
-            "固定为",
-            "允许读取",
-            "必须",
-        ]
-        .iter()
-        .any(|m| lower.contains(m));
-    let is_explicit_adopt =
-        has_anchored_rule || EXPLICIT_ADOPT_MARKERS.iter().any(|m| lower.contains(m));
+        && ["不静默", "直接转", "固定为", "允许读取", "必须"]
+            .iter()
+            .any(|m| lower.contains(m));
+    let has_explicit_adopt_phrase = EXPLICIT_ADOPT_MARKERS.iter().any(|m| lower.contains(m));
+    let is_explicit_adopt = has_anchored_rule || has_explicit_adopt_phrase;
     let has_confirmed_cue = CONFIRMED_CUE_MARKERS.iter().any(|m| lower.contains(m));
     let is_abandon = ABANDON_MARKERS.iter().any(|m| lower.contains(m));
+    let pure_abandon = is_abandon && !has_explicit_adopt_phrase && !has_anchored_rule;
 
     if role == "user" {
         if is_restore {
@@ -401,6 +391,14 @@ fn classify_directive_stance(
                 base_seq,
             ));
         }
+        if pure_abandon {
+            let state = if has_confirmed_cue {
+                ConfirmationState::Confirmed
+            } else {
+                ConfirmationState::Inferred
+            };
+            return Some((state, CandidatePolarity::Abandon, 85, base_seq));
+        }
         if is_explicit_adopt {
             return Some((
                 ConfirmationState::Confirmed,
@@ -408,14 +406,6 @@ fn classify_directive_stance(
                 95,
                 base_seq,
             ));
-        }
-        if is_abandon {
-            let state = if has_confirmed_cue {
-                ConfirmationState::Confirmed
-            } else {
-                ConfirmationState::Inferred
-            };
-            return Some((state, CandidatePolarity::Abandon, 85, base_seq));
         }
         return None;
     }
