@@ -38,6 +38,10 @@ fn subprocess_binary_initializes_wal_db_resolves_scope_and_enforces_hard_heap_li
     assert_eq!(parsed["storage"]["verified_reader_count"], 2);
     assert_eq!(parsed["storage"]["heap"]["hard_limit_bytes"], 33_554_432);
     assert_eq!(parsed["storage"]["heap"]["soft_limit_bytes"], 23_068_672);
+    assert_eq!(
+        parsed["storage"]["policy_versions"]["fts_tokenizer_version"],
+        3
+    );
     assert_eq!(parsed["scope"]["is_git"], true);
     assert_eq!(parsed["scope"]["subpath"], "crates/engine");
     Ok(())
@@ -57,6 +61,15 @@ fn init_db_and_missing_db_fail_closed_cleanly() -> Result<(), Box<dyn std::error
     let parsed: serde_json::Value = serde_json::from_slice(&ok_out.stdout)?;
     assert_eq!(parsed["journal_mode"], "wal");
     assert_eq!(parsed["memory_management_enabled"], true);
+    assert_eq!(parsed["policy_versions"]["fts_tokenizer_version"], 3);
+
+    let verify_sql = rusqlite::Connection::open(&db_path)?;
+    let ddl: String = verify_sql.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'fts_messages'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(ddl.contains("rsvu_code_zh"), "unexpected FTS DDL: {ddl}");
 
     let bad_out = Command::new(bin).args(["init-db"]).output()?;
     assert!(!bad_out.status.success());

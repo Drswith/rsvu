@@ -1,0 +1,225 @@
+//! Empirical FTS5 tokenizer benchmark comparing `unicode61`, `trigram`, and `rsvu_code_zh`.
+
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+use rsvu_core::{ByteOffset, RsvuError, SourceId};
+use rsvu_storage::{
+    CustomTokenizer, MemoryBudget, SourceBatch, SourceCursor, StagedMessage, StoragePool,
+    TokenizerKind, commit_source_batch,
+};
+
+use crate::fts5_code_zh_callback;
+
+/// Labeled query case evaluated across candidate FTS5 tokenizers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalQueryCase {
+    /// Stable query identifier (e.g., `POS-001`).
+    pub query_id: String,
+    /// Linguistic/code feature slice (`zh_bigram`, `zh_en_mixed`, `snake_case`, `camelCase`, `rel_path`).
+    pub query_slice: String,
+    /// Raw search terms passed to FTS5.
+    pub query_text: String,
+    /// Expected `message_id` that must appear in Top-5 results.
+    pub expected_message_id: String,
+}
+
+/// Hit/total breakdown for a single linguistic or code feature slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SliceHitSummary {
+    /// Queries hitting in Top-5.
+    pub hits: usize,
+    /// Total queries in this slice.
+    pub total: usize,
+}
+
+/// Measured selection metrics for a single FTS5 tokenizer candidate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenizerEvalMetrics {
+    /// SQLite tokenizer name (`unicode61`, `trigram`, `rsvu_code_zh`).
+    pub tokenizer_name: String,
+    /// Persisted `fts_tokenizer_version` (`1`, `2`, or `3`).
+    pub tokenizer_version: u32,
+    /// Hit@5 numerator across all evaluated queries.
+    pub hits_at_5: usize,
+    /// Total evaluated queries.
+    pub total_queries: usize,
+    /// Per-slice Hit@5 breakdown (`query_slice` -> `{hits, total}`).
+    pub slice_breakdown: BTreeMap<String, SliceHitSummary>,
+    /// Raw redacted UTF-8 payload bytes stored in `messages`.
+    pub raw_corpus_bytes: u64,
+    /// Total FTS5 shadow-table payload bytes (`fts_messages_data` + `idx` + `docsize`).
+    pub fts_index_bytes: u64,
+    /// Ratio `fts_index_bytes / raw_corpus_bytes` (`0.0` if empty).
+    pub write_amplification: f64,
+    /// Median query latency in microseconds.
+    pub latency_p50_us: u64,
+    /// P95 query latency in microseconds.
+    pub latency_p95_us: u64,
+}
+
+/// Evaluates all three candidate tokenizers on identical `corpus` and `cases` in isolated DBs.
+pub fn evaluate_fts_tokenizers(
+    scratch_dir: &Path,
+    corpus: &[StagedMessage],
+    cases: &[EvalQueryCase],
+) -> Result<Vec<TokenizerEvalMetrics>, RsvuError> {
+    let candidates = [
+        TokenizerKind::Unicode61,
+        TokenizerKind::Trigram,
+        TokenizerKind::RsvuCodeZhV1,
+    ];
+    let mut results = Vec::with_capacity(candidates.len());
+
+    for kind in candidates {
+        let db_path = scratch_dir.join(format!("fts-eval-{}.db", kind.sql_clause()));
+        let custom = (kind == TokenizerKind::RsvuCodeZhV1).then_some(CustomTokenizer {
+            name: "rsvu_code_zh",
+            callback: fts5_code_zh_callback,
+        });
+        let pool =
+            StoragePool::open_with_tokenizer(&db_path, MemoryBudget::default(), kind, custom)?;
+
+        let src = SourceId::parse("eval-corpus")?;
+        let cursor = SourceCursor {
+            file_identity: "eval:0".to_owned(),
+            byte_offset: ByteOffset::new(0),
+            fingerprint: "eval".to_owned(),
+            parser_version: 1,
+        };
+        pool.with_writer(|w| {
+            let _ = commit_source_batch(
+                w,
+                "codex",
+                &src,
+                &SourceBatch {
+                    sessions: &[],
+                    messages: corpus,
+                    actions: &[],
+                    action_exit_updates: &[],
+                    new_cursor: &cursor,
+                    now_unix: 1,
+                    reconcile_full_source: false,
+                },
+            )?;
+            w.execute(
+                "INSERT INTO fts_messages(fts_messages) VALUES('optimize')",
+                [],
+            )
+            .map_err(|e| RsvuError::Storage {
+                category: "fts_optimize",
+                detail: e.to_string(),
+            })?;
+            Ok(())
+        })?;
+
+        let raw_bytes: u64 = corpus.iter().map(|m| m.redacted_content.len() as u64).sum();
+        let fts_bytes = pool.with_reader(measure_fts_shadow_bytes)?;
+
+        let mut hits = 0_usize;
+        let mut slice_breakdown: BTreeMap<String, SliceHitSummary> = BTreeMap::new();
+        let mut latencies_us = Vec::with_capacity(cases.len());
+
+        pool.with_reader(|r| {
+            let mut stmt = r
+                .prepare(
+                    "SELECT m.message_id
+                     FROM fts_messages f
+                     JOIN messages m ON m.id = f.rowid
+                     WHERE fts_messages MATCH ?1
+                     ORDER BY bm25(fts_messages)
+                     LIMIT 5",
+                )
+                .map_err(|e| RsvuError::Storage {
+                    category: "fts_query_prep",
+                    detail: e.to_string(),
+                })?;
+
+            for case in cases {
+                let fts_expr = format_fts_and_query(&case.query_text);
+                let t0 = Instant::now();
+                let top5: Vec<String> = match stmt.query_map(params![fts_expr], |row| row.get(0)) {
+                    Ok(rows) => rows.filter_map(Result::ok).collect(),
+                    Err(_) => Vec::new(),
+                };
+                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                latencies_us.push(elapsed_us);
+                let hit = top5.iter().any(|id| id == &case.expected_message_id);
+                if hit {
+                    hits += 1;
+                }
+                let entry = slice_breakdown.entry(case.query_slice.clone()).or_default();
+                entry.total += 1;
+                if hit {
+                    entry.hits += 1;
+                }
+            }
+            Ok(())
+        })?;
+
+        latencies_us.sort_unstable();
+        results.push(TokenizerEvalMetrics {
+            tokenizer_name: kind.sql_clause().to_owned(),
+            tokenizer_version: kind.version_id(),
+            hits_at_5: hits,
+            total_queries: cases.len(),
+            slice_breakdown,
+            raw_corpus_bytes: raw_bytes,
+            fts_index_bytes: fts_bytes,
+            write_amplification: compute_write_amp(fts_bytes, raw_bytes),
+            latency_p50_us: percentile(&latencies_us, 50),
+            latency_p95_us: percentile(&latencies_us, 95),
+        });
+    }
+
+    Ok(results)
+}
+
+pub(crate) fn measure_fts_shadow_bytes(conn: &rusqlite::Connection) -> Result<u64, RsvuError> {
+    let bytes: i64 = conn
+        .query_row(
+            "SELECT
+                COALESCE((SELECT SUM(LENGTH(block)) FROM fts_messages_data), 0) +
+                COALESCE((SELECT SUM(LENGTH(term) + 8) FROM fts_messages_idx), 0) +
+                COALESCE((SELECT SUM(LENGTH(sz)) FROM fts_messages_docsize), 0)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| RsvuError::Storage {
+            category: "fts_size",
+            detail: e.to_string(),
+        })?;
+    Ok(u64::try_from(bytes).unwrap_or(0))
+}
+
+pub(crate) fn compute_write_amp(fts_bytes: u64, raw_bytes: u64) -> f64 {
+    if raw_bytes == 0 {
+        0.0
+    } else {
+        (fts_bytes as f64) / (raw_bytes as f64)
+    }
+}
+
+pub(crate) fn format_fts_and_query(raw: &str) -> String {
+    let terms: Vec<String> = raw
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        "\"\"".to_owned()
+    } else {
+        terms.join(" AND ")
+    }
+}
+
+pub(crate) fn percentile(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    sorted[idx]
+}

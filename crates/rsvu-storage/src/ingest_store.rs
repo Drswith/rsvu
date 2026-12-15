@@ -1,0 +1,278 @@
+//! Transactional, idempotent persistence for parsed messages, actions, FTS5, and source cursors.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::{BTreeSet, HashSet};
+
+use rsvu_core::{ByteOffset, RepoId, RsvuError, SessionId, SourceId, WorktreeId};
+
+use crate::ingest_reconcile::{
+    apply_action_exit_update, purge_stale_rows_by_keys, purge_stale_rows_from_staged,
+    upsert_session, upsert_single_action, upsert_single_message,
+};
+use crate::ingest_types::{IngestCommitReport, SourceBatch, SourceCursor, SourceResumeState};
+use crate::schema::map_sql_err;
+
+/// Reads the persisted cursor for `(host, source_id)`, if present.
+pub fn load_source_cursor(
+    conn: &Connection,
+    host: &str,
+    source_id: &SourceId,
+) -> Result<Option<SourceCursor>, RsvuError> {
+    let row = conn
+        .query_row(
+            "SELECT file_identity, byte_offset, fingerprint, parser_version
+             FROM source_progress WHERE host = ?1 AND source_id = ?2",
+            params![host, source_id.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+
+    let Some((file_identity, raw_offset, fingerprint, raw_ver)) = row else {
+        return Ok(None);
+    };
+    let byte_offset = ByteOffset::from_sqlite_i64(raw_offset)?;
+    let parser_version = u32::try_from(raw_ver).map_err(|_| RsvuError::InvalidDomainValue {
+        field: "parser_version",
+        reason: format!("invalid persisted parser_version {raw_ver}"),
+    })?;
+    Ok(Some(SourceCursor {
+        file_identity,
+        byte_offset,
+        fingerprint,
+        parser_version,
+    }))
+}
+
+/// Restores the active session scope and latest `turn_seq` for `(host, source_id)`.
+pub fn load_source_resume_state(
+    conn: &Connection,
+    host: &str,
+    source_id: &SourceId,
+) -> Result<Option<SourceResumeState>, RsvuError> {
+    let row = conn
+        .query_row(
+            "SELECT session_id, repo_id, worktree_id, subpath
+             FROM sessions
+             WHERE host = ?1 AND source_id = ?2
+             ORDER BY updated_at DESC, rowid DESC
+             LIMIT 1",
+            params![host, source_id.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+
+    let Some((sess_raw, repo_raw, wt_raw, subpath)) = row else {
+        return Ok(None);
+    };
+    let session_id = SessionId::parse(&sess_raw)?;
+    let repo_id = RepoId::parse(&repo_raw)?;
+    let worktree_id = WorktreeId::parse(&wt_raw)?;
+
+    let max_turn_raw: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(turn_seq), 0)
+             FROM messages
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
+            params![host, source_id.as_str(), session_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    let last_turn_seq = u32::try_from(max_turn_raw).map_err(|_| RsvuError::InvalidDomainValue {
+        field: "turn_seq",
+        reason: format!("invalid persisted max turn_seq {max_turn_raw}"),
+    })?;
+
+    Ok(Some(SourceResumeState {
+        session_id,
+        repo_id,
+        worktree_id,
+        subpath,
+        last_turn_seq,
+    }))
+}
+
+/// Atomically commits an incremental append or full-file reconciliation batch in one transaction.
+///
+/// Only `(repo_id, worktree_id)` scopes whose persisted messages or actions visibly changed
+/// receive a `worktree_versions.local_version` increment.
+pub fn commit_source_batch(
+    conn: &mut Connection,
+    host: &str,
+    source_id: &SourceId,
+    batch: &SourceBatch<'_>,
+) -> Result<IngestCommitReport, RsvuError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+
+    let mut report = IngestCommitReport::default();
+    let mut mutated_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+
+    if batch.reconcile_full_source {
+        report.messages_deleted = purge_stale_rows_from_staged(
+            &tx,
+            host,
+            source_id,
+            batch.sessions,
+            batch.messages,
+            batch.actions,
+            &mut mutated_scopes,
+        )?;
+    }
+
+    for sess in batch.sessions {
+        upsert_session(
+            &tx,
+            host,
+            source_id,
+            &sess.session_id,
+            &sess.repo_id,
+            &sess.worktree_id,
+            sess.subpath.as_deref(),
+            sess.timestamp,
+        )?;
+    }
+
+    for msg in batch.messages {
+        let changed = upsert_single_message(&tx, host, source_id, msg)?;
+        if changed {
+            report.messages_upserted += 1;
+            mutated_scopes.insert((
+                msg.repo_id.as_str().to_owned(),
+                msg.worktree_id.as_str().to_owned(),
+            ));
+        } else {
+            report.messages_unchanged += 1;
+        }
+    }
+
+    for act in batch.actions {
+        if upsert_single_action(&tx, host, source_id, act)? {
+            report.actions_upserted += 1;
+            mutated_scopes.insert((
+                act.repo_id.as_str().to_owned(),
+                act.worktree_id.as_str().to_owned(),
+            ));
+        }
+    }
+
+    for upd in batch.action_exit_updates {
+        if let Some((repo_id, wt_id)) = apply_action_exit_update(&tx, host, source_id, upd)? {
+            report.actions_upserted += 1;
+            mutated_scopes.insert((repo_id, wt_id));
+        }
+    }
+
+    report.scopes_version_bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
+
+    tx.execute(
+        "INSERT INTO source_progress (
+            host, source_id, file_identity, byte_offset, fingerprint, parser_version, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(host, source_id) DO UPDATE SET
+            file_identity = excluded.file_identity,
+            byte_offset = excluded.byte_offset,
+            fingerprint = excluded.fingerprint,
+            parser_version = excluded.parser_version,
+            updated_at = excluded.updated_at",
+        params![
+            host,
+            source_id.as_str(),
+            batch.new_cursor.file_identity,
+            batch.new_cursor.byte_offset.to_sqlite_i64()?,
+            batch.new_cursor.fingerprint,
+            i64::from(batch.new_cursor.parser_version),
+            batch.now_unix,
+        ],
+    )
+    .map_err(map_sql_err)?;
+
+    tx.commit().map_err(map_sql_err)?;
+    Ok(report)
+}
+
+/// Deletes any stored rows for `(host, source_id)` absent from the provided ID sets.
+///
+/// Useful after streaming a multi-batch full-file reconciliation pass.
+pub fn purge_source_rows_except(
+    conn: &mut Connection,
+    host: &str,
+    source_id: &SourceId,
+    keep_sessions: &HashSet<String>,
+    keep_messages: &HashSet<(String, String)>,
+    keep_actions: &HashSet<(String, String)>,
+) -> Result<(usize, usize), RsvuError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    let sess_ref: HashSet<(&str, &str)> = keep_sessions.iter().map(|s| (s.as_str(), "")).collect();
+    let msg_ref: HashSet<(&str, &str)> = keep_messages
+        .iter()
+        .map(|(s, m)| (s.as_str(), m.as_str()))
+        .collect();
+    let act_ref: HashSet<(&str, &str)> = keep_actions
+        .iter()
+        .map(|(s, a)| (s.as_str(), a.as_str()))
+        .collect();
+    let mut mutated_scopes = BTreeSet::new();
+    let deleted = purge_stale_rows_by_keys(
+        &tx,
+        host,
+        source_id,
+        &sess_ref,
+        &msg_ref,
+        &act_ref,
+        &mut mutated_scopes,
+    )?;
+    let bumped = bump_mutated_scopes(&tx, &mutated_scopes)?;
+    tx.commit().map_err(map_sql_err)?;
+    Ok((deleted, bumped))
+}
+
+/// Runs SQLite's built-in FTS5 `'integrity-check'` verifying bit-exact inverted index parity.
+///
+/// Must be called through [`crate::StoragePool::with_writer`] because SQLite's FTS5
+/// `'integrity-check'` command executes via `INSERT INTO` and rejects read-only connections.
+pub fn verify_fts_integrity(conn: &mut Connection) -> Result<(), RsvuError> {
+    conn.execute(
+        "INSERT INTO fts_messages(fts_messages) VALUES('integrity-check')",
+        [],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn bump_mutated_scopes(
+    tx: &Transaction<'_>,
+    mutated_scopes: &BTreeSet<(String, String)>,
+) -> Result<usize, RsvuError> {
+    let mut bumped = 0_usize;
+    for (repo_id, worktree_id) in mutated_scopes {
+        tx.execute(
+            "INSERT INTO worktree_versions (repo_id, worktree_id, local_version)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT(repo_id, worktree_id)
+             DO UPDATE SET local_version = local_version + 1",
+            params![repo_id, worktree_id],
+        )
+        .map_err(map_sql_err)?;
+        bumped += 1;
+    }
+    Ok(bumped)
+}
