@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub(crate) mod ddl;
 pub mod nomem;
 pub mod pool;
 pub mod schema;

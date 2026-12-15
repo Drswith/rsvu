@@ -221,6 +221,19 @@ fn relative_cwd_and_non_utf8_hook_args_behave_safely() -> Result<(), Box<dyn std
             .output()?;
         assert!(hook.status.success());
         assert!(hook.stdout.is_empty());
+
+        let fifo_repo = tmp.path().join("hook-fifo-repo");
+        fs::create_dir_all(fifo_repo.join(".git"))?;
+        let mk = Command::new("mkfifo")
+            .arg(fifo_repo.join(".git").join("commondir"))
+            .status()?;
+        assert!(mk.success());
+        let fifo_hook = Command::new(bin)
+            .args(["hook-prompt", "--cwd"])
+            .arg(&fifo_repo)
+            .output()?;
+        assert!(fifo_hook.status.success());
+        assert!(fifo_hook.stdout.is_empty());
     }
     Ok(())
 }

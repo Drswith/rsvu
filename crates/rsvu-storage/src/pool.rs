@@ -44,7 +44,6 @@ impl StoragePool {
         ensure_private_parent_dir(db_path)?;
 
         let writer = open_writer_connection(db_path, budget.writer_cache_kib)?;
-        init_schema(&writer)?;
 
         let mut reader_vec = Vec::with_capacity(budget.reader_count);
         for _ in 0..budget.reader_count {
@@ -307,7 +306,10 @@ fn open_writer_connection(db_path: &Path, cache_kib: u32) -> Result<Connection, 
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db_path, flags).map_err(map_sql_err)?;
+    let mut conn = Connection::open_with_flags(db_path, flags).map_err(map_sql_err)?;
+    conn.pragma_update(None, "busy_timeout", 1000_i64)
+        .map_err(map_sql_err)?;
+    init_schema(&mut conn)?;
     let _: String = conn
         .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
         .map_err(map_sql_err)?;

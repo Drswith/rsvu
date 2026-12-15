@@ -1,6 +1,6 @@
 //! WAL database DDL and dual-layer project/global version management.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use rsvu_core::{ProjectVersion, RepoId, RsvuError, WorktreeId};
@@ -30,186 +30,60 @@ pub struct GlobalMeta {
     pub policy_versions: GlobalPolicyVersions,
 }
 
-const CORE_DDL: &str = "
-CREATE TABLE IF NOT EXISTS global_meta (
-    singleton_id            INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-    schema_version          INTEGER NOT NULL,
-    privacy_policy_version  INTEGER NOT NULL DEFAULT 1,
-    extractor_rule_version  INTEGER NOT NULL DEFAULT 1,
-    global_rule_version     INTEGER NOT NULL DEFAULT 1,
-    fts_tokenizer_version   INTEGER NOT NULL DEFAULT 1
-);
+use crate::ddl::{CORE_DDL, SEED_GLOBAL_META_SQL};
 
-INSERT OR IGNORE INTO global_meta (
-    singleton_id, schema_version, privacy_policy_version,
-    extractor_rule_version, global_rule_version, fts_tokenizer_version
-) VALUES (1, 1, 1, 1, 1, 1);
+/// Validates an existing database before any writes, or initializes fresh Stage 1 schema atomically.
+pub fn init_schema(conn: &mut Connection) -> Result<(), RsvuError> {
+    let existing_objects: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
 
-CREATE TABLE IF NOT EXISTS source_progress (
-    host            TEXT NOT NULL,
-    source_id       TEXT NOT NULL,
-    file_identity   TEXT NOT NULL,
-    byte_offset     INTEGER NOT NULL DEFAULT 0 CHECK (byte_offset >= 0),
-    db_cursor       TEXT,
-    fingerprint     TEXT NOT NULL,
-    parser_version  INTEGER NOT NULL,
-    updated_at      INTEGER NOT NULL,
-    PRIMARY KEY (host, source_id)
-);
+    if existing_objects > 0 {
+        let has_global_meta: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'global_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if has_global_meta.is_none() {
+            return Err(RsvuError::SelfCheckFailed(
+                "existing database is missing required global_meta table".to_owned(),
+            ));
+        }
+        let meta = read_global_meta(conn)?;
+        if meta.schema_version != SCHEMA_VERSION {
+            return Err(RsvuError::SelfCheckFailed(format!(
+                "unsupported schema_version {} in existing database, expected {SCHEMA_VERSION}",
+                meta.schema_version
+            )));
+        }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute_batch(CORE_DDL).map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        return Ok(());
+    }
 
-CREATE TABLE IF NOT EXISTS repo_versions (
-    repo_id         TEXT PRIMARY KEY,
-    shared_version  INTEGER NOT NULL DEFAULT 0 CHECK (shared_version >= 0)
-);
-
-CREATE TABLE IF NOT EXISTS worktree_versions (
-    repo_id         TEXT NOT NULL,
-    worktree_id     TEXT NOT NULL,
-    local_version   INTEGER NOT NULL DEFAULT 0 CHECK (local_version >= 0),
-    PRIMARY KEY (repo_id, worktree_id)
-);
-
-CREATE VIEW IF NOT EXISTS project_versions AS
-SELECT
-    w.repo_id AS repo_id,
-    w.worktree_id AS worktree_id,
-    COALESCE(r.shared_version, 0) AS shared_version,
-    w.local_version AS local_version
-FROM worktree_versions AS w
-LEFT JOIN repo_versions AS r ON r.repo_id = w.repo_id;
-
-CREATE TABLE IF NOT EXISTS sessions (
-    host                TEXT NOT NULL,
-    source_id           TEXT NOT NULL,
-    session_id          TEXT NOT NULL,
-    repo_id             TEXT NOT NULL,
-    worktree_id         TEXT NOT NULL,
-    subpath             TEXT,
-    started_at          INTEGER NOT NULL,
-    updated_at          INTEGER NOT NULL,
-    pending_recompute   INTEGER NOT NULL DEFAULT 0 CHECK (pending_recompute IN (0, 1)),
-    PRIMARY KEY (host, source_id, session_id)
-);
-CREATE INDEX IF NOT EXISTS idx_sessions_scope ON sessions (repo_id, worktree_id);
-
-CREATE TABLE IF NOT EXISTS messages (
-    id                  INTEGER PRIMARY KEY,
-    host                TEXT NOT NULL,
-    source_id           TEXT NOT NULL,
-    session_id          TEXT NOT NULL,
-    message_id          TEXT NOT NULL,
-    repo_id             TEXT NOT NULL,
-    worktree_id         TEXT NOT NULL,
-    turn_seq            INTEGER NOT NULL CHECK (turn_seq >= 0),
-    role                TEXT NOT NULL,
-    created_at          INTEGER NOT NULL,
-    byte_offset         INTEGER NOT NULL CHECK (byte_offset >= 0),
-    byte_len            INTEGER NOT NULL CHECK (byte_len >= 0),
-    content_hash        TEXT NOT NULL,
-    redacted_content    TEXT NOT NULL,
-    summary             TEXT NOT NULL,
-    UNIQUE (host, source_id, session_id, message_id)
-);
-CREATE INDEX IF NOT EXISTS idx_messages_session_turn
-    ON messages (host, source_id, session_id, turn_seq);
-CREATE INDEX IF NOT EXISTS idx_messages_scope
-    ON messages (repo_id, worktree_id, created_at DESC);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_messages USING fts5(
-    redacted_content,
-    content='messages',
-    content_rowid='id',
-    tokenize='unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS actions (
-    id                  INTEGER PRIMARY KEY,
-    host                TEXT NOT NULL,
-    source_id           TEXT NOT NULL,
-    session_id          TEXT NOT NULL,
-    action_id           TEXT NOT NULL,
-    repo_id             TEXT NOT NULL,
-    worktree_id         TEXT NOT NULL,
-    turn_seq            INTEGER NOT NULL CHECK (turn_seq >= 0),
-    action_kind         TEXT NOT NULL,
-    rel_path            TEXT,
-    command_name        TEXT,
-    exit_code           INTEGER,
-    reverted            INTEGER NOT NULL DEFAULT 0 CHECK (reverted IN (0, 1)),
-    evidence_offset     INTEGER NOT NULL CHECK (evidence_offset >= 0),
-    created_at          INTEGER NOT NULL,
-    UNIQUE (host, source_id, session_id, action_id)
-);
-CREATE INDEX IF NOT EXISTS idx_actions_scope_file ON actions (repo_id, worktree_id, rel_path);
-
-CREATE TABLE IF NOT EXISTS experience_candidates (
-    id                  INTEGER PRIMARY KEY,
-    repo_id             TEXT NOT NULL,
-    worktree_id         TEXT NOT NULL,
-    host                TEXT NOT NULL,
-    source_id           TEXT NOT NULL,
-    session_id          TEXT NOT NULL,
-    turn_seq            INTEGER NOT NULL CHECK (turn_seq >= 0),
-    end_turn_seq        INTEGER NOT NULL CHECK (end_turn_seq >= turn_seq),
-    evidence_offset     INTEGER NOT NULL CHECK (evidence_offset >= 0),
-    rule_version        INTEGER NOT NULL CHECK (rule_version >= 1),
-    candidate_kind      TEXT NOT NULL,
-    status              TEXT NOT NULL,
-    confidence          INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100),
-    topic_key           TEXT,
-    claim_text          TEXT NOT NULL,
-    created_at          INTEGER NOT NULL,
-    UNIQUE (repo_id, worktree_id, host, source_id, session_id, evidence_offset, rule_version)
-);
-CREATE INDEX IF NOT EXISTS idx_candidates_scope_topic
-    ON experience_candidates (repo_id, worktree_id, status, topic_key);
-CREATE INDEX IF NOT EXISTS idx_candidates_session_turn
-    ON experience_candidates (host, source_id, session_id, turn_seq);
-
-CREATE TABLE IF NOT EXISTS decisions (
-    decision_id         TEXT PRIMARY KEY,
-    scope_kind          TEXT NOT NULL CHECK (scope_kind IN ('repo', 'worktree', 'global')),
-    repo_id             TEXT NOT NULL,
-    worktree_id         TEXT,
-    topic_key           TEXT,
-    confirmation_state  TEXT NOT NULL CHECK (confirmation_state IN ('inferred', 'confirmed')),
-    status              TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'revoked')),
-    superseded_by       TEXT,
-    valid_from          INTEGER NOT NULL,
-    valid_until         INTEGER,
-    rule_version        INTEGER NOT NULL CHECK (rule_version >= 1),
-    summary_text        TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_decisions_repo_status
-    ON decisions (repo_id, scope_kind, status, topic_key);
-
-CREATE TABLE IF NOT EXISTS decision_evidence (
-    decision_id         TEXT NOT NULL,
-    host                TEXT NOT NULL,
-    source_id           TEXT NOT NULL,
-    session_id          TEXT NOT NULL,
-    message_id          TEXT NOT NULL,
-    evidence_offset     INTEGER NOT NULL CHECK (evidence_offset >= 0),
-    created_at          INTEGER NOT NULL,
-    PRIMARY KEY (decision_id, host, source_id, session_id, message_id, evidence_offset),
-    FOREIGN KEY (decision_id) REFERENCES decisions(decision_id) ON DELETE CASCADE
-);
-";
-
-/// Initializes all Stage 1 tables, views, and indexes idempotently on the writer connection.
-pub fn init_schema(conn: &Connection) -> Result<(), RsvuError> {
-    conn.execute_batch(CORE_DDL).map_err(map_sql_err)
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    tx.execute_batch(CORE_DDL).map_err(map_sql_err)?;
+    tx.execute_batch(SEED_GLOBAL_META_SQL)
+        .map_err(map_sql_err)?;
+    tx.commit().map_err(map_sql_err)?;
+    Ok(())
 }
 
 /// Reads and validates schema and global policy versions from `global_meta`.
 pub fn read_global_meta(conn: &Connection) -> Result<GlobalMeta, RsvuError> {
-    let (raw_schema, raw_privacy, raw_extractor, raw_global, raw_tokenizer): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = conn
+    let row_opt: Option<(i64, i64, i64, i64, i64)> = conn
         .query_row(
             "SELECT schema_version, privacy_policy_version, extractor_rule_version,
                     global_rule_version, fts_tokenizer_version
@@ -217,7 +91,14 @@ pub fn read_global_meta(conn: &Connection) -> Result<GlobalMeta, RsvuError> {
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
+        .optional()
         .map_err(map_sql_err)?;
+
+    let Some((raw_schema, raw_privacy, raw_extractor, raw_global, raw_tokenizer)) = row_opt else {
+        return Err(RsvuError::SelfCheckFailed(
+            "global_meta singleton row (singleton_id=1) is missing".to_owned(),
+        ));
+    };
 
     Ok(GlobalMeta {
         schema_version: parse_positive_u32(raw_schema, "schema_version")?,
@@ -428,6 +309,37 @@ mod tests {
 
         let reopened = StoragePool::open(&db_path, MemoryBudget::default());
         assert!(matches!(reopened, Err(RsvuError::SelfCheckFailed(_))));
+
+        // Deleting singleton_id=1 from an existing DB must fail closed without reseeding it.
+        let raw_conn = Connection::open(&db_path)?;
+        raw_conn.execute("DELETE FROM global_meta WHERE singleton_id = 1", [])?;
+        drop(raw_conn);
+        let missing_row = StoragePool::open(&db_path, MemoryBudget::default());
+        assert!(matches!(missing_row, Err(RsvuError::SelfCheckFailed(_))));
+        let verify_no_reseed = Connection::open(&db_path)?;
+        let meta_count: i64 =
+            verify_no_reseed.query_row("SELECT COUNT(*) FROM global_meta", [], |r| r.get(0))?;
+        assert_eq!(meta_count, 0);
+
+        // Foreign / incompatible existing SQLite DB must fail closed with zero table/journal mutation.
+        let foreign_path = tmp.path().join("foreign.db");
+        let foreign = Connection::open(&foreign_path)?;
+        foreign.execute_batch(
+            "CREATE TABLE legacy_junk (id INTEGER); INSERT INTO legacy_junk VALUES (42);",
+        )?;
+        drop(foreign);
+
+        let foreign_open = StoragePool::open(&foreign_path, MemoryBudget::default());
+        assert!(matches!(foreign_open, Err(RsvuError::SelfCheckFailed(_))));
+        let verify_foreign = Connection::open(&foreign_path)?;
+        let table_count: i64 = verify_foreign.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )?;
+        let jm: String = verify_foreign.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        assert_eq!(table_count, 1);
+        assert_ne!(jm.to_ascii_lowercase(), "wal");
         Ok(())
     }
 }

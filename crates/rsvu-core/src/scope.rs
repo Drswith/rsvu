@@ -1,9 +1,11 @@
 //! Dual-layer `RepoId` + `WorktreeId` directory scope resolution without spawning `git`.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+
+const MAX_GIT_META_BYTES: u64 = 16 * 1024;
 
 use crate::{RepoId, RsvuError, WorktreeId, sha256_parts};
 
@@ -93,7 +95,7 @@ pub fn resolve_scope(cwd: &Path) -> Result<ResolvedScope, RsvuError> {
 }
 
 fn parse_gitdir_file(dot_git_file: &Path, worktree_root: &Path) -> Result<PathBuf, RsvuError> {
-    let raw = fs::read_to_string(dot_git_file).map_err(|e| map_io_err(dot_git_file, e))?;
+    let raw = read_bounded_metadata_file(dot_git_file)?;
     let first_line = raw.lines().next().unwrap_or("").trim();
     let Some(rest) = first_line.strip_prefix("gitdir:") else {
         return Err(RsvuError::ScopeUnresolvable {
@@ -123,8 +125,7 @@ fn resolve_commondir(git_dir: &Path) -> Result<PathBuf, RsvuError> {
     let commondir_file = git_dir.join("commondir");
     let resolved = match fs::symlink_metadata(&commondir_file) {
         Ok(_) => {
-            let rel =
-                fs::read_to_string(&commondir_file).map_err(|e| map_io_err(&commondir_file, e))?;
+            let rel = read_bounded_metadata_file(&commondir_file)?;
             let trimmed = rel.trim();
             if trimmed.is_empty() {
                 return Err(RsvuError::ScopeUnresolvable {
@@ -163,8 +164,45 @@ fn extract_subpath(canonical_cwd: &Path, worktree_root: &Path) -> Option<String>
     }
 }
 
+fn read_bounded_metadata_file(path: &Path) -> Result<String, RsvuError> {
+    let meta = fs::metadata(path).map_err(|e| map_io_err(path, e))?;
+    if !meta.is_file() {
+        return Err(RsvuError::ScopeUnresolvable {
+            path: path.to_path_buf(),
+            reason: "git metadata path is not a regular file".to_owned(),
+        });
+    }
+    if meta.len() > MAX_GIT_META_BYTES {
+        return Err(RsvuError::ScopeUnresolvable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "git metadata file exceeds {} byte limit",
+                MAX_GIT_META_BYTES
+            ),
+        });
+    }
+    let file = File::open(path).map_err(|e| map_io_err(path, e))?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(256));
+    file.take(MAX_GIT_META_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| map_io_err(path, e))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_GIT_META_BYTES {
+        return Err(RsvuError::ScopeUnresolvable {
+            path: path.to_path_buf(),
+            reason: format!(
+                "git metadata file exceeded {} byte limit while reading",
+                MAX_GIT_META_BYTES
+            ),
+        });
+    }
+    String::from_utf8(buf).map_err(|_| RsvuError::ScopeUnresolvable {
+        path: path.to_path_buf(),
+        reason: "git metadata file is not valid UTF-8".to_owned(),
+    })
+}
+
 fn hash_path(canonical_path: &Path) -> String {
-    sha256_parts(&[canonical_path.as_os_str().to_string_lossy().as_bytes()])
+    sha256_parts(&[canonical_path.as_os_str().as_encoded_bytes()])
 }
 
 fn canonicalize_checked(path: &Path) -> Result<PathBuf, RsvuError> {
@@ -388,6 +426,50 @@ mod tests {
         let fp_b =
             QueryFingerprint::compute(&sb.repo_id, &sb.worktree_id, sb.subpath.as_deref(), "retry");
         assert_ne!(fp_a, fp_b);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_sibling_dirs_hash_losslessly_and_fifo_commondir_never_blocks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::process::Command;
+
+        // Direct unit check on lossless path byte hashing (valid on all Unix filesystems,
+        // including macOS APFS which rejects creating invalid-UTF-8 filenames via EILSEQ).
+        let raw_fe = Path::new(OsStr::from_bytes(b"/nonexistent/proj-\xfe"));
+        let raw_ff = Path::new(OsStr::from_bytes(b"/nonexistent/proj-\xff"));
+        assert_ne!(hash_path(raw_fe), hash_path(raw_ff));
+
+        let tmp = tempfile::tempdir()?;
+        let dir_fe = tmp.path().join(OsString::from_vec(b"proj-\xfe".to_vec()));
+        let dir_ff = tmp.path().join(OsString::from_vec(b"proj-\xff".to_vec()));
+        if fs::create_dir_all(&dir_fe).is_ok() && fs::create_dir_all(&dir_ff).is_ok() {
+            let s_fe = resolve_scope(&dir_fe)?;
+            let s_ff = resolve_scope(&dir_ff)?;
+            assert_ne!(s_fe.repo_id, s_ff.repo_id);
+            assert_ne!(s_fe.worktree_id, s_ff.worktree_id);
+        }
+
+        let fifo_repo = tmp.path().join("fifo-repo");
+        fs::create_dir_all(fifo_repo.join(".git"))?;
+        let fifo_path = fifo_repo.join(".git").join("commondir");
+        let status = Command::new("mkfifo").arg(&fifo_path).status()?;
+        assert!(status.success());
+
+        assert!(matches!(
+            resolve_scope(&fifo_repo),
+            Err(RsvuError::ScopeUnresolvable { .. })
+        ));
+        let huge = tmp.path().join("huge-meta");
+        fs::create_dir_all(huge.join(".git"))?;
+        fs::write(huge.join(".git").join("commondir"), vec![b'a'; 17 * 1024])?;
+        assert!(matches!(
+            resolve_scope(&huge),
+            Err(RsvuError::ScopeUnresolvable { .. })
+        ));
         Ok(())
     }
 }
