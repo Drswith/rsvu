@@ -1,0 +1,152 @@
+//! End-to-end subprocess verification of the `rsvu` single binary (Vercel early-delivery gate).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[test]
+fn subprocess_binary_initializes_wal_db_resolves_scope_and_enforces_hard_heap_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("isolated").join("rsvu.db");
+    let repo_root = tmp.path().join("demo-repo");
+    let subpkg = repo_root.join("crates").join("engine");
+    fs::create_dir_all(repo_root.join(".git"))?;
+    fs::create_dir_all(&subpkg)?;
+
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+    let output = Command::new(bin)
+        .args(["self-check", "--db"])
+        .arg(&db_path)
+        .arg("--cwd")
+        .arg(&subpkg)
+        .arg("--verify-nomem-guard")
+        .output()?;
+
+    assert!(
+        output.status.success(),
+        "self-check failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["real_nomem_guard_verified"], true);
+    assert_eq!(parsed["storage"]["journal_mode"], "wal");
+    assert_eq!(parsed["storage"]["fts5_enabled"], true);
+    assert_eq!(parsed["storage"]["memory_management_enabled"], true);
+    assert_eq!(parsed["storage"]["verified_reader_count"], 2);
+    assert_eq!(parsed["storage"]["heap"]["hard_limit_bytes"], 33_554_432);
+    assert_eq!(parsed["storage"]["heap"]["soft_limit_bytes"], 23_068_672);
+    assert_eq!(parsed["scope"]["is_git"], true);
+    assert_eq!(parsed["scope"]["subpath"], "crates/engine");
+    Ok(())
+}
+
+#[test]
+fn init_db_and_missing_db_fail_closed_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("init.db");
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+
+    let ok_out = Command::new(bin)
+        .args(["init-db", "--db"])
+        .arg(&db_path)
+        .output()?;
+    assert!(ok_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&ok_out.stdout)?;
+    assert_eq!(parsed["journal_mode"], "wal");
+    assert_eq!(parsed["memory_management_enabled"], true);
+
+    let bad_out = Command::new(bin).args(["init-db"]).output()?;
+    assert!(!bad_out.status.success());
+    Ok(())
+}
+
+#[test]
+fn hook_prompt_fails_open_with_empty_stdout_when_cwd_missing_or_invalid()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+    let missing = Command::new(bin)
+        .args(["hook-prompt", "--cwd", "/nonexistent/rsvu/path/check"])
+        .output()?;
+    assert!(missing.status.success());
+    assert!(missing.stdout.is_empty());
+
+    let no_args = Command::new(bin).args(["hook-prompt"]).output()?;
+    assert!(no_args.status.success());
+    assert!(no_args.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_stub_exits_without_opening_db() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+    let out = Command::new(bin)
+        .current_dir(tmp.path())
+        .args(["mcp-stdio"])
+        .output()?;
+    assert!(!out.status.success());
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn frozen_v1_topology_workspaces_resolve_consistently() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("cannot locate workspace root")?;
+    let script = repo_root.join("fixtures/frozen/v1/workspaces/materialize_git_skeleton.sh");
+
+    let tmp = tempfile::tempdir()?;
+    let ws_root = tmp.path().join("frozen-ws");
+    let mat = Command::new("bash").arg(&script).arg(&ws_root).output()?;
+    assert!(
+        mat.status.success(),
+        "materialize_git_skeleton.sh failed: {}",
+        String::from_utf8_lossy(&mat.stderr)
+    );
+    let paths: serde_json::Value = serde_json::from_slice(&mat.stdout)?;
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+    let db_path = tmp.path().join("topo.db");
+
+    let check_scope = |key: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let p = paths[key].as_str().ok_or("missing topology key")?;
+        let out = Command::new(bin)
+            .args(["self-check", "--db"])
+            .arg(&db_path)
+            .args(["--cwd", p])
+            .output()?;
+        assert!(out.status.success(), "self-check failed for {key}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        Ok(v["scope"].clone())
+    };
+
+    let order = check_scope("proj_a_main_order")?;
+    let billing = check_scope("proj_a_main_billing")?;
+    let wt_feat = check_scope("proj_a_wt_feature")?;
+    let alias = check_scope("proj_a_symlink_alias")?;
+    let indep = check_scope("proj_b_independent")?;
+    let same_name = check_scope("proj_b_same_name")?;
+    let scratch = check_scope("scratch_non_git")?;
+
+    assert_eq!(order["repo_id"], billing["repo_id"]);
+    assert_eq!(order["worktree_id"], billing["worktree_id"]);
+    assert_eq!(order["subpath"], "packages/order-core");
+    assert_eq!(billing["subpath"], "packages/billing-sync");
+
+    assert_eq!(order["repo_id"], wt_feat["repo_id"]);
+    assert_ne!(order["worktree_id"], wt_feat["worktree_id"]);
+    assert_eq!(order, alias);
+
+    assert_ne!(order["repo_id"], indep["repo_id"]);
+    assert_ne!(order["repo_id"], same_name["repo_id"]);
+    assert_ne!(indep["repo_id"], same_name["repo_id"]);
+
+    assert_eq!(scratch["is_git"], false);
+    assert_eq!(scratch["repo_id"], scratch["worktree_id"]);
+    Ok(())
+}

@@ -1,0 +1,19 @@
+[package]
+name = "rsvu-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure safe SQLite WAL storage engine, bounded pools, and SQLITE_NOMEM recovery."
+
+[dependencies]
+rsvu-core = { path = "../rsvu-core" }
+rsvu-sqlite-ffi = { path = "../rsvu-sqlite-ffi" }
+rusqlite.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
