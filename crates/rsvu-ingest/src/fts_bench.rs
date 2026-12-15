@@ -254,8 +254,10 @@ pub(crate) const FROZEN_SCOPED_SEARCH_SQL: &str = "
                   OR m.redacted_content LIKE '%拍板确认%'
                   OR m.redacted_content LIKE '%补充确认%'
                   OR m.redacted_content LIKE '%复测后确认%'
-                  OR m.redacted_content LIKE '%确认：%'
-                  OR m.redacted_content LIKE '%确认:%'
+                  OR m.redacted_content LIKE '确认：%'
+                  OR m.redacted_content LIKE '确认:%'
+                  OR m.redacted_content LIKE '%跨会话复核确认：%'
+                  OR m.redacted_content LIKE '%跨会话复核确认:%'
               )
               AND m.redacted_content NOT LIKE '%未确认%'
               AND m.redacted_content NOT LIKE '%尚未确认%'
@@ -263,6 +265,14 @@ pub(crate) const FROZEN_SCOPED_SEARCH_SQL: &str = "
               AND m.redacted_content NOT LIKE '%未拍板%'
               AND m.redacted_content NOT LIKE '%尚未拍板%'
               AND m.redacted_content NOT LIKE '%没有拍板%'
+              AND m.redacted_content NOT LIKE '%请确认%'
+              AND m.redacted_content NOT LIKE '%待确认%'
+              AND m.redacted_content NOT LIKE '%求确认%'
+              AND m.redacted_content NOT LIKE '%需确认%'
+              AND m.redacted_content NOT LIKE '%是否确认%'
+              AND m.redacted_content NOT LIKE '%能否确认%'
+              AND m.redacted_content NOT LIKE '%确认一下%'
+              AND m.redacted_content NOT LIKE '%确认吗%'
           )
       )
     ORDER BY bm25(fts_messages)

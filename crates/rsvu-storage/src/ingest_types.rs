@@ -138,6 +138,10 @@ pub struct PersistedIngestState {
     pub exclusion_fingerprint: String,
     /// Scoped `<session_id>\x1f<call_id>` keys for excluded calls whose outputs must be suppressed.
     pub excluded_call_ids: Vec<String>,
+    /// Resolved `IngestOptions.default_workdir` path persisted alongside the cursor.
+    pub default_workdir: Option<String>,
+    /// Whether `default_workdir` was excluded by `ExclusionPolicy` at cursor commit time.
+    pub default_excluded: bool,
     /// True while a multi-batch full reconciliation is still awaiting final stale-row purge.
     pub reconciling: bool,
 }

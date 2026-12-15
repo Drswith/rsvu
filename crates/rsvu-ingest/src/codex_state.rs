@@ -47,6 +47,8 @@ pub(crate) struct ActiveStreamState {
     pub session_id: SessionId,
     pub scope: ResolvedScope,
     pub workdir: Option<PathBuf>,
+    pub default_workdir: Option<PathBuf>,
+    pub default_excluded: bool,
     pub turn_seq: u32,
     pub excluded: bool,
     pub sessions: BTreeMap<String, SessionContext>,
@@ -65,6 +67,8 @@ impl ActiveStreamState {
             session_id: SessionId::parse("codex-default")?,
             scope: default_scope.clone(),
             workdir: default_workdir.map(Path::to_path_buf),
+            default_workdir: default_workdir.map(Path::to_path_buf),
+            default_excluded,
             turn_seq: 0,
             excluded: default_excluded,
             sessions: BTreeMap::new(),
@@ -181,6 +185,11 @@ impl ActiveStreamState {
             sessions,
             exclusion_fingerprint: self.exclusion_fingerprint.clone(),
             excluded_call_ids: self.excluded_call_ids.clone(),
+            default_workdir: self
+                .default_workdir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            default_excluded: self.default_excluded,
             reconciling,
         }
     }
@@ -243,6 +252,8 @@ pub(crate) fn parse_validated_snapshot(raw: &str) -> Option<PersistedIngestState
         || !obj.contains_key("excluded_call_ids")
         || !obj.contains_key("sessions")
         || !obj.contains_key("exclusion_fingerprint")
+        || !obj.contains_key("default_workdir")
+        || !obj.contains_key("default_excluded")
     {
         return None;
     }
@@ -271,6 +282,15 @@ pub(crate) fn restore_active_state(
         return Err(RsvuError::Storage {
             category: "invalid_cursor",
             detail: "exclusion policy changed since cursor commit".to_owned(),
+        });
+    }
+    let persisted_default_wd =
+        validate_optional_abs_path(p.default_workdir, "persisted default_workdir")?;
+    if persisted_default_wd.as_deref() != default_workdir || p.default_excluded != default_excluded
+    {
+        return Err(RsvuError::Storage {
+            category: "invalid_cursor",
+            detail: "default workspace context changed since cursor commit".to_owned(),
         });
     }
     let workdir = validate_optional_abs_path(p.active_workdir, "persisted active_workdir")?;
@@ -380,6 +400,8 @@ pub(crate) fn restore_active_state(
         session_id: active_sid,
         scope: active_scope,
         workdir,
+        default_workdir: persisted_default_wd,
+        default_excluded: p.default_excluded,
         turn_seq: p.active_turn_seq,
         excluded: p.active_excluded,
         sessions,

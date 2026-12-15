@@ -250,7 +250,19 @@ fn round9_json_and_escaped_json_credentials_are_redacted_before_storage_and_fts(
             "content": r#"{\"access_token\":\"tok!@#$12345678\"}"#
         }),
         serde_json::json!({
+            "timestamp": "2026-12-10T15:20:02Z",
+            "role": "user",
+            "id": "m-pos-3",
+            "content": r#"{"password":"Abcd\"234567890xyz","secret_key":"Path\\Backslash98765"}"#
+        }),
+        serde_json::json!({
             "timestamp": "2026-12-10T15:20:03Z",
+            "role": "tool",
+            "id": "m-pos-4",
+            "content": r#"{\"access_token\":\"Esc\\\"Quote12345678\"} and {'passwd':'Single\'Quote123456'}"#
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-10T15:20:04Z",
             "role": "user",
             "id": "m-neg",
             "content": r#"benign config {"password":"short","password_hint":"hint_benign_123456"} and {\"password\":\"tiny\",\"long_benign_key\":\"long_benign_value_999\"}"#
@@ -268,13 +280,13 @@ fn round9_json_and_escaped_json_credentials_are_redacted_before_storage_and_fts(
 
     let pool = open_code_zh_pool(&db_path)?;
     let out = ingest_codex_jsonl_file(&pool, &jsonl, &src, &scope, &exclusion, &redactor, 620)?;
-    assert_eq!(out.commit.messages_upserted, 3);
+    assert_eq!(out.commit.messages_upserted, 5);
     pool.with_writer(verify_fts_integrity)?;
 
     pool.with_reader(|r| {
         let leaked_raw: i64 = r
             .query_row(
-                "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'Abcd OR 234567890xyz OR secret_value_123456 OR my_super_secret_pw99 OR tok OR 12345678'",
+                "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'Abcd OR 234567890xyz OR secret_value_123456 OR my_super_secret_pw99 OR tok OR 12345678 OR Backslash98765 OR Quote12345678 OR Quote123456'",
                 [],
                 |row| row.get(0),
             )
@@ -293,6 +305,20 @@ fn round9_json_and_escaped_json_credentials_are_redacted_before_storage_and_fts(
                 |row| row.get(0),
             )
             .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        let pos3_body: String = r
+            .query_row(
+                "SELECT redacted_content FROM messages WHERE message_id = 'm-pos-3'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        let pos4_body: String = r
+            .query_row(
+                "SELECT redacted_content FROM messages WHERE message_id = 'm-pos-4'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
         let neg_body: String = r
             .query_row(
                 "SELECT redacted_content FROM messages WHERE message_id = 'm-neg'",
@@ -307,6 +333,12 @@ fn round9_json_and_escaped_json_credentials_are_redacted_before_storage_and_fts(
         assert!(!pos1_body.contains("my_super_secret_pw99"));
         assert!(pos2_body.contains("[REDACTED:GENERIC_SECRET_ASSIGN]"));
         assert!(!pos2_body.contains("tok!@#$12345678"));
+        assert!(pos3_body.contains("[REDACTED:GENERIC_SECRET_ASSIGN]"));
+        assert!(!pos3_body.contains("234567890xyz"));
+        assert!(!pos3_body.contains("Backslash98765"));
+        assert!(pos4_body.contains("[REDACTED:GENERIC_SECRET_ASSIGN]"));
+        assert!(!pos4_body.contains("Quote12345678"));
+        assert!(!pos4_body.contains("Quote123456"));
         assert!(neg_body.contains(r#""password":"short""#));
         assert!(neg_body.contains(r#""password_hint":"hint_benign_123456""#));
         assert!(neg_body.contains(r#"\"long_benign_key\":\"long_benign_value_999\""#));

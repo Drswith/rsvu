@@ -262,11 +262,118 @@ fn round10_default_workdir_exclusion_blocks_cwdless_sessions_and_purges_on_polic
         &redactor,
         712,
         &IngestOptions {
-            default_workdir: Some(ssh_dir),
+            default_workdir: Some(ssh_dir.clone()),
             ..IngestOptions::default()
         },
     )?;
     assert_eq!(out_b.commit.messages_upserted, 1);
+
+    // Unchanged policy (`policy_v1`) switching `default_workdir` (`repo_a` -> `.ssh` at EOF & append -> back to `repo_a`).
+    let switch_pool = open_code_zh_pool(&tmp.path().join("r10_switch.db"))?;
+    let src_c = SourceId::parse("r10-switch.jsonl")?;
+    let jsonl_c = tmp.path().join("r10-switch.jsonl");
+    let c1 = serde_json::json!({
+        "timestamp": "2026-12-10T16:20:00Z",
+        "role": "user",
+        "session_id": "s-switch",
+        "id": "m-sw-1",
+        "content": "switch initial allowed message SWITCH_TOKEN_ALPHA"
+    });
+    fs::write(&jsonl_c, format!("{c1}\n"))?;
+    let opts_ssh = IngestOptions {
+        default_workdir: Some(ssh_dir),
+        ..IngestOptions::default()
+    };
+    let sw1 = ingest_codex_jsonl_file_with_options(
+        &switch_pool,
+        &jsonl_c,
+        &src_c,
+        &scope_a,
+        &policy_v1,
+        &redactor,
+        713,
+        &opts_a,
+    )?;
+    assert_eq!(sw1.commit.messages_upserted, 1);
+
+    let sw2 = ingest_codex_jsonl_file_with_options(
+        &switch_pool,
+        &jsonl_c,
+        &src_c,
+        &scope_a,
+        &policy_v1,
+        &redactor,
+        714,
+        &opts_ssh,
+    )?;
+    assert!(sw2.reconciled);
+    assert_eq!(sw2.commit.messages_upserted, 0);
+    switch_pool.with_writer(verify_fts_integrity)?;
+    switch_pool.with_reader(|r| {
+        let msgs: i64 = r
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        let fts: i64 = r
+            .query_row(
+                "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'SWITCH_TOKEN_ALPHA'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        assert_eq!((msgs, fts), (0, 0));
+        Ok(())
+    })?;
+
+    let c2 = serde_json::json!({
+        "timestamp": "2026-12-10T16:20:01Z",
+        "role": "user",
+        "session_id": "s-switch",
+        "id": "m-sw-2",
+        "content": "switch appended blocked message SWITCH_TOKEN_BETA"
+    });
+    OpenOptions::new()
+        .append(true)
+        .open(&jsonl_c)?
+        .write_all(format!("{c2}\n").as_bytes())?;
+    let sw3 = ingest_codex_jsonl_file_with_options(
+        &switch_pool,
+        &jsonl_c,
+        &src_c,
+        &scope_a,
+        &policy_v1,
+        &redactor,
+        715,
+        &opts_ssh,
+    )?;
+    assert_eq!(sw3.commit.messages_upserted, 0);
+    switch_pool.with_reader(|r| {
+        let msgs: i64 = r
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        let fts: i64 = r
+            .query_row(
+                "SELECT COUNT(*) FROM fts_messages WHERE fts_messages MATCH 'SWITCH_TOKEN_ALPHA OR SWITCH_TOKEN_BETA'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        assert_eq!((msgs, fts), (0, 0));
+        Ok(())
+    })?;
+
+    let sw4 = ingest_codex_jsonl_file_with_options(
+        &switch_pool,
+        &jsonl_c,
+        &src_c,
+        &scope_a,
+        &policy_v1,
+        &redactor,
+        716,
+        &opts_a,
+    )?;
+    assert!(sw4.reconciled);
+    assert_eq!(sw4.commit.messages_upserted, 2);
+    switch_pool.with_writer(verify_fts_integrity)?;
     Ok(())
 }
 
@@ -327,6 +434,8 @@ fn round10_cross_worktree_search_rejects_unconfirmed_negated_statements()
             3,
             "拍板确认：权限校验规则统一以后端返回为准",
         )?,
+        mk_msg("m-pending-ask", 4, "请确认：权限校验规则是否改为本地缓存")?,
+        mk_msg("m-pending-todo", 5, "待确认：权限校验规则临时兜底方案")?,
     ];
     let sess = StagedSession {
         session_id: SessionId::parse("sess-main")?,
@@ -337,9 +446,9 @@ fn round10_cross_worktree_search_rejects_unconfirmed_negated_statements()
     };
     let cursor = SourceCursor {
         file_identity: "synth".to_owned(),
-        byte_offset: ByteOffset::new(300),
+        byte_offset: ByteOffset::new(500),
         fingerprint: "fp".to_owned(),
-        parser_version: 8,
+        parser_version: 9,
         db_cursor: None,
     };
     pool.with_writer(|w| {
