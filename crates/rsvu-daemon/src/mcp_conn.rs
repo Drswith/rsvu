@@ -38,6 +38,7 @@ pub(crate) fn run_mcp_session_loop(
     stop: Arc<AtomicBool>,
 ) {
     let active_ids: Arc<Mutex<HashMap<JsonRpcId, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let conn_broken = Arc::new(AtomicBool::new(false));
     let mut next_inflight_id: u64 = 1;
     let mut chunk = [0_u8; 4096];
 
@@ -47,6 +48,7 @@ pub(crate) fn run_mcp_session_loop(
         &ctx,
         &mut raw_buf,
         &writer,
+        &conn_broken,
         &handler,
         &inflight,
         &workers,
@@ -54,7 +56,7 @@ pub(crate) fn run_mcp_session_loop(
         &mut next_inflight_id,
     );
 
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !conn_broken.load(Ordering::Acquire) {
         let revents = {
             let mut pfd = [PollFd::new(&stream, PollFlags::IN)];
             match poll(&mut pfd, Some(&POLL_50MS)) {
@@ -101,6 +103,7 @@ pub(crate) fn run_mcp_session_loop(
             &ctx,
             &mut raw_buf,
             &writer,
+            &conn_broken,
             &handler,
             &inflight,
             &workers,
@@ -108,7 +111,7 @@ pub(crate) fn run_mcp_session_loop(
             &mut next_inflight_id,
         );
 
-        if eof || revents.contains(PollFlags::HUP) {
+        if eof || revents.contains(PollFlags::HUP) || conn_broken.load(Ordering::Acquire) {
             break;
         }
     }
@@ -122,6 +125,7 @@ fn drain_buffered_lines(
     ctx: &RequestContext,
     raw_buf: &mut Vec<u8>,
     writer: &Arc<Mutex<UnixStream>>,
+    conn_broken: &Arc<AtomicBool>,
     handler: &HandlerState,
     inflight: &InFlightRegistry,
     workers: &WorkerPool,
@@ -129,14 +133,18 @@ fn drain_buffered_lines(
     next_inflight_id: &mut u64,
 ) {
     while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+        if conn_broken.load(Ordering::Acquire) {
+            break;
+        }
         let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
         let line = &line_bytes[..line_bytes.len() - 1];
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
         if line_bytes.len() > MAX_IPC_FRAME_BYTES {
-            let _ = write_raw_line_locked(
+            write_or_abort(
                 writer,
+                conn_broken,
                 &synthesize_protocol_error_line(
                     JSONRPC_INVALID_REQUEST,
                     "MCP request frame exceeded MAX_IPC_FRAME_BYTES",
@@ -149,6 +157,7 @@ fn drain_buffered_lines(
             ctx,
             line,
             writer,
+            conn_broken,
             handler,
             inflight,
             workers,
@@ -164,6 +173,7 @@ fn dispatch_mcp_line(
     ctx: &RequestContext,
     line: &[u8],
     writer: &Arc<Mutex<UnixStream>>,
+    conn_broken: &Arc<AtomicBool>,
     handler: &HandlerState,
     inflight: &InFlightRegistry,
     workers: &WorkerPool,
@@ -185,7 +195,11 @@ fn dispatch_mcp_line(
         | JsonRpcFrameKind::Notification { .. }
         | JsonRpcFrameKind::Response { .. } => {}
         JsonRpcFrameKind::Invalid { code, reason } => {
-            let _ = write_raw_line_locked(writer, &synthesize_protocol_error_line(code, reason));
+            write_or_abort(
+                writer,
+                conn_broken,
+                &synthesize_protocol_error_line(code, reason),
+            );
         }
         JsonRpcFrameKind::Request { id, method } => {
             let inflight_id = *next_inflight_id;
@@ -202,8 +216,9 @@ fn dispatch_mcp_line(
                 false
             };
             if !inserted {
-                let _ = write_raw_line_locked(
+                write_or_abort(
                     writer,
+                    conn_broken,
                     &synthesize_jsonrpc_error_line(
                         &id,
                         JSONRPC_INVALID_REQUEST,
@@ -217,6 +232,7 @@ fn dispatch_mcp_line(
             let h = handler.clone();
             let c = ctx.clone();
             let wr = Arc::clone(writer);
+            let broken = Arc::clone(conn_broken);
             let inf = inflight.clone();
             let ids = Arc::clone(active_ids);
             let id_clone = id.clone();
@@ -229,10 +245,10 @@ fn dispatch_mcp_line(
                 {
                     let _ = guard.remove(&id_clone);
                 }
-                inf.unregister(conn_id, inflight_id);
-                if !entry.cancel.load(Ordering::Acquire) {
-                    let _ = write_raw_line_locked(&wr, &resp);
+                if !entry.cancel.load(Ordering::Acquire) && !broken.load(Ordering::Acquire) {
+                    write_or_abort(&wr, &broken, &resp);
                 }
+                inf.unregister(conn_id, inflight_id);
             }));
 
             if !accepted {
@@ -242,8 +258,9 @@ fn dispatch_mcp_line(
                     let _ = guard.remove(&id);
                 }
                 inflight.unregister(conn_id, inflight_id);
-                let _ = write_raw_line_locked(
+                write_or_abort(
                     writer,
+                    conn_broken,
                     &synthesize_jsonrpc_error_line(
                         &id,
                         JSONRPC_QUEUE_FULL,
@@ -252,5 +269,14 @@ fn dispatch_mcp_line(
                 );
             }
         }
+    }
+}
+
+fn write_or_abort(writer: &Arc<Mutex<UnixStream>>, conn_broken: &Arc<AtomicBool>, encoded: &[u8]) {
+    if conn_broken.load(Ordering::Acquire) {
+        return;
+    }
+    if write_raw_line_locked(writer, encoded).is_err() {
+        conn_broken.store(true, Ordering::Release);
     }
 }

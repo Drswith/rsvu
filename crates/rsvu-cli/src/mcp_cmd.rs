@@ -24,7 +24,7 @@ pub(crate) fn run_mcp_stdio(flags: &[OsString]) -> ExitCode {
     }
 }
 
-fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), String> {
+fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), &'static str> {
     let parsed = parse_flags(flags)?;
 
     let ctx = RequestContext {
@@ -32,29 +32,27 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), String> {
         host: parsed.host,
         session_id: parsed.session_id,
     };
-    ctx.validate()
-        .map_err(|e| format!("invalid_context({})", e.message))?;
+    ctx.validate().map_err(|_| "invalid_context")?;
 
     let socket_path = match (parsed.socket_path, parsed.runtime_dir) {
         (Some(sock), _) => sock,
         (None, Some(rt)) => {
             RuntimePaths::resolve(Some(&rt))
-                .map_err(|e| format!("runtime_paths({e})"))?
+                .map_err(|_| "invalid_runtime_dir")?
                 .socket_path
         }
         (None, None) => {
             RuntimePaths::resolve(None)
-                .map_err(|e| format!("runtime_paths({e})"))?
+                .map_err(|_| "runtime_dir_unavailable")?
                 .socket_path
         }
     };
 
     let timeout = Duration::from_millis(parsed.connect_timeout_ms.max(50));
-    let client =
-        IpcClient::connect(&socket_path, timeout).map_err(|e| format!("ipc_connect({e})"))?;
+    let client = IpcClient::connect(&socket_path, timeout).map_err(|_| "ipc_connect_failed")?;
     let (core_stream, initial_core_bytes) = client
         .into_mcp_stream(ctx)
-        .map_err(|e| format!("attach_mcp_session({e})"))?;
+        .map_err(|_| "attach_mcp_session_failed")?;
 
     let mut cfg = ForwarderConfig::default();
     if let Some(q_bytes) = parsed.max_queue_bytes {
@@ -74,7 +72,7 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), String> {
         &initial_core_bytes,
         cfg,
     )
-    .map_err(|e| format!("poll_bridge({e})"))?;
+    .map_err(|_| "poll_bridge_failed")?;
 
     Ok(())
 }
@@ -89,7 +87,7 @@ struct McpCliArgs {
     max_queue_bytes: Option<usize>,
 }
 
-fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, String> {
+fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
     let mut cwd: Option<PathBuf> = None;
     let mut host: Option<String> = None;
     let mut session: Option<String> = None;
@@ -101,25 +99,23 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, String> {
     let mut i = 0_usize;
     while i < args.len() {
         let Some(flag) = args[i].to_str() else {
-            return Err("non_utf8_flag".to_owned());
+            return Err("non_utf8_flag");
         };
-        let next = args
-            .get(i + 1)
-            .ok_or_else(|| format!("missing_value_for({flag})"))?;
+        let next = args.get(i + 1).ok_or("missing_flag_value")?;
         match flag {
             "--cwd" => {
                 let p = PathBuf::from(next);
                 if !p.is_absolute() {
-                    return Err("cwd_must_be_absolute".to_owned());
+                    return Err("cwd_must_be_absolute");
                 }
                 cwd = Some(p);
             }
             "--host" => {
-                let s = next.to_str().ok_or_else(|| "non_utf8_host".to_owned())?;
+                let s = next.to_str().ok_or("non_utf8_host")?;
                 host = Some(s.to_owned());
             }
             "--session" => {
-                let s = next.to_str().ok_or_else(|| "non_utf8_session".to_owned())?;
+                let s = next.to_str().ok_or("non_utf8_session")?;
                 session = Some(s.to_owned());
             }
             "--socket" => {
@@ -129,35 +125,26 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, String> {
                 runtime_dir = Some(PathBuf::from(next));
             }
             "--connect-timeout-ms" => {
-                let s = next
-                    .to_str()
-                    .ok_or_else(|| "invalid_timeout_ms".to_owned())?;
-                connect_timeout_ms = s
-                    .parse::<u64>()
-                    .map_err(|_| "invalid_timeout_ms".to_owned())?;
+                let s = next.to_str().ok_or("invalid_timeout_ms")?;
+                connect_timeout_ms = s.parse::<u64>().map_err(|_| "invalid_timeout_ms")?;
             }
             "--max-queue-bytes" => {
-                let s = next
-                    .to_str()
-                    .ok_or_else(|| "invalid_max_queue_bytes".to_owned())?;
-                max_queue_bytes = Some(
-                    s.parse::<usize>()
-                        .map_err(|_| "invalid_max_queue_bytes".to_owned())?,
-                );
+                let s = next.to_str().ok_or("invalid_max_queue_bytes")?;
+                max_queue_bytes = Some(s.parse::<usize>().map_err(|_| "invalid_max_queue_bytes")?);
             }
-            unknown => {
-                return Err(format!("unknown_flag({unknown})"));
+            _ => {
+                return Err("unknown_flag");
             }
         }
         i += 2;
     }
 
-    let cwd = cwd.ok_or_else(|| "missing_required_cwd".to_owned())?;
+    let cwd = cwd.ok_or("missing_required_cwd")?;
     let host = host
         .filter(|h| !h.trim().is_empty())
-        .ok_or_else(|| "missing_required_host".to_owned())?;
-    let raw_session = session.ok_or_else(|| "missing_required_session".to_owned())?;
-    let session_id = SessionId::parse(&raw_session).map_err(|_| "invalid_session_id".to_owned())?;
+        .ok_or("missing_required_host")?;
+    let raw_session = session.ok_or("missing_required_session")?;
+    let session_id = SessionId::parse(&raw_session).map_err(|_| "invalid_session_id")?;
 
     Ok(McpCliArgs {
         cwd,

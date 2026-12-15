@@ -82,7 +82,10 @@ impl IpcClient {
             }),
             other => Err(RsvuError::Storage {
                 category: "ipc_handshake",
-                detail: format!("unexpected hello response: {other:?}"),
+                detail: format!(
+                    "unexpected hello response kind: {}",
+                    response_kind_tag(&other)
+                ),
             }),
         }
     }
@@ -166,7 +169,10 @@ impl IpcClient {
             other => {
                 return Err(RsvuError::Storage {
                     category: "ipc_attach_mcp",
-                    detail: format!("unexpected attach response: {other:?}"),
+                    detail: format!(
+                        "unexpected attach response kind: {}",
+                        response_kind_tag(&other)
+                    ),
                 });
             }
         }
@@ -176,6 +182,22 @@ impl IpcClient {
         let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(None);
         Ok((stream, trailing))
+    }
+}
+
+fn response_kind_tag(resp: &IpcResponse) -> &'static str {
+    match resp {
+        IpcResponse::HelloAck { .. } => "hello_ack",
+        IpcResponse::Pong { .. } => "pong",
+        IpcResponse::HookPrompt { .. } => "hook_prompt",
+        IpcResponse::Search { .. } => "search",
+        IpcResponse::IngestAck { .. } => "ingest_ack",
+        IpcResponse::ForgetAck { .. } => "forget_ack",
+        IpcResponse::CancelAck => "cancel_ack",
+        IpcResponse::DrainAck => "drain_ack",
+        IpcResponse::McpProxyResult { .. } => "mcp_proxy_result",
+        IpcResponse::McpSessionAttached { .. } => "mcp_session_attached",
+        IpcResponse::Error(_) => "error",
     }
 }
 

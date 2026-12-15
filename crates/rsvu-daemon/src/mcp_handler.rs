@@ -107,10 +107,21 @@ fn handle_tools_call(
             Some("invalid_params"),
         );
     };
-    let args = params_val
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let raw_args = params_val.get("arguments");
+    let args = match raw_args {
+        None => serde_json::Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return (
+                synthesize_jsonrpc_error_line(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    "tools/call arguments must be an object",
+                ),
+                Some("invalid_params"),
+            );
+        }
+    };
 
     match tool_name {
         "rsvu_search" => {
@@ -124,15 +135,25 @@ fn handle_tools_call(
                     Some("invalid_params"),
                 );
             };
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(10);
-            let include_global_rules = args
-                .get("include_global_rules")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let limit = match parse_optional_usize_range(&args, "limit", 1, 50, 10) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                        Some("invalid_params"),
+                    );
+                }
+            };
+            let include_global_rules =
+                match parse_optional_bool(&args, "include_global_rules", false) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return (
+                            synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                            Some("invalid_params"),
+                        );
+                    }
+                };
             let resp = handler.handle_search(
                 ctx.clone(),
                 query.to_owned(),
@@ -154,20 +175,35 @@ fn handle_tools_call(
                     Some("invalid_params"),
                 );
             };
-            let max_items = args
-                .get("max_items")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(5);
-            let max_context_chars = args
-                .get("max_context_chars")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(2000);
-            let include_global_rules = args
-                .get("include_global_rules")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let max_items = match parse_optional_usize_range(&args, "max_items", 1, 20, 5) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                        Some("invalid_params"),
+                    );
+                }
+            };
+            let max_context_chars =
+                match parse_optional_usize_range(&args, "max_context_chars", 64, 16_000, 2000) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return (
+                            synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                            Some("invalid_params"),
+                        );
+                    }
+                };
+            let include_global_rules =
+                match parse_optional_bool(&args, "include_global_rules", true) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return (
+                            synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                            Some("invalid_params"),
+                        );
+                    }
+                };
             let resp = handler.handle_query(
                 ctx.clone(),
                 prompt.to_owned(),
@@ -185,6 +221,40 @@ fn handle_tools_call(
             Some("invalid_params"),
         ),
     }
+}
+
+fn parse_optional_usize_range(
+    args: &serde_json::Map<String, Value>,
+    key: &str,
+    min: usize,
+    max: usize,
+    default: usize,
+) -> Result<usize, &'static str> {
+    let Some(val) = args.get(key) else {
+        return Ok(default);
+    };
+    let Some(num) = val.as_u64() else {
+        return Err("tool parameter must be a non-negative integer within schema range");
+    };
+    let Ok(parsed) = usize::try_from(num) else {
+        return Err("tool parameter integer out of range");
+    };
+    if parsed < min || parsed > max {
+        return Err("tool parameter integer outside advertised schema bounds");
+    }
+    Ok(parsed)
+}
+
+fn parse_optional_bool(
+    args: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, &'static str> {
+    let Some(val) = args.get(key) else {
+        return Ok(default);
+    };
+    val.as_bool()
+        .ok_or("tool boolean parameter must be true or false")
 }
 
 fn map_ipc_to_mcp_tool(id: &JsonRpcId, resp: IpcResponse) -> (Vec<u8>, Option<&'static str>) {

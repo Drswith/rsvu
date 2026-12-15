@@ -311,6 +311,7 @@ pub(crate) fn write_raw_line_locked(
     while written < encoded.len() {
         match stream.write(&encoded[written..]) {
             Ok(0) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
                 return Err(RsvuError::Storage {
                     category: "daemon_write_zero",
                     detail: "socket closed while writing response".to_owned(),
@@ -320,12 +321,15 @@ pub(crate) fn write_raw_line_locked(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if Instant::now() >= write_deadline {
+                    // Fail closed so a partial frame never corrupts subsequent NDJSON frames.
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
                     return Err(RsvuError::SqliteBusy);
                 }
                 let mut pfd = [PollFd::new(&*stream, PollFlags::OUT)];
                 let _ = poll(&mut pfd, Some(&POLL_50MS));
             }
             Err(e) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
                 return Err(RsvuError::Storage {
                     category: "daemon_write",
                     detail: e.kind().to_string(),

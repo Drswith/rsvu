@@ -204,9 +204,10 @@ impl McpForwarderState {
                 if !self.core_disconnected {
                     let mut framed = strip_cr_owned(line);
                     framed.push(b'\n');
-                    self.core_out.push_control(framed);
-                    self.summary.cancellations_forwarded += 1;
-                    self.summary.host_to_core_frames += 1;
+                    if self.core_out.push_control_reserved(framed, &self.config) {
+                        self.summary.cancellations_forwarded += 1;
+                        self.summary.host_to_core_frames += 1;
+                    }
                 }
             }
             JsonRpcFrameKind::Notification { .. } => {
@@ -224,8 +225,9 @@ impl McpForwarderState {
                         if !self.core_disconnected {
                             let mut framed = strip_cr_owned(line);
                             framed.push(b'\n');
-                            self.core_out.push_control(framed);
-                            self.summary.host_to_core_frames += 1;
+                            if self.core_out.push_control_reserved(framed, &self.config) {
+                                self.summary.host_to_core_frames += 1;
+                            }
                         }
                     }
                     ResponseDisposition::DropLateCancelled => {
@@ -249,11 +251,24 @@ impl McpForwarderState {
         }
         match classify_jsonrpc_line(&line) {
             JsonRpcFrameKind::Request { id, .. } => {
-                if self.tracker.track_request(Direction::CoreToHost, id) {
+                if self
+                    .tracker
+                    .track_request(Direction::CoreToHost, id.clone())
+                {
                     let mut framed = strip_cr_owned(line);
                     framed.push(b'\n');
                     if self.host_out.push_data(framed, &self.config) {
                         self.summary.core_to_host_frames += 1;
+                    } else {
+                        self.tracker.untrack_request(Direction::CoreToHost, &id);
+                        let _ = self.core_out.push_control_reserved(
+                            synthesize_jsonrpc_error_line(
+                                &id,
+                                JSONRPC_INVALID_REQUEST,
+                                "host outbound queue saturated",
+                            ),
+                            &self.config,
+                        );
                     }
                 }
             }
@@ -267,9 +282,10 @@ impl McpForwarderState {
                 }
                 let mut framed = strip_cr_owned(line);
                 framed.push(b'\n');
-                self.host_out.push_control(framed);
-                self.summary.cancellations_forwarded += 1;
-                self.summary.core_to_host_frames += 1;
+                if self.host_out.push_control_reserved(framed, &self.config) {
+                    self.summary.cancellations_forwarded += 1;
+                    self.summary.core_to_host_frames += 1;
+                }
             }
             JsonRpcFrameKind::Notification { .. } => {
                 let mut framed = strip_cr_owned(line);
@@ -283,8 +299,9 @@ impl McpForwarderState {
                     ResponseDisposition::Forward => {
                         let mut framed = strip_cr_owned(line);
                         framed.push(b'\n');
-                        self.host_out.push_control(framed);
-                        self.summary.core_to_host_frames += 1;
+                        if self.host_out.push_control_reserved(framed, &self.config) {
+                            self.summary.core_to_host_frames += 1;
+                        }
                     }
                     ResponseDisposition::DropLateCancelled => {
                         self.summary.late_responses_dropped += 1;

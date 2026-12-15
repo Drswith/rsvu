@@ -228,6 +228,20 @@ fn e2e_daemon_mcp_handshake_tools_and_cancelled_slow_query()
         Some(1)
     );
 
+    // Out-of-bounds schema argument must return JSON-RPC -32602 rather than silently defaulting.
+    write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "rsvu_search", "arguments": { "query": "tenant_id", "limit": 999 } }
+        }),
+    )?;
+    let bad_param_resp = recv_json_timeout(&rx, Duration::from_secs(3))?;
+    assert_eq!(bad_param_resp["id"], 4);
+    assert_eq!(bad_param_resp["error"]["code"].as_i64(), Some(-32602));
+
     // Trigger slow query then immediately cancel via MCP notifications/cancelled.
     write_json_line(
         &mut stdin,

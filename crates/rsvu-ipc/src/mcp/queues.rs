@@ -1,6 +1,6 @@
 //! Bounded NDJSON framer, short-write outbound queues, and direction-isolated in-flight tracking.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use super::jsonrpc::{Direction, JsonRpcId};
 use crate::protocol::MAX_IPC_FRAME_BYTES;
@@ -190,6 +190,24 @@ impl OutboundQueue {
         true
     }
 
+    pub(crate) fn push_control_reserved(&mut self, frame: Vec<u8>, cfg: &ForwarderConfig) -> bool {
+        let max_bytes = cfg
+            .outbound_hard_bytes
+            .saturating_add(cfg.control_reserve_bytes);
+        let max_frames = cfg
+            .outbound_max_frames
+            .saturating_add(cfg.control_reserve_frames);
+        if (self.total_bytes.saturating_add(frame.len()) > max_bytes
+            || self.frames.len() >= max_frames)
+            && !self.frames.is_empty()
+        {
+            return false;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(frame.len());
+        self.frames.push_back(frame);
+        true
+    }
+
     pub(crate) fn push_control(&mut self, frame: Vec<u8>) {
         self.total_bytes = self.total_bytes.saturating_add(frame.len());
         self.frames.push_back(frame);
@@ -204,8 +222,9 @@ impl OutboundQueue {
 
 #[derive(Debug, Default)]
 pub(crate) struct BoundedIdSet {
-    set: HashSet<JsonRpcId>,
-    order: VecDeque<JsonRpcId>,
+    entries: HashMap<JsonRpcId, u64>,
+    order: VecDeque<(u64, JsonRpcId)>,
+    next_seq: u64,
 }
 
 impl BoundedIdSet {
@@ -213,26 +232,41 @@ impl BoundedIdSet {
         if limit == 0 {
             return;
         }
-        if self.set.insert(id.clone()) {
-            self.order.push_back(id);
-            while self.set.len() > limit {
-                if let Some(old) = self.order.pop_front() {
-                    self.set.remove(&old);
-                }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(id.clone(), seq);
+        self.order.push_back((seq, id));
+
+        // Evict stale tombstones or oldest entries so `order.len()` stays strictly bounded.
+        while self.entries.len() > limit {
+            let Some((old_seq, old_id)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_id).copied() == Some(old_seq) {
+                let _ = self.entries.remove(&old_id);
             }
+        }
+        if self.order.len() > limit.saturating_mul(2) {
+            self.order
+                .retain(|(s, k)| self.entries.get(k).copied() == Some(*s));
         }
     }
 
     pub(crate) fn remove(&mut self, id: &JsonRpcId) -> bool {
-        self.set.remove(id)
+        let removed = self.entries.remove(id).is_some();
+        if removed && self.order.len() > self.entries.len().saturating_mul(2).saturating_add(16) {
+            self.order
+                .retain(|(s, k)| self.entries.get(k).copied() == Some(*s));
+        }
+        removed
     }
 
     pub(crate) fn contains(&self, id: &JsonRpcId) -> bool {
-        self.set.contains(id)
+        self.entries.contains_key(id)
     }
 
     pub(crate) fn clear(&mut self) {
-        self.set.clear();
+        self.entries.clear();
         self.order.clear();
     }
 }
@@ -276,6 +310,17 @@ impl InFlightTracker {
         self.next_seq = self.next_seq.saturating_add(1);
         map.insert(id, seq);
         true
+    }
+
+    pub(crate) fn untrack_request(&mut self, dir: Direction, id: &JsonRpcId) {
+        match dir {
+            Direction::HostToCore => {
+                let _ = self.host_to_core.remove(id);
+            }
+            Direction::CoreToHost => {
+                let _ = self.core_to_host.remove(id);
+            }
+        }
     }
 
     pub(crate) fn cancel_request(&mut self, dir: Direction, id: &JsonRpcId, limit: usize) {
@@ -341,4 +386,35 @@ pub(crate) enum ResponseDisposition {
     Forward,
     DropLateCancelled,
     DropUnknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_id_set_stays_bounded_under_repeated_remove_churn_and_reinsert() {
+        let mut set = BoundedIdSet::default();
+        for i in 0..10_000_i64 {
+            let id = JsonRpcId::Int(i);
+            set.insert(id.clone(), 16);
+            assert!(set.remove(&id));
+        }
+        assert!(
+            set.order.len() <= 32,
+            "deque tombstones leaked: len={}",
+            set.order.len()
+        );
+
+        // Generation safety: re-inserting ID 1 must NOT be evicted by an older tombstone.
+        set.clear();
+        let target = JsonRpcId::Int(1);
+        set.insert(target.clone(), 4);
+        assert!(set.remove(&target));
+        set.insert(target.clone(), 4);
+        for i in 2..=4 {
+            set.insert(JsonRpcId::Int(i), 4);
+        }
+        assert!(set.contains(&target));
+    }
 }

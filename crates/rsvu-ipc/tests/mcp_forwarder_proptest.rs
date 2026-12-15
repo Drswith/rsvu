@@ -346,3 +346,36 @@ proptest! {
         prop_assert!(got_ping, "framer must recover cleanly after arbitrary bytes and oversized line");
     }
 }
+
+#[test]
+fn core_to_host_saturation_rolls_back_tracking_while_control_reserve_accepts_cancel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg = ForwarderConfig {
+        outbound_soft_bytes: 64,
+        outbound_hard_bytes: 96,
+        outbound_max_frames: 2,
+        control_reserve_bytes: 256,
+        control_reserve_frames: 4,
+        ..ForwarderConfig::default()
+    };
+    let mut state = McpForwarderState::new(cfg);
+
+    // Fill host_out above hard limit with first Core->Host request.
+    state.on_core_bytes(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"roots/list\",\"params\":{\"pad\":\"123456789012345678901234567890\"}}\n",
+    );
+    assert_eq!(state.tracker.pending_core_to_host(), 1);
+
+    // Second Core->Host request exceeds host_out hard limit -> MUST roll back tracking & reply -32600.
+    state.on_core_bytes(
+        b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"roots/list\",\"params\":{\"pad\":\"12345678901234567890\"}}\n",
+    );
+    assert_eq!(state.tracker.pending_core_to_host(), 1);
+
+    // Meanwhile control reserve STILL accepts a cancellation frame even though data is saturated.
+    state.on_core_bytes(
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+    );
+    assert_eq!(state.tracker.pending_core_to_host(), 0);
+    Ok(())
+}
