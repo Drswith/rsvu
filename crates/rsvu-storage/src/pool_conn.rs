@@ -185,6 +185,17 @@ pub fn open_readonly_query_connection(
     cache_kib: u32,
     busy_timeout_ms: u32,
 ) -> Result<Connection, RsvuError> {
+    open_readonly_query_connection_with_tokenizer(db_path, cache_kib, busy_timeout_ms, None)
+}
+
+/// Opens a bounded read-only, non-creating SQLite connection and registers an optional custom
+/// FTS5 tokenizer (e.g., `rsvu_code_zh`) for scoped `search` queries without mutating the DB.
+pub fn open_readonly_query_connection_with_tokenizer(
+    db_path: &Path,
+    cache_kib: u32,
+    busy_timeout_ms: u32,
+    custom_tokenizer: Option<CustomTokenizer>,
+) -> Result<Connection, RsvuError> {
     if !db_path.is_file() {
         return Err(RsvuError::Storage {
             category: "db_missing",
@@ -193,6 +204,9 @@ pub fn open_readonly_query_connection(
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db_path, flags).map_err(map_sql_err)?;
+    if let Some(custom) = custom_tokenizer {
+        register_fts5_tokenizer(&conn, custom.name, custom.callback)?;
+    }
     apply_common_pragmas(&conn, cache_kib, i64::from(busy_timeout_ms))?;
     conn.pragma_update(None, "query_only", true)
         .map_err(map_sql_err)?;

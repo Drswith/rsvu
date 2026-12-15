@@ -236,7 +236,7 @@ impl ProjectExperienceEngine {
     }
 }
 
-fn load_scoped_active_decisions(
+pub(crate) fn load_scoped_active_decisions(
     conn: &Connection,
     scope: &ResolvedScope,
     include_global: bool,

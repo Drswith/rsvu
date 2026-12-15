@@ -1,6 +1,7 @@
 //! Relevance scoring, Monorepo suppression, unanchored conflict pairing, and `hook-prompt` formatting.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use rsvu_core::{ProjectVersion, ResolvedScope};
 use rsvu_ingest::tokenize_code_zh;
@@ -11,7 +12,7 @@ use crate::model::{
     RecalledDecision, UnanchoredConflict,
 };
 
-const MIN_HOOK_PROMPT_SCORE: i32 = 34;
+const MIN_HOOK_PROMPT_SCORE: i32 = 48;
 
 const GENERIC_BOILERPLATE_TERMS: &[&str] = &[
     "status",
@@ -29,6 +30,23 @@ const GENERIC_BOILERPLATE_TERMS: &[&str] = &[
     "table",
     "css",
     "cli",
+    "packages",
+    "src",
+    "lib",
+    "rs",
+    "json",
+    "jsonl",
+    "toml",
+    "md",
+    "sql",
+    "ts",
+    "js",
+    "py",
+    "go",
+    "sh",
+    "yaml",
+    "yml",
+    "svg",
     "状态",
     "修改",
     "改为",
@@ -44,6 +62,43 @@ const GENERIC_BOILERPLATE_TERMS: &[&str] = &[
     "配置",
     "命令行",
     "序列化",
+    "规则",
+    "约定",
+    "参数",
+    "模式",
+    "策略",
+    "方案",
+    "报错",
+    "错误码",
+    "错误",
+    "调整",
+    "查看",
+    "打开",
+    "重构",
+    "确认",
+    "本仓库",
+    "项目",
+    "临时",
+    "目录",
+    "需要",
+    "可以",
+    "怎么",
+    "什么",
+    "为什么",
+    "是不是",
+    "一下",
+    "统一",
+    "建议",
+    "要求",
+    "如何",
+    "本地",
+    "使用",
+    "采用",
+    "必须",
+    "禁止",
+    "设置",
+    "任务",
+    "静态",
 ];
 
 pub(crate) fn rank_and_format_decisions(
@@ -52,11 +107,12 @@ pub(crate) fn rank_and_format_decisions(
     req: &ProjectQueryRequest,
     mut decisions: Vec<RecalledDecision>,
 ) -> HookPromptResponse {
-    let prompt_terms = extract_specific_terms(&req.prompt);
+    let dir_scaffolding = extract_dir_scaffolding(&req.cwd, scope);
     let prompt_lower = req.prompt.to_lowercase();
 
     for dec in &mut decisions {
-        dec.relevance_score = score_decision(&prompt_lower, &prompt_terms, scope, dec);
+        dec.relevance_score =
+            score_decision(&prompt_lower, &req.prompt, &dir_scaffolding, scope, dec);
     }
 
     let min_score = match req.mode {
@@ -118,13 +174,36 @@ pub(crate) fn rank_and_format_decisions(
     }
 }
 
-fn score_decision(
+pub(crate) fn extract_dir_scaffolding(cwd: &Path, scope: &ResolvedScope) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some(sp) = scope.subpath.as_deref() {
+        for seg in sp.split(['/', '-', '_', '.']) {
+            if seg.chars().count() >= 2 {
+                out.insert(seg.to_lowercase());
+            }
+        }
+    }
+    for comp in cwd.components().rev().take(2) {
+        let s = comp.as_os_str().to_string_lossy();
+        for seg in s.split(['/', '-', '_', '.']) {
+            if seg.chars().count() >= 2 {
+                out.insert(seg.to_lowercase());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn score_decision(
     prompt_lower: &str,
-    prompt_terms: &HashSet<String>,
+    raw_prompt: &str,
+    dir_scaffolding: &HashSet<String>,
     scope: &ResolvedScope,
     dec: &RecalledDecision,
 ) -> i32 {
     let mut score: i32 = 0;
+    let mut direct_anchor_hit = false;
+    let mut path_stem_opt: Option<String> = None;
 
     if let Some(tk) = &dec.topic_key {
         let raw = tk.as_str();
@@ -132,8 +211,16 @@ fn score_decision(
             .split_once(':')
             .map(|(_, rest)| rest.to_lowercase())
             .unwrap_or_default();
+        if raw.starts_with("path:") {
+            path_stem_opt = target
+                .rsplit_once('/')
+                .map(|(_, file)| file)
+                .or(Some(target.as_str()))
+                .and_then(|f| f.split_once('.').map(|(s, _)| s.to_owned()));
+        }
         if !target.is_empty() && prompt_lower.contains(&target) {
             score += 60;
+            direct_anchor_hit = true;
         } else if let Some(stem) = target
             .rsplit_once('/')
             .map(|(_, file)| file)
@@ -143,27 +230,77 @@ fn score_decision(
             && prompt_lower.contains(stem)
         {
             score += 40;
+            direct_anchor_hit = true;
         }
+    }
 
-        if let (Some(caller_sub), Some(rel_path)) =
-            (scope.subpath.as_deref(), raw.strip_prefix("path:"))
+    for tok in raw_prompt.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if tok.len() >= 10
+            && tok.chars().any(|c| c.is_ascii_lowercase())
+            && tok.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2
+            && dec.summary_text.contains(tok)
         {
-            if rel_path.starts_with(caller_sub) {
-                score += 14;
-            } else if rel_path.contains('/') {
-                if dec.confirmation == ConfirmationState::Inferred {
-                    score -= 45;
-                } else {
-                    score -= 15;
-                }
-            }
+            score += 42;
+            direct_anchor_hit = true;
+            break;
         }
     }
 
     let summary_terms = extract_specific_terms(&dec.summary_text);
-    let overlap_count = prompt_terms.intersection(&summary_terms).count();
-    let overlap_i32 = i32::try_from(overlap_count).unwrap_or(10);
+    let mut matched_spans: Vec<(usize, usize, String, bool)> = Vec::new();
+    for tok in tokenize_code_zh(raw_prompt, Fts5TokenizeMode::Document) {
+        if tok.term.chars().count() >= 2
+            && !is_generic_term(&tok.term)
+            && !tok.term.chars().all(|c| c.is_ascii_digit())
+            && !dir_scaffolding.contains(&tok.term)
+            && summary_terms.contains(&tok.term)
+        {
+            let is_ascii = tok.term.is_ascii();
+            matched_spans.push((tok.start_byte, tok.end_byte, tok.term, is_ascii));
+        }
+    }
+    matched_spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut seen_terms: HashSet<String> = HashSet::new();
+    let mut independent_spans = 0_usize;
+    let mut last_kept_end: usize = 0;
+    let mut last_kept_ascii = false;
+    for (s, e, term, is_ascii) in matched_spans {
+        let min_next = if is_ascii && last_kept_ascii {
+            last_kept_end.saturating_add(2)
+        } else {
+            last_kept_end
+        };
+        if s >= min_next && seen_terms.insert(term) {
+            independent_spans += 1;
+            last_kept_end = e;
+            last_kept_ascii = is_ascii;
+        }
+    }
+    let overlap_i32 = i32::try_from(independent_spans).unwrap_or(10);
     score += overlap_i32 * 18;
+
+    if !direct_anchor_hit
+        && let Some(dec_stem) = path_stem_opt
+        && prompt_mentions_other_source_file(prompt_lower, &dec_stem)
+    {
+        score -= 30;
+    }
+
+    if score > 0
+        && let Some(tk) = &dec.topic_key
+        && let (Some(caller_sub), Some(rel_path)) =
+            (scope.subpath.as_deref(), tk.as_str().strip_prefix("path:"))
+    {
+        if rel_path.starts_with(caller_sub) {
+            score += 4;
+        } else if rel_path.contains('/') {
+            if dec.confirmation == ConfirmationState::Inferred {
+                score -= 45;
+            } else {
+                score -= 15;
+            }
+        }
+    }
 
     if dec.confirmation == ConfirmationState::Confirmed && score > 0 {
         score += 6;
@@ -172,11 +309,36 @@ fn score_decision(
     score
 }
 
-fn extract_specific_terms(text: &str) -> HashSet<String> {
+fn prompt_mentions_other_source_file(prompt_lower: &str, expected_stem: &str) -> bool {
+    for raw in prompt_lower.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '，' | '。' | '（' | '）')
+    }) {
+        let tok = raw.trim_end_matches(['.', ',', ':', ';']);
+        let Some((base, ext)) = tok.rsplit_once('.') else {
+            continue;
+        };
+        if matches!(
+            ext,
+            "rs" | "ts" | "tsx" | "js" | "py" | "go" | "json" | "toml" | "md"
+        ) {
+            let stem = base.rsplit_once('/').map_or(base, |(_, f)| f);
+            if !stem.is_empty() && stem != expected_stem {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn extract_specific_terms(text: &str) -> HashSet<String> {
     tokenize_code_zh(text, Fts5TokenizeMode::Document)
         .into_iter()
         .map(|t| t.term)
-        .filter(|term| term.chars().count() >= 2 && !is_generic_term(term))
+        .filter(|term| {
+            term.chars().count() >= 2
+                && !is_generic_term(term)
+                && !term.chars().all(|c| c.is_ascii_digit())
+        })
         .collect()
 }
 

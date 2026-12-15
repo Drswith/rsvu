@@ -23,7 +23,9 @@ pub use ingest_types::{
 };
 pub use nomem::{BatchCommitStats, commit_chunks_with_nomem_retry, is_sqlite_nomem};
 pub use pool::StoragePool;
-pub use pool_conn::{CustomTokenizer, open_readonly_query_connection};
+pub use pool_conn::{
+    CustomTokenizer, open_readonly_query_connection, open_readonly_query_connection_with_tokenizer,
+};
 pub use schema::{
     GlobalMeta, GlobalPolicyVersions, SCHEMA_VERSION, TokenizerKind, bump_repo_shared_version,
     bump_worktree_local_version, ensure_fts_tokenizer, read_global_meta, read_global_versions,
