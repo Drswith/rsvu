@@ -379,3 +379,50 @@ fn core_to_host_saturation_rolls_back_tracking_while_control_reserve_accepts_can
     assert_eq!(state.tracker.pending_core_to_host(), 0);
     Ok(())
 }
+
+#[test]
+fn large_tracked_responses_are_never_dropped_under_small_max_queue_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cfg = ForwarderConfig {
+        outbound_soft_bytes: 4096,
+        outbound_hard_bytes: 8192,
+        ..ForwarderConfig::default()
+    };
+    let mut state = McpForwarderState::new(cfg);
+
+    // Register two Host->Core requests (id=1, id=2) and two Core->Host requests (id=10, id=11).
+    state.on_host_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+    state.on_host_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+    state.on_core_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"roots/list\"}\n");
+    state.on_core_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"roots/list\"}\n");
+
+    let mut cur = 0_usize;
+    let _ = drain_queue_short_writes(&mut state.core_out, &[4096], &mut cur);
+    let _ = drain_queue_short_writes(&mut state.host_out, &[4096], &mut cur);
+
+    // Seed both outbound queues past outbound_hard_bytes (8192 B), then deliver 300 KiB tracked responses.
+    let pad_small = "a".repeat(8000);
+    let pad_300k = "b".repeat(300 * 1024);
+    let core_resp_1 =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"p\":\"{pad_small}\"}}}}\n");
+    let core_resp_2 =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"p\":\"{pad_300k}\"}}}}\n");
+    state.on_core_bytes(core_resp_1.as_bytes());
+    state.on_core_bytes(core_resp_2.as_bytes());
+
+    let host_resp_10 =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{{\"p\":\"{pad_small}\"}}}}\n");
+    let host_resp_11 =
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{{\"p\":\"{pad_300k}\"}}}}\n");
+    state.on_host_bytes(host_resp_10.as_bytes());
+    state.on_host_bytes(host_resp_11.as_bytes());
+
+    assert_eq!(state.tracker.pending_host_to_core(), 0);
+    assert_eq!(state.tracker.pending_core_to_host(), 0);
+
+    let host_frames = drain_queue_short_writes(&mut state.host_out, &[4096], &mut cur);
+    assert_eq!(host_frames.len(), 2);
+    let core_frames = drain_queue_short_writes(&mut state.core_out, &[4096], &mut cur);
+    assert_eq!(core_frames.len(), 2);
+    Ok(())
+}

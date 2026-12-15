@@ -181,11 +181,7 @@ impl McpForwarderState {
                 if self.core_out.push_data(framed, &self.config) {
                     self.summary.host_to_core_frames += 1;
                 } else {
-                    self.tracker.cancel_request(
-                        Direction::HostToCore,
-                        &id,
-                        self.config.max_cancelled_history,
-                    );
+                    self.tracker.untrack_request(Direction::HostToCore, &id);
                     self.host_out.push_control(synthesize_jsonrpc_error_line(
                         &id,
                         JSONRPC_INVALID_REQUEST,
@@ -225,9 +221,9 @@ impl McpForwarderState {
                         if !self.core_disconnected {
                             let mut framed = strip_cr_owned(line);
                             framed.push(b'\n');
-                            if self.core_out.push_control_reserved(framed, &self.config) {
-                                self.summary.host_to_core_frames += 1;
-                            }
+                            // Tracked 1:1 responses are never dropped by data/reserve caps.
+                            self.core_out.push_control(framed);
+                            self.summary.host_to_core_frames += 1;
                         }
                     }
                     ResponseDisposition::DropLateCancelled => {
@@ -261,14 +257,11 @@ impl McpForwarderState {
                         self.summary.core_to_host_frames += 1;
                     } else {
                         self.tracker.untrack_request(Direction::CoreToHost, &id);
-                        let _ = self.core_out.push_control_reserved(
-                            synthesize_jsonrpc_error_line(
-                                &id,
-                                JSONRPC_INVALID_REQUEST,
-                                "host outbound queue saturated",
-                            ),
-                            &self.config,
-                        );
+                        self.core_out.push_control(synthesize_jsonrpc_error_line(
+                            &id,
+                            JSONRPC_INVALID_REQUEST,
+                            "host outbound queue saturated",
+                        ));
                     }
                 }
             }
@@ -299,9 +292,9 @@ impl McpForwarderState {
                     ResponseDisposition::Forward => {
                         let mut framed = strip_cr_owned(line);
                         framed.push(b'\n');
-                        if self.host_out.push_control_reserved(framed, &self.config) {
-                            self.summary.core_to_host_frames += 1;
-                        }
+                        // Tracked 1:1 responses are never dropped by data/reserve caps.
+                        self.host_out.push_control(framed);
+                        self.summary.core_to_host_frames += 1;
                     }
                     ResponseDisposition::DropLateCancelled => {
                         self.summary.late_responses_dropped += 1;
