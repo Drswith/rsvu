@@ -15,7 +15,7 @@ use crate::schema::{SCHEMA_VERSION, init_schema, map_sql_err, read_global_meta};
 pub struct StoragePool {
     db_path: PathBuf,
     budget: MemoryBudget,
-    writer: Mutex<Connection>,
+    writer: Mutex<Option<Connection>>,
     readers: (Mutex<Vec<Connection>>, Condvar),
 }
 
@@ -56,7 +56,7 @@ impl StoragePool {
         let pool = Self {
             db_path: db_path.to_path_buf(),
             budget,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(Some(writer)),
             readers: (Mutex::new(reader_vec), Condvar::new()),
         };
         let _ = pool.self_check()?;
@@ -76,12 +76,45 @@ impl StoragePool {
     }
 
     /// Executes a closure with exclusive access to the single writer connection.
+    ///
+    /// Guarantees no writer connection with an open uncommitted transaction is ever reused:
+    /// cleans up via `ROLLBACK` or drops the tainted connection so the next call reopens cleanly.
     pub fn with_writer<T, F>(&self, f: F) -> Result<T, RsvuError>
     where
         F: FnOnce(&mut Connection) -> Result<T, RsvuError>,
     {
         let mut guard = self.writer.lock().map_err(|_| RsvuError::LockPoisoned)?;
-        f(&mut guard)
+        let mut conn = match guard.take() {
+            Some(c) => c,
+            None => open_writer_connection(&self.db_path, self.budget.writer_cache_kib)?,
+        };
+        let res = f(&mut conn);
+        if !conn.is_autocommit() {
+            let rb = conn.execute_batch("ROLLBACK;");
+            if rb.is_err() || !conn.is_autocommit() {
+                drop(conn);
+                return match res {
+                    Err(e) => Err(e),
+                    Ok(_) => Err(RsvuError::Storage {
+                        category: "sqlite_rollback",
+                        detail: match rb {
+                            Err(e) => format!("failed to roll back dirty writer tx: {e}"),
+                            Ok(()) => "writer remained non-autocommit after rollback".to_owned(),
+                        },
+                    }),
+                };
+            }
+            *guard = Some(conn);
+            return match res {
+                Err(e) => Err(e),
+                Ok(_) => Err(RsvuError::Storage {
+                    category: "sqlite_rollback",
+                    detail: "writer closure left an active uncommitted transaction".to_owned(),
+                }),
+            };
+        }
+        *guard = Some(conn);
+        res
     }
 
     /// Checks out a bounded read-only connection, executes `f`, and returns it on drop.
@@ -352,6 +385,31 @@ mod tests {
         assert!(report.memory_management_enabled);
         assert_eq!(report.heap.hard_limit_bytes, 32 * 1024 * 1024);
         assert_eq!(report.heap.soft_limit_bytes, 22 * 1024 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn with_writer_cleans_or_replaces_dirty_transaction_before_reuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("dirty-writer.db");
+        let pool = StoragePool::open(&db_path, MemoryBudget::default())?;
+
+        let err = pool.with_writer(|w| {
+            w.execute_batch("BEGIN IMMEDIATE;").map_err(map_sql_err)?;
+            assert!(!w.is_autocommit());
+            Err::<(), _>(RsvuError::SqliteBusy)
+        });
+        assert!(matches!(err, Err(RsvuError::SqliteBusy)));
+
+        pool.with_writer(|w| {
+            assert!(w.is_autocommit());
+            let tx = w
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })?;
         Ok(())
     }
 }
