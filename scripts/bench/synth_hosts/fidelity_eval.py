@@ -31,11 +31,11 @@ def eval_claude_fidelity(out_root: Path, sample_files: int = 80) -> dict[str, An
     obs_roles: Counter[str] = Counter()
     obs_bytes: Counter[str] = Counter()
     tot_bytes = 0
-    tool_results_total = 0
-    tool_results_matched = 0
+    seen_calls_by_session: dict[str, set[str]] = {}
+    seen_calls_all: set[str] = set()
+    sampled_results: list[tuple[str, str]] = []
 
     for fp in files[:sample_files]:
-        seen_call_ids: set[str] = set()
         for raw in fp.read_bytes().splitlines():
             if not raw.strip():
                 continue
@@ -54,6 +54,7 @@ def eval_claude_fidelity(out_root: Path, sample_files: int = 80) -> dict[str, An
             for req in spec.get("required_keys", []):
                 if req not in obj:
                     missing_keys.append(f"{rt}:{req}")
+            sess_id = str(obj.get("sessionId") or "")
             content = (obj.get("message") or {}).get("content") if isinstance(obj.get("message"), dict) else None
             if isinstance(content, list):
                 for blk in content:
@@ -61,15 +62,45 @@ def eval_claude_fidelity(out_root: Path, sample_files: int = 80) -> dict[str, An
                         continue
                     bt = blk.get("type")
                     if rt == "assistant" and bt == "tool_use" and isinstance(blk.get("id"), str):
-                        seen_call_ids.add(blk["id"])
+                        cid = blk["id"]
+                        seen_calls_all.add(cid)
+                        seen_calls_by_session.setdefault(sess_id, set()).add(cid)
                     elif rt == "user" and bt == "tool_result":
-                        tool_results_total += 1
-                        if str(blk.get("tool_use_id") or "") in seen_call_ids:
-                            tool_results_matched += 1
+                        sampled_results.append((sess_id, str(blk.get("tool_use_id") or "")))
             k = rt if rt in ("user", "assistant", "system", "file-history-snapshot", "summary") else "other"
             obs_roles[k] += 1
             obs_bytes[k] += len(raw)
             tot_bytes += len(raw)
+
+    def _is_matched(sess_id: str, tid: str) -> bool:
+        if not tid:
+            return False
+        if sess_id:
+            return tid in seen_calls_by_session.get(sess_id, ())
+        return tid in seen_calls_all
+
+    if len(files) > sample_files and any(not _is_matched(s, t) for s, t in sampled_results):
+        for fp in files[sample_files:]:
+            for raw in fp.read_bytes().splitlines():
+                if not raw.strip():
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                    continue
+                sess_id = str(obj.get("sessionId") or "")
+                content = (obj.get("message") or {}).get("content") if isinstance(obj.get("message"), dict) else None
+                if isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_use" and isinstance(blk.get("id"), str):
+                            cid = blk["id"]
+                            seen_calls_all.add(cid)
+                            seen_calls_by_session.setdefault(sess_id, set()).add(cid)
+
+    tool_results_total = len(sampled_results)
+    tool_results_matched = sum(1 for s, t in sampled_results if _is_matched(s, t))
 
     if tool_results_total == 0 or tool_results_matched < tool_results_total:
         missing_keys.append(f"unlinked_tool_result:{tool_results_matched}/{tool_results_total}")
@@ -106,29 +137,33 @@ def eval_cursor_fidelity(out_root: Path) -> dict[str, Any]:
 
     uri = f"file:{urllib.parse.quote(str(global_db))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
+    comp_cnt = 0
+    bub_rows: list[tuple[Any, ...]] = []
+    tf_share = 0.0
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         for req_t in ("ItemTable", "cursorDiskKV"):
             if req_t not in tables:
                 violations.append(f"missing table {req_t}")
-        comp_cnt = conn.execute("SELECT count(*) FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'").fetchone()[0]
-        bub_rows = conn.execute("SELECT value FROM cursorDiskKV WHERE key >= 'bubbleId:' AND key < 'bubbleId;' LIMIT 2000").fetchall()
-        tf_cnt = 0
-        for (v,) in bub_rows:
-            bo = json.loads(v)
-            for req in ("type", "createdAt", "timestamp", "workspaceProjectDir"):
-                if req not in bo:
-                    violations.append(f"bubble missing {req}")
-                    break
-            if isinstance(bo.get("toolFormerData"), dict):
-                tf_cnt += 1
-        tf_share = tf_cnt / max(1, len(bub_rows))
+        if "cursorDiskKV" in tables:
+            comp_cnt = conn.execute("SELECT count(*) FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'").fetchone()[0]
+            bub_rows = conn.execute("SELECT value FROM cursorDiskKV WHERE key >= 'bubbleId:' AND key < 'bubbleId;' LIMIT 2000").fetchall()
+            tf_cnt = 0
+            for (v,) in bub_rows:
+                bo = json.loads(v)
+                for req in ("type", "createdAt", "timestamp", "workspaceProjectDir"):
+                    if req not in bo:
+                        violations.append(f"bubble missing {req}")
+                        break
+                if isinstance(bo.get("toolFormerData"), dict):
+                    tf_cnt += 1
+            tf_share = tf_cnt / max(1, len(bub_rows))
     finally:
         conn.close()
 
     ws_files = list(ws_dir.glob("*/workspace.json")) if ws_dir.is_dir() else []
     g1_pass = (not violations) and comp_cnt > 0 and len(bub_rows) > 0 and len(ws_files) > 0
-    soft = _rel_closeness(tf_share, float(prof["actions"]["has_tool_former_share"]), 0.70)
+    soft = _rel_closeness(tf_share, float(prof["actions"]["has_tool_former_share"]), 0.70) if bub_rows else 0.0
     return {
         "host": "cursor",
         "g1_pass": g1_pass,
@@ -148,26 +183,29 @@ def eval_opencode_fidelity(out_root: Path) -> dict[str, Any]:
 
     uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
+    parts: list[tuple[Any, ...]] = []
+    tool_share = 0.0
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         for req_t in ("project", "session", "message", "part"):
             if req_t not in tables:
                 violations.append(f"missing table {req_t}")
-        parts = conn.execute("SELECT data FROM part LIMIT 2000").fetchall()
-        pt_counts: Counter[str] = Counter()
-        for (raw,) in parts:
-            if not (raw.startswith('{"type":"') or raw.startswith("{'type'")):
-                violations.append("part.data missing leading compact type key")
-                break
-            po = json.loads(raw)
-            pt_counts[str(po.get("type") or "other")] += 1
-        tool_share = pt_counts["tool"] / max(1, len(parts))
+        if "part" in tables:
+            parts = conn.execute("SELECT data FROM part LIMIT 2000").fetchall()
+            pt_counts: Counter[str] = Counter()
+            for (raw,) in parts:
+                if not (raw.startswith('{"type":"') or raw.startswith("{'type'")):
+                    violations.append("part.data missing leading compact type key")
+                    break
+                po = json.loads(raw)
+                pt_counts[str(po.get("type") or "other")] += 1
+            tool_share = pt_counts["tool"] / max(1, len(parts))
     finally:
         conn.close()
 
     g1_pass = (not violations) and len(parts) > 0
     ref_tool = float(prof["message_composition"]["part_type_shares"].get("tool", 0.5))
-    soft = _rel_closeness(tool_share, ref_tool, 0.75)
+    soft = _rel_closeness(tool_share, ref_tool, 0.75) if parts else 0.0
     return {
         "host": "opencode",
         "g1_pass": g1_pass,

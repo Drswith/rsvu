@@ -198,6 +198,48 @@ class SynthHostsTests(unittest.TestCase):
             )
             self.assertGreaterEqual(len(json.loads(r_oc.stdout).get("hits", [])), 1)
 
+    def test_fidelity_evaluators_handle_split_claude_and_missing_sqlite_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Split Claude session across two files where sample_files=1 visits only result first.
+            proj = root / "cc" / "projects" / "-tmp-demo"
+            proj.mkdir(parents=True)
+            (proj / "01_result.jsonl").write_text(
+                json.dumps({
+                    "type": "user", "uuid": "u1", "sessionId": "s-split", "cwd": "/tmp/demo",
+                    "timestamp": "2026-06-01T00:00:02Z",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            (proj / "02_call.jsonl").write_text(
+                json.dumps({
+                    "type": "assistant", "uuid": "a1", "sessionId": "s-split", "cwd": "/tmp/demo",
+                    "timestamp": "2026-06-01T00:00:01Z",
+                    "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "Bash", "input": {"command": "true"}}]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            cc_chk = eval_claude_fidelity(root / "cc", sample_files=1)
+            self.assertTrue(cc_chk["g1_pass"], cc_chk)
+            self.assertEqual(cc_chk["tool_results_matched"], 1)
+
+            # Empty Cursor DB without cursorDiskKV must return g1_pass=False rather than raising.
+            cur_db = root / "cur" / "User" / "globalStorage" / "state.vscdb"
+            cur_db.parent.mkdir(parents=True)
+            sqlite3.connect(str(cur_db)).close()
+            cur_chk = eval_cursor_fidelity(root / "cur")
+            self.assertFalse(cur_chk["g1_pass"])
+            self.assertIn("missing table cursorDiskKV", cur_chk["violations"])
+
+            # Empty OpenCode DB without part must return g1_pass=False rather than raising.
+            oc_db = root / "oc" / "opencode.db"
+            oc_db.parent.mkdir(parents=True)
+            sqlite3.connect(str(oc_db)).close()
+            oc_chk = eval_opencode_fidelity(root / "oc")
+            self.assertFalse(oc_chk["g1_pass"])
+            self.assertIn("missing table part", oc_chk["violations"])
+
 
 if __name__ == "__main__":
     unittest.main()
