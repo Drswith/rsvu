@@ -266,3 +266,90 @@ fn response_exceeding_max_response_bytes_is_rejected_with_payload_too_large()
     srv_thread.join().map_err(|_| "server join failed")??;
     Ok(())
 }
+
+#[test]
+fn search_over_oversized_messages_stays_under_default_ipc_response_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("r");
+    init_git_repo(&repo)?;
+
+    let mut lines = vec![
+        serde_json::json!({
+            "timestamp": "2026-12-16T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "session_id": "s-big", "cwd": repo.to_string_lossy() }
+        })
+        .to_string(),
+    ];
+    let pad = "padding_trace_segment_".repeat(8_000);
+    for idx in 0..6 {
+        lines.push(
+            serde_json::json!({
+                "timestamp": format!("2026-12-16T10:00:{:02}Z", idx + 1),
+                "role": "user",
+                "id": format!("m-big-{idx}"),
+                "content": format!("msg {idx} {pad} oversized_ipc_canary_marker")
+            })
+            .to_string(),
+        );
+    }
+    let jsonl_path = tmp.path().join("big.jsonl");
+    fs::write(&jsonl_path, lines.join("\n") + "\n")?;
+
+    let paths = RuntimePaths::resolve(Some(&tmp.path().join("rt")))?;
+    let cfg = DaemonConfig::with_defaults(paths.clone(), tmp.path().join("big.db"));
+    let mut server = DaemonServer::bind_and_start(cfg)?;
+    let srv_thread = thread::spawn(move || server.run());
+
+    let mut client = IpcClient::connect(&paths.socket_path, Duration::from_secs(10))?;
+    client.hello()?;
+    let ack = client.call(IpcRequest::IngestHint {
+        ctx: RequestContext {
+            cwd: repo.clone(),
+            host: "codex".to_owned(),
+            session_id: SessionId::parse("seed-big")?,
+        },
+        file_path: jsonl_path,
+        source_id: "big.jsonl".to_owned(),
+        mode: "offline".to_owned(),
+    })?;
+    assert!(matches!(
+        ack,
+        IpcResponse::IngestAck {
+            committed_messages: 6,
+            ..
+        }
+    ));
+
+    let resp = client.call(IpcRequest::Search {
+        ctx: RequestContext {
+            cwd: repo,
+            host: "codex".to_owned(),
+            session_id: SessionId::parse("search-big")?,
+        },
+        query: "oversized_ipc_canary_marker".to_owned(),
+        limit: 5,
+        include_global_rules: false,
+        scope_mode: SearchScopeMode::CurrentProject,
+    })?;
+    match resp {
+        IpcResponse::Search { data, .. } => {
+            let hits = data["hits"].as_array().ok_or("missing hits array")?;
+            assert_eq!(hits.len(), 5);
+            for h in hits {
+                let summary = h["summary_text"].as_str().ok_or("missing summary_text")?;
+                assert!(
+                    summary.len() <= 2_048,
+                    "summary too long: {}",
+                    summary.len()
+                );
+                assert!(summary.contains("oversized_ipc_canary_marker"));
+            }
+        }
+        other => return Err(format!("expected Search response, got {other:?}").into()),
+    }
+    let _ = client.call(IpcRequest::DrainAndStop { timeout_ms: 1000 })?;
+    srv_thread.join().map_err(|_| "server join failed")??;
+    Ok(())
+}
