@@ -163,6 +163,28 @@ def stop_daemon(proc: subprocess.Popen[str]) -> None:
         proc.wait()
 
 
+def snapshot_sqlite_db_files(db_path: Path) -> dict[str, dict[str, Any]]:
+    snap: dict[str, dict[str, Any]] = {}
+    for suf in ("", "-wal"):
+        p = Path(f"{db_path}{suf}")
+        key = suf or "db"
+        if not p.is_file():
+            snap[key] = {"exists": False, "size": 0}
+            continue
+        st = p.stat()
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                h.update(chunk)
+        snap[key] = {
+            "exists": True,
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "sha256": h.hexdigest(),
+        }
+    return snap
+
+
 def db_bytes_total(db_path: Path) -> int:
     total = 0
     for suf in ("", "-wal", "-shm"):
@@ -426,8 +448,28 @@ def evaluate_stage4_red_lines(repo_root: Path, rsvu_bin: Path) -> dict[str, Any]
                         affirm = exp.get("active_summary_must_affirm", "")
                         if affirm and affirm not in ipc_hook_output(rsvu_bin, rsvu_rt, c_dir, f"{mid}-tk", tk):
                             ok_m = False
+                        if exp.get("must_preserve_superseded_history_for_trace"):
+                            sup_c = conn_ro.execute(
+                                "SELECT COUNT(*) FROM decisions d "
+                                "JOIN decision_evidence de ON de.decision_id = d.decision_id "
+                                "WHERE d.topic_key=? AND d.status IN ('superseded', 'revoked')",
+                                (tk,),
+                            ).fetchone()[0]
+                            msg_hist = conn_ro.execute(
+                                "SELECT COUNT(*) FROM messages WHERE redacted_content LIKE ?",
+                                (f"%{tk}%",),
+                            ).fetchone()[0]
+                            if int(sup_c) < 1 and int(msg_hist) < 2:
+                                ok_m = False
                     if exp.get("forbidden_candidate_kinds"):
-                        ban_c = conn_ro.execute("SELECT COUNT(*) FROM experience_candidates WHERE source_id=? AND turn_seq=? AND candidate_kind='abandon'", (src_id, tseq)).fetchone()[0]
+                        kinds = list(exp["forbidden_candidate_kinds"])
+                        if "abandoned_approach" in kinds and "abandon" not in kinds:
+                            kinds.append("abandon")
+                        placeholders = ",".join("?" for _ in kinds)
+                        ban_c = conn_ro.execute(
+                            f"SELECT COUNT(*) FROM experience_candidates WHERE source_id=? AND turn_seq=? AND candidate_kind IN ({placeholders})",
+                            (src_id, tseq, *kinds),
+                        ).fetchone()[0]
                         if int(ban_c) != 0:
                             ok_m = False
                     if exp.get("must_not_create_active_decision"):
@@ -738,6 +780,7 @@ def main() -> int:
         fwd_footprints: dict[str, float] = {}
         daemon_fp_mib = 0.0
         warm_disk_delta_bytes = 0
+        warm_disk_write_zero = False
         concurrent_mcp_ok = False
         try:
             # Launch 4 concurrent mcp-stdio forwarders from Codex, Cursor, OpenCode, and Claude Code against 1 daemon.
@@ -778,10 +821,11 @@ def main() -> int:
                 ("cursor", cur_hook_cmd, {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "s-cur", "cwd": str(canary_repo), "prompt": "Check `multiclient_closure_v10` single-hook isolation"}, "additional_context"),
                 ("claude-code", cc_hook_cmd, {"hook_event_name": "UserPromptSubmit", "session_id": "s-cc", "cwd": str(canary_repo), "prompt": "Check `multiclient_closure_v10` single-hook isolation"}, "hookSpecificOutput"),
             ]
-            # Warmup once per hook so warm query disk delta reflects steady-state reads.
+            # Warmup once per hook so warm query disk check reflects steady-state reads.
             for label, cmd, payload, _ in hook_cases:
                 subprocess.run(["sh", "-c", cmd], input=json.dumps(payload) + "\n", capture_output=True, text=True, check=True)
             pre_db_bytes = db_bytes_total(rsvu_db)
+            pre_db_snap = snapshot_sqlite_db_files(rsvu_db)
             for label, cmd, payload, key in hook_cases:
                 walls, cpus, peaks = [], [], []
                 hits = 0
@@ -805,7 +849,10 @@ def main() -> int:
                     "cpu_ms_total_p50": pct(sorted(cpus), 50.0),
                     "peak_mib_max": round(max(peaks), 3),
                 }
-            warm_disk_delta_bytes = max(0, db_bytes_total(rsvu_db) - pre_db_bytes)
+            post_db_bytes = db_bytes_total(rsvu_db)
+            post_db_snap = snapshot_sqlite_db_files(rsvu_db)
+            warm_disk_delta_bytes = abs(post_db_bytes - pre_db_bytes)
+            warm_disk_write_zero = (warm_disk_delta_bytes == 0) and (pre_db_snap == post_db_snap)
         finally:
             stop_daemon(daemon)
 
@@ -847,7 +894,7 @@ def main() -> int:
         "four_client_third_party_fidelity_preserved": all(fidelity.values()),
         "concurrent_four_client_mcp_recall_ok": concurrent_mcp_ok,
         "all_three_hook_hosts_20_of_20_hits": all(m["hits"] == 20 for m in hook_metrics.values()),
-        "warm_query_disk_write_zero": warm_disk_delta_bytes == 0,
+        "warm_query_disk_write_zero": warm_disk_write_zero,
         "single_mcp_forwarder_le_2mib": 0.0 < max_single_fwd_mib <= 2.0,
         "combined_daemon_plus_4_forwarders_lt_100mib": 0.0 < combined_fp_mib < 100.0,
         "independent_and_full_rollback_byte_exact": cursor_independent_rb_ok and all_clients_rolled_back_exact,
@@ -921,12 +968,24 @@ def main() -> int:
     ])
     for host, hm in hook_metrics.items():
         md.append(f"| `{host}` | {hm['hits']}/20 | {hm['wall_ms_p50']} / {hm['wall_ms_p95']} | {hm['cpu_ms_total_p50']} | {hm['peak_mib_max']} |")
+    max_hook_p95 = max((m["wall_ms_p95"] for m in hook_metrics.values()), default=0.0)
+    failed_gates = [k for k, v in gates.items() if not v]
+    phase2_note = (
+        f"V1 纯本地 Rust + SQLite FTS5 + 滑窗归并在 4 宿主并发下内存合计 `{combined_fp_mib} MiB`、Hook 热查询最大 `P95 = {max_hook_p95} ms`、`{rl5['negative_total']}` 例负样本误注入 `{rl5['false_injection_rate_pct']}%`、跨项目泄漏 `{rl3['total_leaks']}`；后续二期可按需平滑扩展语义/向量重排插件与 OpenCode 原生事件钩子，不影响现有 V1 存储契约与回退能力。"
+        if all_gates_passed
+        else f"本次验收存在未通过门禁：`{failed_gates}`，须先修复对应门禁再评估二期演进。"
+    )
+    prod_note = (
+        "演练前后四端生产配置与旧版 `~/.config|local/share|cache/deja` SHA-256 与 mtime 100% 一致；人工准出后可直接按序执行 `rsvu cutover backup/apply/check-single-hook --client <codex|cursor|claude-code|opencode>` 切换，或通过 `rsvu cutover rollback` 独立/全量回退。"
+        if live_clients_unchanged and live_legacy_unchanged and cow_clone_unchanged
+        else f"警告：检测到配置或基准快照完整性异常（live_clients={live_clients_unchanged}, live_legacy={live_legacy_unchanged}, cow_clone={cow_clone_unchanged}），禁止切换生产配置。"
+    )
     md.extend([
         "",
         "## 3. 二期演进评估与人工准出后四端切换/回退手册",
         "",
-        "- **二期演进评估**：V1 纯本地 Rust + SQLite FTS5 + 滑窗归并在 4 宿主并发下内存合计不足 `15 MiB`、热查询 `P95 <= 15 ms`、110 例负样本 `<= 1%` 误注入、零跨项目泄漏；后续二期可按需平滑扩展语义/向量重排插件与 OpenCode 原生事件钩子，不影响现有 V1 存储契约与回退能力。",
-        "- **生产零变更保障**：演练前后四端生产配置与旧版 `~/.config|local/share|cache/deja` SHA-256 与 mtime 100% 一致；人工准出后可直接按序执行 `rsvu cutover backup/apply/check-single-hook --client <codex|cursor|claude-code|opencode>` 切换，或通过 `rsvu cutover rollback` 独立/全量回退。",
+        f"- **二期演进评估**：{phase2_note}",
+        f"- **生产零变更保障**：{prod_note}",
     ])
     (out_dir / "drs210_stage4_closure_report.md").write_text("\n".join(md) + "\n")
     print(json.dumps(summary, indent=2))

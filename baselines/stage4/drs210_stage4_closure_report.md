@@ -1,6 +1,6 @@
 # DRS-210 阶段 4 试用准入硬红线验收、多客户端切换与结项归档报告
 
-- **验收时间**：`2026-12-16T04:04:37.885949+00:00`
+- **验收时间**：`2026-12-16T04:23:36.248434+00:00`
 - **运行平台**：`macOS-27.2.1-arm64-arm-64bit-Mach-O`
 - **全部门禁通过 (`all_gates_passed`)**：`True`
 
@@ -26,18 +26,18 @@
 
 | 指标 | 实测数值 | 目标阈值 |
 | --- | ---: | --- |
-| `rsvu daemon` (`baseline`) `phys_footprint` | 5.295 MiB | 共享单实例常驻 |
-| 四端并发 `mcp-stdio` 单进程峰值 (`Codex/Cursor/OpenCode/Claude`) | 1.77 MiB ({'codex': 1.77, 'cursor': 1.77, 'opencode': 1.77, 'claude-code': 1.755}) | `<= 2.0 MiB` |
-| 核心守护 + 4 路并发转发合计 `phys_footprint` | 12.36 MiB | `< 100 MiB` |
+| `rsvu daemon` (`baseline`) `phys_footprint` | 5.173 MiB | 共享单实例常驻 |
+| 四端并发 `mcp-stdio` 单进程峰值 (`Codex/Cursor/OpenCode/Claude`) | 1.755 MiB ({'codex': 1.74, 'cursor': 1.755, 'opencode': 1.755, 'claude-code': 1.755}) | `<= 2.0 MiB` |
+| 核心守护 + 4 路并发转发合计 `phys_footprint` | 12.178 MiB | `< 100 MiB` |
 | 热查询阶段 DB+WAL 磁盘写入增量 | 0 B | `0 B`（热查询零写盘） |
 
 | Hook 宿主（切换后真实配置命令，`N=20`） | 命中 | P50 / P95 (ms) | CPU P50 (ms) | 单进程峰值 (MiB) |
 | --- | ---: | ---: | ---: | ---: |
-| `codex` | 20/20 | 10.0 / 13.021 | 0.0 | 1.907 |
-| `cursor` | 20/20 | 10.0 / 12.637 | 0.0 | 1.891 |
-| `claude-code` | 20/20 | 10.0 / 13.037 | 0.0 | 1.907 |
+| `codex` | 20/20 | 10.0 / 12.931 | 0.0 | 1.891 |
+| `cursor` | 20/20 | 10.0 / 13.118 | 0.0 | 1.907 |
+| `claude-code` | 20/20 | 10.0 / 13.302 | 0.0 | 1.891 |
 
 ## 3. 二期演进评估与人工准出后四端切换/回退手册
 
-- **二期演进评估**：V1 纯本地 Rust + SQLite FTS5 + 滑窗归并在 4 宿主并发下内存合计不足 `15 MiB`、热查询 `P95 <= 15 ms`、110 例负样本 `<= 1%` 误注入、零跨项目泄漏；后续二期可按需平滑扩展语义/向量重排插件与 OpenCode 原生事件钩子，不影响现有 V1 存储契约与回退能力。
+- **二期演进评估**：V1 纯本地 Rust + SQLite FTS5 + 滑窗归并在 4 宿主并发下内存合计 `12.178 MiB`、Hook 热查询最大 `P95 = 13.302 ms`、`110` 例负样本误注入 `0.0%`、跨项目泄漏 `0`；后续二期可按需平滑扩展语义/向量重排插件与 OpenCode 原生事件钩子，不影响现有 V1 存储契约与回退能力。
 - **生产零变更保障**：演练前后四端生产配置与旧版 `~/.config|local/share|cache/deja` SHA-256 与 mtime 100% 一致；人工准出后可直接按序执行 `rsvu cutover backup/apply/check-single-hook --client <codex|cursor|claude-code|opencode>` 切换，或通过 `rsvu cutover rollback` 独立/全量回退。

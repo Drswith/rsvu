@@ -223,5 +223,104 @@ fn sequential_rollout_enforces_prompt_hook_and_preserves_untouched_clients()
         ])?;
         assert_eq!(snap(d, r)?, orig[client]);
     }
+
+    // Fail-closed: malformed non-array UserPromptSubmit must reject apply BEFORE mutating files.
+    let cc_bad_dir = base.join("cc_malformed");
+    let cc_bak_bad = base.join("bak_malformed");
+    fs::create_dir_all(&cc_bad_dir)?;
+    let malformed_settings = serde_json::to_string_pretty(&json!({
+        "hooks": {
+            "UserPromptSubmit": "not-an-array",
+            "SessionStart": [{"hooks": [{"type": "command", "command": "/usr/local/bin/deja hook-prompt"}]}]
+        }
+    }))?;
+    fs::write(cc_bad_dir.join("settings.json"), &malformed_settings)?;
+    run_ok(&[
+        "cutover",
+        "backup",
+        "--client",
+        "claude-code",
+        "--client-dir",
+        &cc_bad_dir.to_string_lossy(),
+        "--backup-dir",
+        &cc_bak_bad.to_string_lossy(),
+    ])?;
+    let fail_apply = Command::new(rsvu_bin())
+        .args([
+            "cutover",
+            "apply",
+            "--client",
+            "claude-code",
+            "--client-dir",
+            &cc_bad_dir.to_string_lossy(),
+            "--backup-dir",
+            &cc_bak_bad.to_string_lossy(),
+            "--db",
+            &db_s,
+            "--runtime-dir",
+            &rt_s,
+            "--rsvu-bin",
+            rsvu_bin(),
+            "--legacy-config-dir",
+            &lc_s,
+            "--legacy-data-dir",
+            &ld_s,
+            "--legacy-index-dir",
+            &li_s,
+        ])
+        .output()?;
+    assert!(!fail_apply.status.success());
+    assert_eq!(
+        fs::read_to_string(cc_bad_dir.join("settings.json"))?,
+        malformed_settings
+    );
+
+    // Fail-closed: inactive subcommand or --event SessionStart inside UserPromptSubmit must fail check-single-hook.
+    for bad_cmd in [
+        format!(
+            "'{}' hook-claude --runtime-dir '{}' --event SessionStart",
+            rsvu_bin(),
+            rt_s
+        ),
+        format!("'{}' hook-claude --event=PreToolUse", rsvu_bin()),
+        format!("'{}' hook-cursor --event UserPromptSubmit", rsvu_bin()),
+        format!(
+            "/bin/sh -c \"'{}' hook-claude --event SessionStart\"",
+            rsvu_bin()
+        ),
+    ] {
+        let cc_inactive = base.join("cc_inactive");
+        fs::create_dir_all(&cc_inactive)?;
+        fs::write(
+            cc_inactive.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "hooks": {
+                    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": bad_cmd}]}]
+                }
+            }))?,
+        )?;
+        let chk_bad = run_ok(&[
+            "cutover",
+            "check-single-hook",
+            "--client",
+            "claude-code",
+            "--client-dir",
+            &cc_inactive.to_string_lossy(),
+        ])?;
+        assert_eq!(chk_bad["rsvu_prompt_hook_active"].as_bool(), Some(false));
+        let expect_fail = Command::new(rsvu_bin())
+            .args([
+                "cutover",
+                "check-single-hook",
+                "--client",
+                "claude-code",
+                "--client-dir",
+                &cc_inactive.to_string_lossy(),
+                "--expect-mode",
+                "rsvu",
+            ])
+            .output()?;
+        assert!(!expect_fail.status.success());
+    }
     Ok(())
 }

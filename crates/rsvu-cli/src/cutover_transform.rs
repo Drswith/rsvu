@@ -82,6 +82,49 @@ pub(crate) fn inspect_client_dir(
     client: ClientKind,
     client_dir: &Path,
 ) -> Result<SingleHookAudit, RsvuError> {
+    inspect_client_with_reader(
+        client,
+        |rel| read_optional_utf8(&client_dir.join(rel)),
+        |rel| fs::symlink_metadata(client_dir.join(rel)).is_ok(),
+    )
+}
+
+pub(crate) fn inspect_rendered_cutover(
+    client: ClientKind,
+    client_dir: &Path,
+    updates: &[(&'static str, Option<String>)],
+) -> Result<SingleHookAudit, RsvuError> {
+    let staged = |rel: &str| -> Option<&Option<String>> {
+        updates
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == rel)
+            .map(|(_, v)| v)
+    };
+    inspect_client_with_reader(
+        client,
+        |rel| match staged(rel) {
+            Some(Some(content)) => Ok(Some(content.clone())),
+            Some(None) => Ok(None),
+            None => read_optional_utf8(&client_dir.join(rel)),
+        },
+        |rel| match staged(rel) {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => fs::symlink_metadata(client_dir.join(rel)).is_ok(),
+        },
+    )
+}
+
+fn inspect_client_with_reader<R, E>(
+    client: ClientKind,
+    mut read_rel: R,
+    mut exists_rel: E,
+) -> Result<SingleHookAudit, RsvuError>
+where
+    R: FnMut(&str) -> Result<Option<String>, RsvuError>,
+    E: FnMut(&str) -> bool,
+{
     let mut legacy_mcp = 0_usize;
     let mut legacy_hook = 0_usize;
     let mut rsvu_mcp = 0_usize;
@@ -90,54 +133,69 @@ pub(crate) fn inspect_client_dir(
 
     match client {
         ClientKind::Codex => {
-            if let Some(toml_txt) = read_optional_utf8(&client_dir.join("config.toml"))? {
+            if let Some(toml_txt) = read_rel("config.toml")? {
                 let (l, r) = inspect_codex_toml_mcp(&toml_txt);
                 legacy_mcp += l;
                 rsvu_mcp += r;
             }
-            if let Some(hooks_txt) = read_optional_utf8(&client_dir.join("hooks.json"))? {
+            if let Some(hooks_txt) = read_rel("hooks.json")? {
                 let val = parse_json_doc("hooks.json", &hooks_txt)?;
                 let (l, r) = count_nested_hooks(&val);
                 legacy_hook += l;
                 rsvu_hook += r;
-                prompt_hook_present = json_nested_event_has_rsvu(&val, "UserPromptSubmit");
+                prompt_hook_present = json_nested_event_has_rsvu(
+                    &val,
+                    "UserPromptSubmit",
+                    "hook-codex",
+                    &["UserPromptSubmit", "userPromptSubmit"],
+                );
             }
         }
         ClientKind::Cursor => {
-            if let Some(mcp_txt) = read_optional_utf8(&client_dir.join("mcp.json"))? {
+            if let Some(mcp_txt) = read_rel("mcp.json")? {
                 let val = parse_json_doc("mcp.json", &mcp_txt)?;
                 let (l, r) = count_object_mcp_servers(&val, "mcpServers");
                 legacy_mcp += l;
                 rsvu_mcp += r;
             }
-            if let Some(hooks_txt) = read_optional_utf8(&client_dir.join("hooks.json"))? {
+            if let Some(hooks_txt) = read_rel("hooks.json")? {
                 let val = parse_json_doc("hooks.json", &hooks_txt)?;
                 let (l, r) = count_flat_cursor_hooks(&val);
                 legacy_hook += l;
                 rsvu_hook += r;
-                prompt_hook_present = json_flat_event_has_rsvu(&val, "beforeSubmitPrompt");
+                prompt_hook_present = json_flat_event_has_rsvu(
+                    &val,
+                    "beforeSubmitPrompt",
+                    "hook-cursor",
+                    &["beforeSubmitPrompt"],
+                );
             }
         }
         ClientKind::ClaudeCode => {
-            if let Some(settings_txt) = read_optional_utf8(&client_dir.join("settings.json"))? {
+            if let Some(settings_txt) = read_rel("settings.json")? {
                 let val = parse_json_doc("settings.json", &settings_txt)?;
                 let (l, r) = count_nested_hooks(&val);
                 legacy_hook += l;
                 rsvu_hook += r;
-                prompt_hook_present = json_nested_event_has_rsvu(&val, "UserPromptSubmit");
+                prompt_hook_present = json_nested_event_has_rsvu(
+                    &val,
+                    "UserPromptSubmit",
+                    "hook-claude",
+                    &["UserPromptSubmit", "userPromptSubmit"],
+                );
                 let (lm, rm) = count_object_mcp_servers(&val, "mcpServers");
                 legacy_mcp += lm;
                 rsvu_mcp += rm;
             }
         }
         ClientKind::Opencode => {
-            if let Some(oc_txt) = read_optional_utf8(&client_dir.join("opencode.json"))? {
+            if let Some(oc_txt) = read_rel("opencode.json")? {
                 let val = parse_json_doc("opencode.json", &oc_txt)?;
                 let (l, r) = count_object_mcp_servers(&val, "mcp");
                 legacy_mcp += l;
                 rsvu_mcp += r;
             }
-            if fs::symlink_metadata(client_dir.join("plugins").join("deja.js")).is_ok() {
+            if exists_rel("plugins/deja.js") {
                 legacy_hook += 1;
             }
             prompt_hook_present = rsvu_mcp > 0;
@@ -368,7 +426,7 @@ fn command_tokens_match_bin_depth(cmd: &str, targets: &[&str], depth: usize) -> 
     false
 }
 
-fn split_shell_tokens(cmd: &str) -> Vec<String> {
+pub(crate) fn split_shell_tokens(cmd: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
