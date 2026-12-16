@@ -12,7 +12,8 @@ use rsvu_experience::{
 use rsvu_ingest::{ExclusionPolicy, IngestOptions, OpencodeIngestOptions, Redactor};
 
 use crate::query_cmds::{
-    open_default_pool, parse_path_flag, parse_str_flag, parse_usize_flag, write_json_stdout,
+    open_pool_with_budget, parse_memory_profile_flag, parse_path_flag, parse_str_flag,
+    parse_usize_flag, write_json_stdout,
 };
 
 pub(crate) fn run_ingest_claude(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
@@ -34,7 +35,8 @@ pub(crate) fn run_ingest_claude(db_path: &Path, flags: &[OsString]) -> Result<()
     let path_prefix_remap = parse_path_remap(flags)?;
     let budget = parse_window_budget(flags)?;
 
-    let pool = open_default_pool(db_path)?;
+    let profile = parse_memory_profile_flag(flags)?;
+    let pool = open_pool_with_budget(db_path, profile.budget())?;
     let exclusion = ExclusionPolicy::with_standard_defaults();
     let redactor = Redactor::new_default()?;
     let opts = IngestOptions {
@@ -84,7 +86,8 @@ pub(crate) fn run_ingest_opencode(db_path: &Path, flags: &[OsString]) -> Result<
             let path_prefix_remap = parse_path_remap(flags)?;
             let budget = parse_window_budget(flags)?;
 
-            let pool = open_default_pool(db_path)?;
+            let profile = parse_memory_profile_flag(flags)?;
+            let pool = open_pool_with_budget(db_path, profile.budget())?;
             let exclusion = ExclusionPolicy::with_standard_defaults();
             let redactor = Redactor::new_default()?;
             let opts = OpencodeIngestOptions {
@@ -120,7 +123,8 @@ pub(crate) fn run_ingest_opencode(db_path: &Path, flags: &[OsString]) -> Result<
             let path_prefix_remap = parse_path_remap(flags)?;
             let budget = parse_window_budget(flags)?;
 
-            let pool = open_default_pool(db_path)?;
+            let profile = parse_memory_profile_flag(flags)?;
+            let pool = open_pool_with_budget(db_path, profile.budget())?;
             let exclusion = ExclusionPolicy::with_standard_defaults();
             let redactor = Redactor::new_default()?;
             let opts = IngestOptions {

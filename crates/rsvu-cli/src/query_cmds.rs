@@ -14,8 +14,8 @@ use rsvu_experience::{
 };
 use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor, fts5_code_zh_callback};
 use rsvu_storage::{
-    CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind, open_readonly_query_connection,
-    open_readonly_query_connection_with_tokenizer,
+    CustomTokenizer, MemoryBudget, MemoryBudgetProfile, StoragePool, TokenizerKind,
+    open_readonly_query_connection, open_readonly_query_connection_with_tokenizer,
 };
 
 pub(crate) fn run_ingest_codex(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
@@ -82,7 +82,8 @@ pub(crate) fn run_ingest_codex(db_path: &Path, flags: &[OsString]) -> Result<(),
         })?;
     }
 
-    let pool = open_default_pool(db_path)?;
+    let profile = parse_memory_profile_flag(flags)?;
+    let pool = open_pool_with_budget(db_path, profile.budget())?;
     let exclusion = ExclusionPolicy::with_standard_defaults();
     let redactor = Redactor::new_default()?;
     let now_unix = i64::try_from(
@@ -209,7 +210,8 @@ pub(crate) fn run_forget_session(db_path: &Path, flags: &[OsString]) -> Result<(
             reason: "missing required --session <ID> argument".to_owned(),
         })?;
     let session_id = SessionId::parse(&sess_raw)?;
-    let pool = open_default_pool(db_path)?;
+    let profile = parse_memory_profile_flag(flags)?;
+    let pool = open_pool_with_budget(db_path, profile.budget())?;
     let purged_messages = tighten_privacy_forget_session(&pool, &host, &source_id, &session_id)?;
     write_json_stdout(&ForgetSessionOutput { purged_messages })
 }
@@ -244,16 +246,55 @@ fn parse_query_identity(
     Ok((cwd, host, session_id, include_global_rules))
 }
 
-pub(crate) fn open_default_pool(db_path: &Path) -> Result<StoragePool, RsvuError> {
+pub(crate) fn open_pool_with_budget(
+    db_path: &Path,
+    budget: MemoryBudget,
+) -> Result<StoragePool, RsvuError> {
     StoragePool::open_with_tokenizer(
         db_path,
-        MemoryBudget::default(),
+        budget,
         TokenizerKind::RsvuCodeZhV1,
         Some(CustomTokenizer {
             name: "rsvu_code_zh",
             callback: fts5_code_zh_callback,
         }),
     )
+}
+
+pub(crate) fn parse_memory_profile_flag(
+    args: &[OsString],
+) -> Result<MemoryBudgetProfile, RsvuError> {
+    let mut i = 0_usize;
+    while i < args.len() {
+        let Some(tok) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if is_boolean_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if tok == "--memory-profile" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| RsvuError::InvalidDomainValue {
+                    field: "--memory-profile",
+                    reason: "missing value for --memory-profile, expected baseline|expanded"
+                        .to_owned(),
+                })?;
+            let raw = val.to_str().ok_or_else(|| RsvuError::InvalidDomainValue {
+                field: "--memory-profile",
+                reason: "--memory-profile value must be valid UTF-8".to_owned(),
+            })?;
+            return MemoryBudgetProfile::parse(raw);
+        }
+        if tok.starts_with("--") {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(MemoryBudgetProfile::Baseline)
 }
 
 fn is_boolean_flag(flag: &str) -> bool {
@@ -389,5 +430,21 @@ mod tests {
             parse_str_flag(&args_enabled, "--host").as_deref(),
             Some("codex")
         );
+    }
+
+    #[test]
+    fn memory_profile_flag_rejects_missing_or_non_utf8_value() {
+        let missing = vec![OsString::from("--memory-profile")];
+        assert!(parse_memory_profile_flag(&missing).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = vec![
+                OsString::from("--memory-profile"),
+                OsString::from_vec(vec![0xff, 0xfe]),
+            ];
+            assert!(parse_memory_profile_flag(&non_utf8).is_err());
+        }
     }
 }
