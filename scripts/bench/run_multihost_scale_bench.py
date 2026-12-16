@@ -34,8 +34,8 @@ from run_synthetic_scale_bench import (  # noqa: E402
     TOKEN_SEL_RE,
     build_clean_env,
     clear_deja_ephemeral,
-    cow_clone,
     dir_size_bytes,
+    percentile,
     query_rsvu_counts,
     run_timed,
     run_timed_with_daemon,
@@ -291,6 +291,8 @@ def benchmark_host(
         ],
         env=clean_env, check=True, stdout=subprocess.DEVNULL,
     )
+    cursor_source_id = "cursor-bench-global"
+    opencode_source_id = "opencode-bench-db"
     if host_key == "claude":
         wall_sum = 0.0
         user_sum = 0.0
@@ -302,6 +304,7 @@ def benchmark_host(
                 [
                     str(rsvu_bin), "ingest-claude", "--db", str(rsvu_db),
                     "--jsonl", str(s.file_path), "--cwd", str(s.repo_path),
+                    "--source-id", s.session_id,
                     "--mode", "offline", "--segment-turns", "32",
                 ],
                 env=clean_env,
@@ -325,7 +328,8 @@ def benchmark_host(
         rc_r, out_r, err_r, rsvu_cb_m = run_timed(
             [
                 str(rsvu_bin), "ingest-cursor", "--db", str(rsvu_db),
-                "--cursor-db", str(info.global_db), "--mode", "offline", "--recent-turns", "32",
+                "--cursor-db", str(info.global_db), "--source-id", cursor_source_id,
+                "--mode", "offline", "--recent-turns", "32",
             ],
             env=clean_env,
             timeout=900.0,
@@ -339,7 +343,8 @@ def benchmark_host(
         rc_r, out_r, err_r, rsvu_cb_m = run_timed(
             [
                 str(rsvu_bin), "ingest-opencode", "--db", str(rsvu_db),
-                "--opencode-db", str(info.db_path), "--mode", "offline", "--recent-turns", "32",
+                "--opencode-db", str(info.db_path), "--source-id", opencode_source_id,
+                "--mode", "offline", "--recent-turns", "32",
             ],
             env=clean_env,
             timeout=900.0,
@@ -368,6 +373,8 @@ def benchmark_host(
     audit_tmp = host_dir / "audit.json"
     fp_tmp = host_dir / "daemon_fp.json"
     r_s1, d_s1, r_s2c, d_s2c, r_s2w, d_s2w = [], [], [], [], [], []
+    r_s2c_items: list[int] = []
+    r_s2w_items: list[int] = []
     try:
         for i in range(runs + 1):
             q = queries[i % len(queries)]
@@ -404,9 +411,13 @@ def benchmark_host(
             rc_d, _, err_d, m_dc = run_timed([deja_bin, "hook-prompt"], env=deja_env, cwd=repo_0.path, stdin_text=dj_payload)
             if rc_r != 0 or rc_d != 0:
                 raise RuntimeError(f"{host_key} S2 cold failed rc_r={rc_r} ({err_r}) rc_d={rc_d} ({err_d})")
+            aud_c = json.loads(audit_tmp.read_text(encoding="utf-8"))
+            if aud_c.get("degraded_reason") is not None:
+                raise RuntimeError(f"{host_key} S2 cold rsvu audit degraded: {aud_c}")
             if i > 0:
                 r_s2c.append(m_rc)
                 d_s2c.append(m_dc)
+                r_s2c_items.append(int(aud_c.get("items_returned", 0)))
 
             audit_tmp.unlink(missing_ok=True)
             rc_r, _, err_r, m_rw = run_timed_with_daemon(
@@ -420,75 +431,117 @@ def benchmark_host(
             rc_d, _, err_d, m_dw = run_timed([deja_bin, "hook-prompt"], env=deja_env, cwd=repo_0.path, stdin_text=dj_payload)
             if rc_r != 0 or rc_d != 0:
                 raise RuntimeError(f"{host_key} S2 warm failed rc_r={rc_r} rc_d={rc_d}")
+            aud_w = json.loads(audit_tmp.read_text(encoding="utf-8"))
+            if aud_w.get("degraded_reason") is not None:
+                raise RuntimeError(f"{host_key} S2 warm rsvu audit degraded: {aud_w}")
             if i > 0:
                 r_s2w.append(m_rw)
                 d_s2w.append(m_dw)
+                r_s2w_items.append(int(aud_w.get("items_returned", 0)))
     finally:
         stop_daemon(daemon, sock_path)
 
-    # 3. Incremental Sync (S4_incremental on CoW-cloned sandboxes)
+    # 3. Incremental Sync (S4_incremental in-place on S0 sources, preserving exact paths, inodes & source_ids)
     print(f"  [{host_key}] S4 incremental sync (N={runs})...", flush=True)
     r_s4, d_s4 = [], []
-    s4_stage = host_dir / "s4_stage"
-    for it in range(runs + 1):
-        if s4_stage.exists():
-            shutil.rmtree(s4_stage)
-        s4_stage.mkdir(parents=True, exist_ok=True)
-        w_db = s4_stage / "rsvu.db"
-        cow_clone(rsvu_db, w_db)
-        w_idx = s4_stage / "deja_idx"
-        cow_clone(deja_idx, w_idx)
-        w_sbx = s4_stage / "deja_sbx"
+    r_s4_upserted: list[int] = []
+    if host_key == "claude":
+        orig_ino = info.active_session.file_path.stat().st_ino
+        prev_offset = info.active_session.file_path.stat().st_size
+        cur_turn = info.active_session.turns
+    elif host_key == "cursor":
+        cur_bubble = info.active_composer.bubbles
+    else:
+        cur_msg = info.active_session.messages
+        cur_part = info.active_session.parts + 100
 
+    for it in range(runs + 1):
         if host_key == "claude":
-            w_src = s4_stage / "projects"
-            cow_clone(info.projects_dir, w_src)
-            rel_sess = info.active_session.file_path.relative_to(info.projects_dir)
-            w_file = w_src / rel_sess
-            append_claude_turns(w_file, repo_0, info.active_session.session_id, 4, info.active_session.turns, seed + 8000 + it)
-            rc_r, _, err_r, m_r4 = run_timed(
+            append_claude_turns(
+                info.active_session.file_path, repo_0, info.active_session.session_id, 4, cur_turn, seed + 8000 + it,
+            )
+            if info.active_session.file_path.stat().st_ino != orig_ino:
+                raise RuntimeError(f"claude S4 inode changed unexpectedly for {info.active_session.file_path}")
+            cur_turn += 4
+            rc_r, out_r4, err_r, m_r4 = run_timed(
                 [
-                    str(rsvu_bin), "ingest-claude", "--db", str(w_db),
-                    "--jsonl", str(w_file), "--cwd", str(info.active_session.repo_path), "--mode", "online",
+                    str(rsvu_bin), "ingest-claude", "--db", str(rsvu_db),
+                    "--jsonl", str(info.active_session.file_path),
+                    "--cwd", str(info.active_session.repo_path),
+                    "--source-id", info.active_session.session_id,
+                    "--mode", "online",
                 ],
                 env=clean_env,
             )
-            w_deja_root = w_src
+            if rc_r != 0:
+                raise RuntimeError(f"claude S4 failed rc={rc_r}: {err_r}")
+            rep4 = json.loads(out_r4)
+            upserted = int(rep4.get("messages_upserted", 0))
+            if (
+                rep4.get("reconciled") is not False
+                or int(rep4.get("committed_offset", 0)) <= prev_offset
+                or not (1 <= upserted <= 24)
+                or int(rep4.get("messages_deleted", 0)) != 0
+            ):
+                raise RuntimeError(f"claude S4 failed strict incremental check: {rep4}")
+            prev_offset = int(rep4["committed_offset"])
         elif host_key == "cursor":
-            w_src = s4_stage / "User"
-            cow_clone(info.user_dir, w_src)
-            w_gdb = w_src / "globalStorage" / "state.vscdb"
-            append_cursor_bubbles(w_gdb, info.active_composer.composer_id, repo_0, 4, info.active_composer.bubbles, seed + 8000 + it)
+            append_cursor_bubbles(
+                info.global_db, info.active_composer.composer_id, repo_0, 4, cur_bubble, seed + 8000 + it,
+            )
+            cur_bubble += 4
             rc_r, out_r4, err_r, m_r4 = run_timed(
-                [str(rsvu_bin), "ingest-cursor", "--db", str(w_db), "--cursor-db", str(w_gdb), "--mode", "online"],
+                [
+                    str(rsvu_bin), "ingest-cursor", "--db", str(rsvu_db),
+                    "--cursor-db", str(info.global_db),
+                    "--source-id", cursor_source_id,
+                    "--mode", "online",
+                ],
                 env=clean_env,
             )
-            if rc_r == 0 and json.loads(out_r4).get("outcome") != "Completed":
-                raise RuntimeError(f"cursor S4 did not complete: {out_r4}")
-            w_deja_root = w_src
+            if rc_r != 0:
+                raise RuntimeError(f"cursor S4 failed rc={rc_r}: {err_r}")
+            rep4 = json.loads(out_r4)
+            upserted = int(rep4.get("messages_upserted", 0))
+            if (
+                rep4.get("outcome") != "Completed"
+                or not (1 <= upserted <= 8)
+                or int(rep4.get("messages_deleted", 0)) != 0
+            ):
+                raise RuntimeError(f"cursor S4 failed strict incremental check: {rep4}")
         else:
-            w_oc = s4_stage / "opencode.db"
-            cow_clone(info.db_path, w_oc)
             append_opencode_parts(
-                w_oc, info.active_session.session_id, repo_0, 4,
-                info.active_session.messages, info.active_session.parts + 10, seed + 8000 + it,
+                info.db_path, info.active_session.session_id, repo_0, 4, cur_msg, cur_part, seed + 8000 + it,
             )
+            cur_msg += 4
+            cur_part += 32
             rc_r, out_r4, err_r, m_r4 = run_timed(
-                [str(rsvu_bin), "ingest-opencode", "--db", str(w_db), "--opencode-db", str(w_oc), "--mode", "online"],
+                [
+                    str(rsvu_bin), "ingest-opencode", "--db", str(rsvu_db),
+                    "--opencode-db", str(info.db_path),
+                    "--source-id", opencode_source_id,
+                    "--mode", "online",
+                ],
                 env=clean_env,
             )
-            if rc_r == 0 and json.loads(out_r4).get("outcome") != "Completed":
-                raise RuntimeError(f"opencode S4 did not complete: {out_r4}")
-            w_deja_root = w_oc
+            if rc_r != 0:
+                raise RuntimeError(f"opencode S4 failed rc={rc_r}: {err_r}")
+            rep4 = json.loads(out_r4)
+            upserted = int(rep4.get("messages_upserted", 0))
+            if (
+                rep4.get("outcome") != "Completed"
+                or not (1 <= upserted <= 32)
+                or int(rep4.get("messages_deleted", 0)) != 0
+            ):
+                raise RuntimeError(f"opencode S4 failed strict incremental check: {rep4}")
 
-        d4_env = build_host_deja_env(w_sbx, w_idx, deja_store, w_deja_root, no_auto_index=False)
-        rc_d, _, err_d, m_d4 = run_timed([deja_bin, "index", "--quiet"], env=d4_env)
-        if rc_r != 0 or rc_d not in (0, 3):
-            raise RuntimeError(f"{host_key} S4 failed rc_r={rc_r} ({err_r}) rc_d={rc_d} ({err_d})")
+        rc_d, _, err_d, m_d4 = run_timed([deja_bin, "index", "--quiet"], env=deja_build_env)
+        if rc_d not in (0, 3):
+            raise RuntimeError(f"{host_key} S4 deja failed rc_d={rc_d} ({err_d})")
         if it > 0:
             r_s4.append(m_r4)
             d_s4.append(m_d4)
-        shutil.rmtree(s4_stage, ignore_errors=True)
+            r_s4_upserted.append(upserted)
 
     return {
         "host": rsvu_host,
@@ -506,9 +559,18 @@ def benchmark_host(
             "deja_v0255": {**summarize_metrics([deja_cb_m]), "index_mib": deja_idx_mib},
         },
         "s1_search": {"rsvu_ipc": summarize_metrics(r_s1), "deja_v0255": summarize_metrics(d_s1)},
-        "s2_hook_cold": {"rsvu_standalone": summarize_metrics(r_s2c), "deja_v0255": summarize_metrics(d_s2c)},
-        "s2_hook_warm": {"rsvu_ipc": summarize_metrics(r_s2w), "deja_v0255": summarize_metrics(d_s2w)},
-        "s4_incremental": {"rsvu_cli_online": summarize_metrics(r_s4), "deja_v0255": summarize_metrics(d_s4)},
+        "s2_hook_cold": {
+            "rsvu_standalone": {**summarize_metrics(r_s2c), "items_p50": percentile(r_s2c_items, 50.0)},
+            "deja_v0255": summarize_metrics(d_s2c),
+        },
+        "s2_hook_warm": {
+            "rsvu_ipc": {**summarize_metrics(r_s2w), "items_p50": percentile(r_s2w_items, 50.0)},
+            "deja_v0255": summarize_metrics(d_s2w),
+        },
+        "s4_incremental": {
+            "rsvu_cli_online": {**summarize_metrics(r_s4), "messages_upserted_p50": percentile(r_s4_upserted, 50.0)},
+            "deja_v0255": summarize_metrics(d_s4),
+        },
     }
 
 
