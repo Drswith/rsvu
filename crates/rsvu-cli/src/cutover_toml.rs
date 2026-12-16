@@ -317,7 +317,7 @@ command = "/usr/local/bin/other"
 args = ["--stdio"]
 
 [mcp_servers.deja]
-command = "/Users/alice/.config/deja/bin/deja-hook"
+command = "/Users/example/.config/deja/bin/deja-hook"
 args = ["mcp"]
 
 [mcp_servers.deja.tools.deja]

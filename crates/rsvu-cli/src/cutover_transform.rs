@@ -480,12 +480,12 @@ mod tests {
 
     #[test]
     fn wrapped_bash_deja_hook_detected_while_unrelated_hooks_preserved() {
-        let wrapped = r#"/bin/bash -o pipefail -c '/Users/alice/.config/deja/bin/deja-hook hook-prompt | /usr/bin/jq -c '"'"'if .systemMessage then . else . end'"'"''"#;
+        let wrapped = r#"/bin/bash -o pipefail -c '/Users/example/.config/deja/bin/deja-hook hook-prompt | /usr/bin/jq -c '"'"'if .systemMessage then . else . end'"'"''"#;
         assert!(is_legacy_deja_command(wrapped));
         assert!(!is_rsvu_command(wrapped));
 
-        let orca = r#": orca-agent-hook-form=2; if [ -n "${ORCA_PANE_KEY-}" ]; then /bin/sh "${HOME-}/.orca/agent-hooks/codex-hook.sh"; fi"#;
-        assert!(!is_legacy_deja_command(orca));
-        assert!(!is_rsvu_command(orca));
+        let thirdparty = r#": thirdparty-agent-hook-form=2; if [ -n "${THIRDPARTY_PANE_KEY-}" ]; then /bin/sh "${HOME-}/.thirdparty/agent-hooks/codex-hook.sh"; fi"#;
+        assert!(!is_legacy_deja_command(thirdparty));
+        assert!(!is_rsvu_command(thirdparty));
     }
 }

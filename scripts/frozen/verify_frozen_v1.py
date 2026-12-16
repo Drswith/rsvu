@@ -28,8 +28,8 @@ REQUIRED_QUERY_SLICES = {
 }
 
 FORBIDDEN_PATH_PATTERNS = [
-    re.compile(r"/Users/alice\b"),
-    re.compile(r"/home/alice\b"),
+    re.compile(r"/Users/(?!alice\b|u\b|example\b|dev\b)[A-Za-z0-9._-]+\b"),
+    re.compile(r"/home/(?!alice\b|u\b|example\b|dev\b)[A-Za-z0-9._-]+\b"),
 ]
 
 REAL_SECRET_PATTERNS = [

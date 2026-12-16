@@ -129,19 +129,19 @@ fn sequential_rollout_enforces_prompt_hook_and_preserves_untouched_clients()
     fs::create_dir_all(dirs["opencode"].0.join("plugins"))?;
     fs::write(
         dirs["codex"].0.join("config.toml"),
-        "[mcp_servers.deja]\ncommand = \"/Users/alice/.config/deja/bin/deja-hook\"\nargs = [\"mcp\"]\n",
+        "[mcp_servers.deja]\ncommand = \"/Users/example/.config/deja/bin/deja-hook\"\nargs = [\"mcp\"]\n",
     )?;
-    fs::write(dirs["codex"].0.join("hooks.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/Users/alice/.config/deja/bin/deja-hook hook-prompt"}]}]}}).to_string())?;
+    fs::write(dirs["codex"].0.join("hooks.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/Users/example/.config/deja/bin/deja-hook hook-prompt"}]}]}}).to_string())?;
     fs::write(
         dirs["cursor"].0.join("mcp.json"),
-        json!({"mcpServers":{"deja":{"command":"/Users/alice/.local/bin/deja","args":["mcp"]}}})
+        json!({"mcpServers":{"deja":{"command":"/Users/example/.local/bin/deja","args":["mcp"]}}})
             .to_string(),
     )?;
-    fs::write(dirs["cursor"].0.join("hooks.json"), json!({"version":1,"hooks":{"beforeSubmitPrompt":[{"command":"/Users/alice/.config/deja/bin/deja-hook hook-prompt"}]}}).to_string())?;
-    fs::write(dirs["claude-code"].0.join("settings.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/Users/alice/.config/deja/bin/deja-hook hook-prompt"}]}]}}).to_string())?;
+    fs::write(dirs["cursor"].0.join("hooks.json"), json!({"version":1,"hooks":{"beforeSubmitPrompt":[{"command":"/Users/example/.config/deja/bin/deja-hook hook-prompt"}]}}).to_string())?;
+    fs::write(dirs["claude-code"].0.join("settings.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/Users/example/.config/deja/bin/deja-hook hook-prompt"}]}]}}).to_string())?;
     fs::write(
         dirs["opencode"].0.join("opencode.json"),
-        json!({"mcp":{"deja":{"type":"local","command":["/Users/alice/.local/bin/deja","mcp"]}}})
+        json!({"mcp":{"deja":{"type":"local","command":["/Users/example/.local/bin/deja","mcp"]}}})
             .to_string(),
     )?;
     fs::write(

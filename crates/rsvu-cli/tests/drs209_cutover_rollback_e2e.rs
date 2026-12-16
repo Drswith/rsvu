@@ -122,7 +122,7 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
 
     let orig_codex_toml = concat!(
         "model = \"gpt-5\"\n\n[mcp_servers.custom_tool]\ncommand = \"/usr/local/bin/custom-mcp\"\n",
-        "args = [\"--ok\"]\n\n[mcp_servers.deja]\ncommand = \"/Users/alice/.config/deja/bin/deja-hook\"\n",
+        "args = [\"--ok\"]\n\n[mcp_servers.deja]\ncommand = \"/Users/example/.config/deja/bin/deja-hook\"\n",
         "args = [\"mcp\"]\n\n[mcp_servers.deja.tools.deja]\napproval_mode = \"approve\"\n\n[features]\ncodex_hooks = true\n",
     );
     let orig_codex_hooks = serde_json::to_string_pretty(&json!({
@@ -130,11 +130,11 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
             "UserPromptSubmit": [{
                 "hooks": [
                     { "type": "command", "command": "/usr/local/bin/keep-me --flag", "timeout": 3 },
-                    { "type": "command", "command": "/Users/alice/.config/deja/bin/deja-hook hook-prompt", "timeout": 5 }
+                    { "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook hook-prompt", "timeout": 5 }
                 ]
             }],
             "SessionStart": [{
-                "hooks": [{ "type": "command", "command": "/Users/alice/.config/deja/bin/deja-hook session-start", "timeout": 5 }]
+                "hooks": [{ "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook session-start", "timeout": 5 }]
             }]
         }
     }))?;
@@ -144,7 +144,7 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
     let orig_cursor_mcp = serde_json::to_string_pretty(&json!({
         "mcpServers": {
             "other_srv": { "command": "/usr/bin/true", "args": [] },
-            "deja": { "command": "/Users/alice/.local/bin/deja", "args": ["mcp"] }
+            "deja": { "command": "/Users/example/.local/bin/deja", "args": ["mcp"] }
         }
     }))?;
     let orig_cursor_hooks = serde_json::to_string_pretty(&json!({
@@ -152,9 +152,9 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
         "hooks": {
             "beforeSubmitPrompt": [
                 { "command": "/usr/local/bin/cursor-keep" },
-                { "command": "/Users/alice/.config/deja/bin/deja-hook cursor-prompt" }
+                { "command": "/Users/example/.config/deja/bin/deja-hook cursor-prompt" }
             ],
-            "sessionEnd": [{ "command": "/Users/alice/.config/deja/bin/deja-hook session-end" }]
+            "sessionEnd": [{ "command": "/Users/example/.config/deja/bin/deja-hook session-end" }]
         }
     }))?;
     fs::write(cursor_dir.join("mcp.json"), &orig_cursor_mcp)?;
@@ -165,7 +165,7 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
         "hooks": {
             "UserPromptSubmit": [
                 { "hooks": [{ "type": "command", "command": "/usr/local/bin/claude-keep", "timeout": 3 }] },
-                { "hooks": [{ "type": "command", "command": "/Users/alice/.config/deja/bin/deja-hook claude-prompt", "timeout": 5 }] }
+                { "hooks": [{ "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook claude-prompt", "timeout": 5 }] }
             ]
         }
     }))?;
@@ -175,7 +175,7 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
         "theme": "default",
         "mcp": {
             "other": { "type": "local", "command": ["/usr/bin/true"] },
-            "deja": { "type": "local", "command": ["/Users/alice/.local/bin/deja", "mcp"] }
+            "deja": { "type": "local", "command": ["/Users/example/.local/bin/deja", "mcp"] }
         }
     }))?;
     let orig_oc_plugin = "// legacy deja plugin placeholder\n";
@@ -330,7 +330,7 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
         serde_json::to_string_pretty(&json!({
             "hooks": {
                 "SessionStart": [{
-                    "hooks": [{ "type": "command", "command": "/Users/alice/.config/deja/bin/deja-hook ss", "timeout": 5 }]
+                    "hooks": [{ "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook ss", "timeout": 5 }]
                 }]
             }
         }))?,
@@ -411,7 +411,7 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
     injected["hooks"]["UserPromptSubmit"]
         .as_array_mut()
         .ok_or("ups")?
-        .push(json!({ "hooks": [{ "type": "command", "command": "/Users/alice/.config/deja/bin/deja-hook dup" }] }));
+        .push(json!({ "hooks": [{ "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook dup" }] }));
     fs::write(&hooks_path, serde_json::to_string_pretty(&injected)?)?;
     let dual_fail = run_fail(&[
         "cutover",

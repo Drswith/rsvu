@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-16T01:53:58Z",
+  "generated_at": "2026-12-16T09:49:28Z",
   "machine": {
     "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
     "arch": "arm64"
@@ -23,8 +23,8 @@
   "real_four_host_e2e": {
     "hosts": {
       "codex": {
-        "cli_version": "codex-cli 0.177.4",
-        "cli_mcp_check_ms": 189.334,
+        "cli_version": "codex-cli 0.178.0",
+        "cli_mcp_check_ms": 198.044,
         "cli_verified": true,
         "mcp_tools": 4,
         "cancelled_midflight_ok": true,
@@ -32,16 +32,16 @@
         "clean_exit_rc": 0
       },
       "cursor": {
-        "cli_version": "2026.12.10-bbb5732",
-        "cli_mcp_check_ms": 6800.117,
+        "cli_version": "2026.12.15-99da7c2",
+        "cli_mcp_check_ms": 5833.171,
         "cli_spawned_4_tools": true,
         "worktree_isolation_ok": true,
         "hook_ok": true,
         "clean_exit_rc": 0
       },
       "claude_code": {
-        "cli_version": "2.1.347 (Claude Code)",
-        "cli_mcp_check_ms": 695.848,
+        "cli_version": "2.1.348 (Claude Code)",
+        "cli_mcp_check_ms": 690.072,
         "cli_connected": true,
         "repo_isolation_ok": true,
         "hook_ok": true,
@@ -49,7 +49,7 @@
       },
       "opencode": {
         "cli_version": "opencode v2.5.1",
-        "cli_mcp_check_ms": 702.662,
+        "cli_mcp_check_ms": 870.141,
         "cli_config_verified": true,
         "repo_b_search_ok": true,
         "hook_ok": true,
@@ -72,42 +72,42 @@
       "real_nomem_guard_verified": true,
       "concurrent_ingest": {
         "runs": 75,
-        "wall_ms_p50": 12.411,
-        "wall_ms_p95": 17.893,
-        "wall_ms_max": 22.901,
+        "wall_ms_p50": 14.307,
+        "wall_ms_p95": 22.728,
+        "wall_ms_max": 57.232,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_mcp_search": {
         "runs": 50,
-        "wall_ms_p50": 0.555,
-        "wall_ms_p95": 1.822,
-        "wall_ms_max": 2.231,
+        "wall_ms_p50": 0.934,
+        "wall_ms_p95": 2.438,
+        "wall_ms_max": 3.242,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_hook_prompt": {
         "runs": 25,
-        "wall_ms_p50": 7.109,
-        "wall_ms_p95": 7.963,
-        "wall_ms_max": 8.257,
+        "wall_ms_p50": 9.493,
+        "wall_ms_p95": 13.256,
+        "wall_ms_max": 47.182,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "nomem_errors": 0,
       "busy_or_other_errors": 0,
-      "daemon_footprint_mib": 6.829,
-      "forwarder_single_max_mib": 1.875,
-      "combined_17way_mib": 37.507,
+      "daemon_footprint_mib": 7.11,
+      "forwarder_single_max_mib": 1.907,
+      "combined_17way_mib": 38.445,
       "daemon_metrics": {
         "kind": "pong",
-        "server_pid": 85964,
+        "server_pid": 28790,
         "events_received": 75,
-        "batches_flushed": 5,
-        "writes_completed": 6
+        "batches_flushed": 23,
+        "writes_completed": 24
       }
     },
     "expanded": {
@@ -122,66 +122,66 @@
       "real_nomem_guard_verified": true,
       "concurrent_ingest": {
         "runs": 75,
-        "wall_ms_p50": 13.174,
-        "wall_ms_p95": 19.546,
-        "wall_ms_max": 20.705,
+        "wall_ms_p50": 13.995,
+        "wall_ms_p95": 20.277,
+        "wall_ms_max": 22.239,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_mcp_search": {
         "runs": 50,
-        "wall_ms_p50": 0.565,
-        "wall_ms_p95": 1.818,
-        "wall_ms_max": 2.056,
+        "wall_ms_p50": 0.663,
+        "wall_ms_p95": 2.027,
+        "wall_ms_max": 2.249,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_hook_prompt": {
         "runs": 25,
-        "wall_ms_p50": 7.312,
-        "wall_ms_p95": 8.407,
-        "wall_ms_max": 10.988,
+        "wall_ms_p50": 7.709,
+        "wall_ms_p95": 10.463,
+        "wall_ms_max": 11.285,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "nomem_errors": 0,
       "busy_or_other_errors": 0,
-      "daemon_footprint_mib": 7.0,
-      "forwarder_single_max_mib": 1.891,
-      "combined_17way_mib": 37.741,
+      "daemon_footprint_mib": 7.266,
+      "forwarder_single_max_mib": 1.907,
+      "combined_17way_mib": 38.492,
       "daemon_metrics": {
         "kind": "pong",
-        "server_pid": 86121,
+        "server_pid": 28981,
         "events_received": 75,
-        "batches_flushed": 8,
-        "writes_completed": 9
+        "batches_flushed": 13,
+        "writes_completed": 14
       }
     },
-    "selected_profile": "baseline",
-    "selection_reason": "两档均零 SQLITE_NOMEM/竞争且延迟持平，baseline（16 MiB 页缓存 / 32 MiB 硬上限，占比 50.0%，17 路联合 37.507 MiB）内存更低、安全余量更充裕，保留 expanded 供大库显式切换"
+    "selected_profile": "expanded",
+    "selection_reason": "expanded（28 MiB 页缓存 / 44 MiB 硬上限，总占比 63.6%）在四源并发下入库 P95 更低且 17 路联合仅 38.492 MiB (< 100 MiB)"
   },
   "equivalent_benchmark": {
     "alternating_1x": {
       "S1_search": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 12.534,
-          "wall_ms_p95": 14.317,
-          "wall_ms_max": 15.942,
-          "peak_footprint_mib_max": 3.157,
+          "wall_ms_p50": 13.976,
+          "wall_ms_p95": 16.163,
+          "wall_ms_max": 16.883,
+          "peak_footprint_mib_max": 3.235,
           "cpu_user_ms_p50": 0.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 29.819,
-          "wall_ms_p95": 31.169,
-          "wall_ms_max": 31.203,
-          "peak_footprint_mib_max": 17.313,
+          "wall_ms_p50": 32.781,
+          "wall_ms_p95": 37.868,
+          "wall_ms_max": 39.381,
+          "peak_footprint_mib_max": 17.266,
           "cpu_user_ms_p50": 20.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
@@ -190,9 +190,9 @@
       "S2_hook_cold": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 11.491,
-          "wall_ms_p95": 14.611,
-          "wall_ms_max": 15.467,
+          "wall_ms_p50": 13.061,
+          "wall_ms_p95": 16.915,
+          "wall_ms_max": 16.986,
           "peak_footprint_mib_max": 2.797,
           "cpu_user_ms_p50": 0.0,
           "cpu_sys_ms_p50": 0.0,
@@ -200,10 +200,10 @@
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 54.216,
-          "wall_ms_p95": 57.788,
-          "wall_ms_max": 62.46,
-          "peak_footprint_mib_max": 20.313,
+          "wall_ms_p50": 60.776,
+          "wall_ms_p95": 67.748,
+          "wall_ms_max": 72.309,
+          "peak_footprint_mib_max": 20.344,
           "cpu_user_ms_p50": 30.0,
           "cpu_sys_ms_p50": 20.0,
           "block_output_ops_p50": 0.0
@@ -212,20 +212,20 @@
       "S2_hook_warm": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 10.279,
-          "wall_ms_p95": 11.195,
-          "wall_ms_max": 11.258,
-          "peak_footprint_mib_max": 1.891,
+          "wall_ms_p50": 14.089,
+          "wall_ms_p95": 22.144,
+          "wall_ms_max": 22.522,
+          "peak_footprint_mib_max": 1.922,
           "cpu_user_ms_p50": 0.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 54.696,
-          "wall_ms_p95": 58.662,
-          "wall_ms_max": 61.994,
-          "peak_footprint_mib_max": 19.657,
+          "wall_ms_p50": 66.905,
+          "wall_ms_p95": 75.719,
+          "wall_ms_max": 75.797,
+          "peak_footprint_mib_max": 19.719,
           "cpu_user_ms_p50": 30.0,
           "cpu_sys_ms_p50": 20.0,
           "block_output_ops_p50": 0.0
@@ -234,22 +234,22 @@
       "S4_incr_append": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 42.863,
-          "wall_ms_p95": 44.698,
-          "wall_ms_max": 44.716,
-          "peak_footprint_mib_max": 20.922,
+          "wall_ms_p50": 46.67,
+          "wall_ms_p95": 49.043,
+          "wall_ms_max": 50.31,
+          "peak_footprint_mib_max": 21.141,
           "cpu_user_ms_p50": 30.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 243.306,
-          "wall_ms_p95": 254.534,
-          "wall_ms_max": 256.682,
-          "peak_footprint_mib_max": 70.063,
-          "cpu_user_ms_p50": 240.0,
-          "cpu_sys_ms_p50": 40.0,
+          "wall_ms_p50": 263.151,
+          "wall_ms_p95": 288.3,
+          "wall_ms_max": 293.638,
+          "peak_footprint_mib_max": 75.204,
+          "cpu_user_ms_p50": 250.0,
+          "cpu_sys_ms_p50": 50.0,
           "block_output_ops_p50": 0.0
         }
       }
@@ -257,22 +257,22 @@
     "s5_17way_idle": {
       "instances": 17,
       "daemon_instances": 1,
-      "profile": "baseline",
+      "profile": "expanded",
       "steady_window_sec": 60,
       "idle_ticks": 12,
-      "daemon_mib_max": 5.891,
-      "forwarder_single_mib_max": 1.829,
-      "forwarder_single_bytes_max": 1917360,
-      "combined_footprint_mib_max": 36.554,
-      "combined_footprint_bytes_max": 38329592,
+      "daemon_mib_max": 5.969,
+      "forwarder_single_mib_max": 1.86,
+      "forwarder_single_bytes_max": 1950104,
+      "combined_footprint_mib_max": 37.148,
+      "combined_footprint_bytes_max": 38952184,
       "idle_cpu_pct_mean": 0.0
     }
   },
   "regression": {
     "stage1_acceptance_oracle_passed": true,
     "stage3_multihost_e2e_passed": true,
-    "oracle_summary_line": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.04s",
-    "stage3_summary_line": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s"
+    "oracle_summary_line": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.54s",
+    "stage3_summary_line": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s"
   },
   "gates": {
     "four_real_hosts_e2e_and_zero_residuals": true,

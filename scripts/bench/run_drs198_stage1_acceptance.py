@@ -279,7 +279,7 @@ def clone_sqlite_db(src_db: Path, dst_db: Path) -> None:
 
 def run_benchmark(repo_root: Path, runs: int) -> dict[str, Any]:
     rsvu_bin = repo_root / "target/release/rsvu"
-    deja_bin = shutil.which("deja") or "/Users/alice/.local/bin/deja"
+    deja_bin = shutil.which("deja") or os.path.expanduser("~/.local/bin/deja")
     if not rsvu_bin.is_file():
         raise RuntimeError(f"Missing release binary {rsvu_bin}")
     if not Path(deja_bin).is_file():
