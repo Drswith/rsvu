@@ -10,12 +10,22 @@ use rsvu_storage::{
     commit_source_batch, purge_source_rows_except,
 };
 
+use crate::codex_parser::ParsedCodexEvent;
 use crate::codex_stage::EventDelta;
 use crate::codex_state::ActiveStreamState;
 
 pub(crate) const CODEX_HOST: &str = "codex";
 pub(crate) const CODEX_PARSER_VERSION: u32 = 9;
 pub(crate) const RECONCILING_FINGERPRINT: &str = "__reconciling__";
+
+pub(crate) type JsonlLineParser = fn(&[u8], u64, i64) -> Result<Vec<ParsedCodexEvent>, RsvuError>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct JsonlDialect {
+    pub host: &'static str,
+    pub parser_version: u32,
+    pub parse_line: JsonlLineParser,
+}
 
 /// Transactional commit callback allowing upper crates (`rsvu-experience`) to extend each
 /// ingestion/purge transaction atomically with derived candidate/decision updates.
@@ -100,17 +110,17 @@ impl ReconcileTracker {
 
     pub fn record_slice(&mut self, events: &[EventDelta]) {
         for ev in events {
-            if let Some(s) = &ev.session {
+            for s in &ev.sessions {
                 self.sessions.insert(s.session_id.as_str().to_owned());
             }
-            if let Some(m) = &ev.message {
+            for m in &ev.messages {
                 self.sessions.insert(m.session_id.as_str().to_owned());
                 self.messages.insert((
                     m.session_id.as_str().to_owned(),
                     m.message_id.as_str().to_owned(),
                 ));
             }
-            if let Some(a) = &ev.action {
+            for a in &ev.actions {
                 self.sessions.insert(a.session_id.as_str().to_owned());
                 self.actions
                     .insert((a.session_id.as_str().to_owned(), a.action_id.clone()));
@@ -127,6 +137,7 @@ pub(crate) struct FlushOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_events_with_nomem_shrink(
     pool: &StoragePool,
+    dialect: JsonlDialect,
     source_id: &SourceId,
     file_identity: &str,
     events: &[EventDelta],
@@ -147,6 +158,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
 
     let attempt = try_commit_event_slice(
         pool,
+        dialect,
         source_id,
         file_identity,
         events,
@@ -176,6 +188,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                 let sub_intermediate = intermediate_reconciling_cursor || reconcile_full_source;
                 let left = flush_events_with_nomem_shrink(
                     pool,
+                    dialect,
                     source_id,
                     file_identity,
                     &events[..mid],
@@ -189,6 +202,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
                 )?;
                 let right = flush_events_with_nomem_shrink(
                     pool,
+                    dialect,
                     source_id,
                     file_identity,
                     &events[mid..],
@@ -210,6 +224,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
 
             let (report, next_state) = try_commit_event_slice(
                 pool,
+                dialect,
                 source_id,
                 file_identity,
                 events,
@@ -235,6 +250,7 @@ pub(crate) fn flush_events_with_nomem_shrink(
 #[allow(clippy::too_many_arguments)]
 fn try_commit_event_slice(
     pool: &StoragePool,
+    dialect: JsonlDialect,
     source_id: &SourceId,
     file_identity: &str,
     events: &[EventDelta],
@@ -254,16 +270,10 @@ fn try_commit_event_slice(
 
     let mut candidate_state = committed_state.clone();
     for ev in events {
-        if let Some(s) = &ev.session {
-            sessions.push(s.clone());
-        }
-        if let Some(m) = &ev.message {
-            messages.push(m.clone());
-        }
-        if let Some(a) = &ev.action {
-            actions.push(a.clone());
-        }
-        if let Some(upd) = &ev.action_exit {
+        sessions.extend(ev.sessions.iter().cloned());
+        messages.extend(ev.messages.iter().cloned());
+        actions.extend(ev.actions.iter().cloned());
+        for upd in &ev.action_exits {
             if let Some(existing_act) = actions
                 .iter_mut()
                 .find(|a| a.session_id == upd.session_id && a.action_id == upd.action_id)
@@ -273,21 +283,29 @@ fn try_commit_event_slice(
                 action_exits.push(upd.clone());
             }
         }
-        if let Some(sd) = &ev.state_delta {
+        for sd in &ev.state_deltas {
             candidate_state.apply_state_delta(sd);
         }
     }
 
     let snap = candidate_state.snapshot(intermediate_reconciling_cursor);
+    let pv = dialect.parser_version;
     let cursor = if intermediate_reconciling_cursor {
-        build_cursor(file_identity, 0, RECONCILING_FINGERPRINT.to_owned(), &snap)?
+        build_cursor(
+            file_identity,
+            0,
+            RECONCILING_FINGERPRINT.to_owned(),
+            pv,
+            &snap,
+        )?
     } else if let Some((eof_off, eof_hash)) = eof_override {
-        build_cursor(file_identity, eof_off, eof_hash.to_owned(), &snap)?
+        build_cursor(file_identity, eof_off, eof_hash.to_owned(), pv, &snap)?
     } else {
         build_cursor(
             file_identity,
             last.end_offset,
             last.end_hash_hex.clone(),
+            pv,
             &snap,
         )?
     };
@@ -305,7 +323,7 @@ fn try_commit_event_slice(
 
     let report = hook.commit_batch(
         pool,
-        CODEX_HOST,
+        dialect.host,
         source_id,
         &SourceBatch {
             sessions: &sessions,
@@ -324,6 +342,7 @@ pub(crate) fn build_cursor(
     file_identity: &str,
     offset: u64,
     fingerprint: String,
+    parser_version: u32,
     state: &PersistedIngestState,
 ) -> Result<SourceCursor, RsvuError> {
     let encoded_state = serde_json::to_string(state).map_err(|e| RsvuError::Storage {
@@ -334,7 +353,7 @@ pub(crate) fn build_cursor(
         file_identity: file_identity.to_owned(),
         byte_offset: ByteOffset::new(offset),
         fingerprint,
-        parser_version: CODEX_PARSER_VERSION,
+        parser_version,
         db_cursor: Some(encoded_state),
     })
 }

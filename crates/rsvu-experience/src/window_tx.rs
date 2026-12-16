@@ -232,6 +232,9 @@ pub(crate) fn recompute_session_experience_on_conn(
                 UNION ALL
                 SELECT MAX(turn_seq) AS seq FROM actions
                  WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND repo_id = ?4 AND worktree_id = ?5
+                UNION ALL
+                SELECT MAX(turn_seq) AS seq FROM experience_candidates
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND repo_id = ?4 AND worktree_id = ?5
              )",
             params![
                 host,
@@ -298,19 +301,62 @@ pub(crate) fn recompute_session_experience_on_conn(
 
     let clear_pending = matches!(mode, IngestExtractMode::PrefixPenetratingRecompute { .. })
         || (matches!(mode, IngestExtractMode::OnlineAppend) && window_start.as_u32() == 0);
-    recompute_session_segment_in_tx(
-        tx,
-        host,
-        source_id,
-        session_id,
-        repo_id,
-        worktree_id,
-        window_start,
-        None,
-        clear_pending,
-        budget,
-        rule_version,
-    )
+    let max_u32 = latest_seq.as_u32();
+    let mut cur = window_start.as_u32();
+    if cur > max_u32 {
+        if clear_pending {
+            tx.execute(
+                "UPDATE sessions SET pending_recompute = 0
+                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
+                params![host, source_id.as_str(), session_id.as_str()],
+            )
+            .map_err(map_tx_err)?;
+        }
+        return Ok(WindowExtractReport {
+            window_start_seq: cur,
+            ..WindowExtractReport::default()
+        });
+    }
+
+    let step = match mode {
+        IngestExtractMode::OfflineCatchup { segment_turns } => segment_turns.max(1),
+        _ => budget.effective_lookback_turns().max(16),
+    };
+    let mut agg = WindowExtractReport {
+        window_start_seq: cur,
+        ..WindowExtractReport::default()
+    };
+    while cur <= max_u32 {
+        let seg_end = cur.saturating_add(step.saturating_sub(1)).min(max_u32);
+        let is_last = seg_end >= max_u32;
+        let rep = recompute_session_segment_in_tx(
+            tx,
+            host,
+            source_id,
+            session_id,
+            repo_id,
+            worktree_id,
+            TurnSeq::new(cur),
+            Some(TurnSeq::new(seg_end)),
+            is_last && clear_pending,
+            budget,
+            rule_version,
+        )?;
+        agg.candidates_deleted = agg
+            .candidates_deleted
+            .saturating_add(rep.candidates_deleted);
+        agg.candidates_inserted = agg
+            .candidates_inserted
+            .saturating_add(rep.candidates_inserted);
+        agg.topics_reconciled = agg.topics_reconciled.saturating_add(rep.topics_reconciled);
+        agg.shared_version_bumped |= rep.shared_version_bumped;
+        agg.local_version_bumped |= rep.local_version_bumped;
+        if seg_end == u32::MAX {
+            break;
+        }
+        cur = seg_end.saturating_add(1);
+    }
+    Ok(agg)
 }
 
 /// Recomputes experience candidates in `[window_start, window_end]` (with +/- `max_candidate_span_turns`

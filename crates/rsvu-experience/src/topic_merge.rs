@@ -7,16 +7,12 @@ use rsvu_core::{RepoId, RsvuError, WorktreeId};
 
 use crate::model::DecisionScope;
 use crate::topic_store::{
-    ChronologicalKey, StoredCandidateRow, fold_candidate_chain, list_repo_decision_worktrees,
-    list_topic_candidate_worktrees, load_topic_candidates, snapshot_decisions_digest,
-    write_decision_and_evidence,
+    ChainStep, ChronologicalKey, StoredCandidateRow, classify_chain_step,
+    deterministic_decision_id, find_next_confirmed_milestone, for_each_topic_candidate,
+    insert_decision_evidence_row, insert_decision_row, list_repo_decision_worktrees,
+    list_topic_candidate_worktrees, snapshot_topics_digest, supersede_decision_row,
+    update_decision_on_reaffirm,
 };
-
-struct ConfirmedMilestone {
-    decision_id: String,
-    created_at: i64,
-    key: ChronologicalKey,
-}
 
 pub(crate) fn map_tx_err(err: rusqlite::Error) -> RsvuError {
     if rsvu_storage::is_sqlite_nomem(&err) {
@@ -51,13 +47,13 @@ pub(crate) fn reconcile_affected_topics_in_tx(
         worktrees.insert(wt);
     }
 
-    let before_shared = snapshot_decisions_digest(tx, repo_id, None)?;
+    let before_shared = snapshot_topics_digest(tx, repo_id, None, affected_topics)?;
     let mut before_local = BTreeMap::new();
     for wt in &worktrees {
         let wt_id = WorktreeId::parse(wt)?;
         before_local.insert(
             wt.clone(),
-            snapshot_decisions_digest(tx, repo_id, Some(&wt_id))?,
+            snapshot_topics_digest(tx, repo_id, Some(&wt_id), affected_topics)?,
         );
     }
 
@@ -66,18 +62,12 @@ pub(crate) fn reconcile_affected_topics_in_tx(
         match topic_opt {
             Some(topic_str) => {
                 anchored_count += 1;
-                let confirmed_chain = reconcile_confirmed_repo_tier(tx, repo_id, topic_str)?;
+                reconcile_confirmed_repo_tier(tx, repo_id, topic_str)?;
                 let mut topic_wts = list_topic_candidate_worktrees(tx, repo_id, topic_str)?;
                 topic_wts.insert(worktree_id.as_str().to_owned());
                 for wt_str in topic_wts {
                     let wt_id = WorktreeId::parse(&wt_str)?;
-                    reconcile_inferred_worktree_tier(
-                        tx,
-                        repo_id,
-                        &wt_id,
-                        topic_str,
-                        &confirmed_chain,
-                    )?;
+                    reconcile_inferred_worktree_tier(tx, repo_id, &wt_id, topic_str)?;
                     worktrees.insert(wt_str);
                 }
             }
@@ -85,11 +75,11 @@ pub(crate) fn reconcile_affected_topics_in_tx(
         }
     }
 
-    let after_shared = snapshot_decisions_digest(tx, repo_id, None)?;
+    let after_shared = snapshot_topics_digest(tx, repo_id, None, affected_topics)?;
     let mut mutated_wts = BTreeSet::new();
     for wt in &worktrees {
         let wt_id = WorktreeId::parse(wt)?;
-        let after_dig = snapshot_decisions_digest(tx, repo_id, Some(&wt_id))?;
+        let after_dig = snapshot_topics_digest(tx, repo_id, Some(&wt_id), affected_topics)?;
         if before_local.get(wt).map(String::as_str) != Some(after_dig.as_str()) {
             mutated_wts.insert(wt.clone());
         }
@@ -102,7 +92,7 @@ fn reconcile_confirmed_repo_tier(
     tx: &Connection,
     repo_id: &RepoId,
     topic_str: &str,
-) -> Result<Vec<ConfirmedMilestone>, RsvuError> {
+) -> Result<(), RsvuError> {
     tx.execute(
         "DELETE FROM decisions
          WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2",
@@ -110,42 +100,58 @@ fn reconcile_confirmed_repo_tier(
     )
     .map_err(map_tx_err)?;
 
-    let cands = load_topic_candidates(tx, repo_id, None, Some(topic_str))?;
-    if cands.is_empty() {
-        return Ok(Vec::new());
+    struct PendingConfirmed {
+        decision_id: String,
+        head: StoredCandidateRow,
+        last_turn_seq: u32,
     }
 
-    let chain = fold_candidate_chain(DecisionScope::Repo, cands);
-    let mut milestones = Vec::with_capacity(chain.len());
-    for (i, entry) in chain.iter().enumerate() {
-        let next_entry = chain.get(i + 1);
-        let status = if next_entry.is_none() {
-            "active"
-        } else {
-            "superseded"
-        };
-        let superseded_by = next_entry.map(|n| n.0.as_str());
-        let valid_until = next_entry.map(|n| n.1.created_at);
-        write_decision_and_evidence(
+    let mut pending: Option<PendingConfirmed> = None;
+    for_each_topic_candidate(tx, repo_id, None, Some(topic_str), |cand| {
+        if let Some(ref mut cur) = pending {
+            match classify_chain_step(&cur.head, cur.last_turn_seq, &cand) {
+                ChainStep::ExactRepeat => {
+                    insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+                    cur.last_turn_seq = cand.turn_seq;
+                    return Ok(());
+                }
+                ChainStep::SameSessionReaffirm => {
+                    insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+                    update_decision_on_reaffirm(tx, &cur.decision_id, &cand)?;
+                    cur.last_turn_seq = cand.turn_seq;
+                    cur.head = cand;
+                    return Ok(());
+                }
+                ChainStep::NewEntry => {}
+            }
+        }
+
+        let new_did = deterministic_decision_id(DecisionScope::Repo, &cand);
+        if let Some(prev) = pending.take() {
+            supersede_decision_row(tx, &prev.decision_id, &new_did, cand.created_at)?;
+        }
+        insert_decision_row(
             tx,
             repo_id,
             None,
             Some(topic_str),
             DecisionScope::Repo,
-            status,
-            superseded_by,
-            valid_until,
-            entry,
+            &new_did,
+            &cand,
+            "active",
+            None,
+            None,
         )?;
-        for ev in &entry.2 {
-            milestones.push(ConfirmedMilestone {
-                decision_id: entry.0.clone(),
-                created_at: ev.created_at,
-                key: ev.chrono_key(),
-            });
-        }
-    }
-    Ok(milestones)
+        insert_decision_evidence_row(tx, &new_did, &cand)?;
+        let seq = cand.turn_seq;
+        pending = Some(PendingConfirmed {
+            decision_id: new_did,
+            head: cand,
+            last_turn_seq: seq,
+        });
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn reconcile_inferred_worktree_tier(
@@ -153,7 +159,6 @@ fn reconcile_inferred_worktree_tier(
     repo_id: &RepoId,
     wt_id: &WorktreeId,
     topic_str: &str,
-    confirmed_chain: &[ConfirmedMilestone],
 ) -> Result<(), RsvuError> {
     tx.execute(
         "DELETE FROM decisions
@@ -162,48 +167,75 @@ fn reconcile_inferred_worktree_tier(
     )
     .map_err(map_tx_err)?;
 
-    let cands = load_topic_candidates(tx, repo_id, Some(wt_id), Some(topic_str))?;
-    if cands.is_empty() {
-        return Ok(());
+    struct PendingInferred {
+        decision_id: String,
+        head: StoredCandidateRow,
+        last_turn_seq: u32,
+        last_ev_key: ChronologicalKey,
     }
 
-    let chain = fold_candidate_chain(DecisionScope::Worktree, cands);
-    for (i, entry) in chain.iter().enumerate() {
-        let item_key = entry
-            .2
-            .last()
-            .map_or_else(|| entry.1.chrono_key(), StoredCandidateRow::chrono_key);
+    let mut pending: Option<PendingInferred> = None;
+    for_each_topic_candidate(tx, repo_id, Some(wt_id), Some(topic_str), |cand| {
+        if let Some(ref mut cur) = pending {
+            match classify_chain_step(&cur.head, cur.last_turn_seq, &cand) {
+                ChainStep::ExactRepeat => {
+                    insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+                    cur.last_turn_seq = cand.turn_seq;
+                    cur.last_ev_key = cand.chrono_key();
+                    return Ok(());
+                }
+                ChainStep::SameSessionReaffirm => {
+                    insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+                    update_decision_on_reaffirm(tx, &cur.decision_id, &cand)?;
+                    cur.last_turn_seq = cand.turn_seq;
+                    cur.last_ev_key = cand.chrono_key();
+                    cur.head = cand;
+                    return Ok(());
+                }
+                ChainStep::NewEntry => {}
+            }
+        }
 
-        let local_next = chain
-            .get(i + 1)
-            .map(|n| (n.1.chrono_key(), n.0.as_str(), n.1.created_at));
-        let conf_next = confirmed_chain
-            .iter()
-            .find(|cm| cm.key > item_key)
-            .map(|cm| (cm.key.clone(), cm.decision_id.as_str(), cm.created_at));
-
-        let chosen_superseder = match (local_next, conf_next) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { (a.1, a.2) } else { (b.1, b.2) }),
-            (Some(a), None) => Some((a.1, a.2)),
-            (None, Some(b)) => Some((b.1, b.2)),
-            (None, None) => None,
-        };
-
-        let (status, superseded_by, valid_until) = match chosen_superseder {
-            Some((sid, ts)) => ("superseded", Some(sid), Some(ts)),
-            None => ("active", None, None),
-        };
-        write_decision_and_evidence(
+        let new_did = deterministic_decision_id(DecisionScope::Worktree, &cand);
+        if let Some(prev) = pending.take() {
+            let local_next = (cand.chrono_key(), new_did.as_str(), cand.created_at);
+            let conf_next =
+                find_next_confirmed_milestone(tx, repo_id, topic_str, &prev.last_ev_key)?;
+            let chosen = match conf_next {
+                Some((ck, cdid, cts)) if ck < local_next.0 => (cdid, cts),
+                _ => (local_next.1.to_owned(), local_next.2),
+            };
+            supersede_decision_row(tx, &prev.decision_id, &chosen.0, chosen.1)?;
+        }
+        insert_decision_row(
             tx,
             repo_id,
             Some(wt_id),
             Some(topic_str),
             DecisionScope::Worktree,
-            status,
-            superseded_by,
-            valid_until,
-            entry,
+            &new_did,
+            &cand,
+            "active",
+            None,
+            None,
         )?;
+        insert_decision_evidence_row(tx, &new_did, &cand)?;
+        let seq = cand.turn_seq;
+        let ev_key = cand.chrono_key();
+        pending = Some(PendingInferred {
+            decision_id: new_did,
+            head: cand,
+            last_turn_seq: seq,
+            last_ev_key: ev_key,
+        });
+        Ok(())
+    })?;
+
+    if let Some(last) = pending
+        && let Some((_, cdid, cts)) =
+            find_next_confirmed_milestone(tx, repo_id, topic_str, &last.last_ev_key)?
+    {
+        supersede_decision_row(tx, &last.decision_id, &cdid, cts)?;
     }
     Ok(())
 }
@@ -227,13 +259,13 @@ fn sync_unanchored_decisions(
         } else {
             DecisionScope::Worktree
         };
-        for cand in load_topic_candidates(tx, repo_id, local_wt, None)? {
-            let did = crate::topic_store::deterministic_decision_id(scope_kind, &cand);
-            let entry = (did, cand.clone(), vec![cand]);
-            write_decision_and_evidence(
-                tx, repo_id, local_wt, None, scope_kind, "active", None, None, &entry,
+        for_each_topic_candidate(tx, repo_id, local_wt, None, |cand| {
+            let did = deterministic_decision_id(scope_kind, &cand);
+            insert_decision_row(
+                tx, repo_id, local_wt, None, scope_kind, &did, &cand, "active", None, None,
             )?;
-        }
+            insert_decision_evidence_row(tx, &did, &cand)
+        })?;
     }
     Ok(())
 }

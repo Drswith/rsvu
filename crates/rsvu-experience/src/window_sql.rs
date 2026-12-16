@@ -293,6 +293,44 @@ pub(crate) fn collect_source_candidate_topics(
     rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)
 }
 
+/// Collects candidate topics only across explicit `(session_id, lo_seq, hi_seq)` turn windows.
+pub(crate) fn collect_turn_window_candidate_topics(
+    tx: &Connection,
+    host: &str,
+    source_id: &SourceId,
+    turn_windows: &[(String, u32, u32)],
+) -> Result<Vec<(String, String, Option<String>)>, RsvuError> {
+    if turn_windows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
+    let mut st = tx
+        .prepare_cached(
+            "SELECT DISTINCT repo_id, worktree_id, topic_key FROM experience_candidates
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
+               AND turn_seq >= ?4 AND turn_seq <= ?5",
+        )
+        .map_err(map_tx_err)?;
+    for (sid, lo, hi) in turn_windows {
+        let rows = st
+            .query_map(
+                params![
+                    host,
+                    source_id.as_str(),
+                    sid,
+                    i64::from(*lo),
+                    i64::from(*hi)
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(map_tx_err)?;
+        for r in rows {
+            seen.insert(r.map_err(map_tx_err)?);
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
 pub(crate) fn collect_source_sessions(
     tx: &Connection,
     host: &str,

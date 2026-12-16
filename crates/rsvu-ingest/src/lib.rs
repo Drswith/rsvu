@@ -1,9 +1,11 @@
 //! Pure safe Codex JSONL incremental ingestion, prefiltered redaction, and FTS5 tokenization.
 #![forbid(unsafe_code)]
 
+pub mod claude_parser;
 pub(crate) mod codex_batch;
 pub mod codex_jsonl;
 pub(crate) mod codex_parser;
+pub(crate) mod codex_scope;
 pub(crate) mod codex_stage;
 pub(crate) mod codex_state;
 pub mod cursor_adapter;
@@ -11,8 +13,17 @@ pub mod cursor_parser;
 pub mod exclusion;
 pub mod fts_bench;
 pub mod fts_bench_frozen;
+pub(crate) mod jsonl_stream;
+pub mod opencode_adapter;
+pub mod opencode_jsonl;
+pub mod opencode_parser;
 pub mod redact;
 pub mod tokenizer;
+
+pub use claude_parser::{
+    CLAUDE_CODE_HOST, CLAUDE_CODE_PARSER_VERSION, ingest_claude_code_jsonl_file_with_hook,
+    ingest_claude_code_jsonl_file_with_options,
+};
 
 pub use codex_batch::IngestCommitHook;
 pub use codex_jsonl::{
@@ -35,5 +46,18 @@ pub use fts_bench::{
     search_frozen_scope_top5,
 };
 pub use fts_bench_frozen::evaluate_frozen_v1_corpus;
+pub use opencode_adapter::{
+    OpencodeIngestOptions, is_opencode_workdir_excluded, stage_opencode_part,
+    stream_opencode_messages_short_tx, stream_opencode_projects_short_tx,
+    stream_opencode_session_parts_short_tx, stream_opencode_sessions_short_tx,
+};
+pub use opencode_jsonl::{
+    OPENCODE_JSONL_PARSER_VERSION, ingest_opencode_jsonl_file_with_hook,
+    ingest_opencode_jsonl_file_with_options,
+};
+pub use opencode_parser::{
+    OPENCODE_HOST, OpencodeMessageMeta, OpencodeProjectMeta, OpencodeSessionMeta,
+    ParsedOpencodePart, opencode_evidence_offset, parse_opencode_part_json,
+};
 pub use redact::{RedactionStats, Redactor};
 pub use tokenizer::{EmittedToken, fts5_code_zh_callback, tokenize_code_zh};

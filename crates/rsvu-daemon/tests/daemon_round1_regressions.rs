@@ -260,12 +260,12 @@ fn watcher_retains_rejected_paths_when_queue_full_and_refuses_non_socket()
     assert_eq!(fs::read_to_string(&victim)?, "do-not-delete");
     fs::remove_file(&paths.socket_path)?;
 
-    // Reject non-codex WatchSourceConfig at startup.
+    // Reject unsupported WatchSourceConfig host at startup.
     let mut bad_watch_cfg =
         DaemonConfig::with_defaults(paths.clone(), tmp.path().join("bad-host.db"));
     bad_watch_cfg.watch_sources.push(WatchSourceConfig {
         root_dir: tmp.path().join("w-bad"),
-        host: "cursor".to_owned(),
+        host: "unsupported-host".to_owned(),
         default_workdir: None,
         path_prefix_remap: None,
     });

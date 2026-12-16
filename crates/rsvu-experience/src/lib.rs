@@ -6,10 +6,15 @@ pub(crate) mod action_eval;
 pub mod analyzer;
 pub(crate) mod anchor_extract;
 pub(crate) mod codex_extract;
+pub(crate) mod codex_extract_drain;
 pub mod cursor_extract;
 pub(crate) mod cursor_extract_batch;
 pub mod evidence;
 pub mod model;
+pub mod opencode_extract;
+pub(crate) mod opencode_extract_batch;
+pub(crate) mod opencode_extract_meta;
+pub(crate) mod opencode_extract_purge;
 pub mod privacy;
 pub mod query_cache;
 pub(crate) mod rank_format;
@@ -21,7 +26,10 @@ pub(crate) mod window_sql;
 pub mod window_tx;
 
 pub use analyzer::{TurnActionInput, TurnInput, analyze_turn_slice, truncate_tool_output};
-pub use codex_extract::ingest_codex_file_and_extract;
+pub use codex_extract::{
+    ingest_claude_code_file_and_extract, ingest_codex_file_and_extract,
+    ingest_opencode_jsonl_file_and_extract,
+};
 pub use cursor_extract::{CursorExperienceIngestReport, ingest_cursor_sqlite_and_extract};
 pub use evidence::{
     EvidenceActionEntry, EvidenceLinkedDecision, EvidenceMessageEntry, EvidenceReadRequest,
@@ -33,6 +41,7 @@ pub use model::{
     HookPromptResponse, IngestExtractMode, ProjectQueryRequest, QueryMode, RecalledDecision,
     UnanchoredConflict, WindowBudget, WindowExtractReport,
 };
+pub use opencode_extract::{OpencodeExperienceIngestReport, ingest_opencode_sqlite_and_extract};
 pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use search::{

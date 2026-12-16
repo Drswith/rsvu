@@ -193,6 +193,48 @@ CREATE TABLE IF NOT EXISTS cursor_pending_composers (
     composer_id TEXT NOT NULL,
     PRIMARY KEY (host, source_id, composer_id)
 );
+
+CREATE TABLE IF NOT EXISTS opencode_session_scopes (
+    host              TEXT NOT NULL,
+    source_id         TEXT NOT NULL,
+    session_id        TEXT NOT NULL,
+    scope_fingerprint TEXT NOT NULL,
+    PRIMARY KEY (host, source_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS opencode_pending_sessions (
+    host        TEXT NOT NULL,
+    source_id   TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    PRIMARY KEY (host, source_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS opencode_stage_meta (
+    host        TEXT NOT NULL,
+    source_id   TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN (
+                    'project', 'session', 'message',
+                    'excluded_project', 'excluded_session', 'excluded_message'
+                )),
+    key_id      TEXT NOT NULL,
+    parent_id   TEXT NOT NULL DEFAULT '',
+    role        TEXT NOT NULL DEFAULT '',
+    workdir     TEXT,
+    created_at  INTEGER,
+    sync_gen    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (host, source_id, kind, key_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_opencode_stage_parent
+    ON opencode_stage_meta (host, source_id, kind, parent_id, key_id);
+
+CREATE TABLE IF NOT EXISTS opencode_seen_parts (
+    host        TEXT NOT NULL,
+    source_id   TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    part_id     TEXT NOT NULL,
+    PRIMARY KEY (host, source_id, session_id, part_id)
+);
 ";
 
 pub(crate) const SEED_GLOBAL_META_SQL: &str = "

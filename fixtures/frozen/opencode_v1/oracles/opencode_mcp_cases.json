@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "cases": [
+    { "id": "oc_mcp_search", "host": "opencode", "tool": "rsvu_search", "query": "lru_shard_policy" },
+    { "id": "cc_mcp_cross_host_codex_recall", "host": "claude-code", "tool": "rsvu_project_context", "prompt": "rate_limiter_v3" },
+    { "id": "oc_mcp_cross_project_denied", "host": "opencode", "tool": "rsvu_search", "query": "opencoderepobisolation44", "allow_cross_project": false, "expect_error": true }
+  ]
+}

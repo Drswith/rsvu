@@ -42,3 +42,8 @@ panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
