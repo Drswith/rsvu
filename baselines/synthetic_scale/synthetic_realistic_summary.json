@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-16T12:43:16.339494+00:00",
+  "generated_at": "2026-12-16T15:49:04.025864+00:00",
   "host_env": {
     "os": "macOS 27.2.1",
     "arch": "arm64",
@@ -8,60 +8,86 @@
     "dejavu_version": "0.25.5"
   },
   "corpus": {
-    "kind": "100% synthetic statistically calibrated Coding Agent Codex JSONL corpus",
-    "calibration_basis": "Aggregate statistical ratios observed on real Coding Agent logs (~15.5 msgs/MiB, ~29.4 calls/MiB, heavy-tailed session & tool-output sizes; zero real content copied)",
-    "seed": 42,
-    "repos": 30,
-    "unique_file_paths": 6000,
-    "sessions": 1000,
-    "long_sessions": 80,
-    "very_long_sessions": 10,
-    "raw_corpus_mib": 981.63,
-    "file_size_p50_kib": 587.2,
-    "file_size_p90_mib": 0.62,
-    "file_size_p95_mib": 4.05,
-    "msgs_per_mib": 49.08,
-    "actions_per_mib": 35.55,
-    "active_long_session_mib": 15.68,
-    "s4b_new_session_mib": 1.19,
-    "s4c_new_long_session_mib": 22.34,
-    "rsvu_files_ingested": 1000,
+    "generator": "synth_v2",
+    "kind": "100% synthetic statistically calibrated Codex rollout JSONL corpus (schema_skeleton + ratio-only calibration_profile)",
+    "seed": 20261216,
+    "total_mib_target": 1024.0,
+    "repos": 134,
+    "sessions": 402,
+    "raw_corpus_mib": 1029.91,
+    "file_size_p50_kib": 574.4,
+    "file_size_p90_mib": 3.85,
+    "file_size_p95_mib": 8.54,
+    "msgs_per_mib": 24.48,
+    "actions_per_mib": 10.19,
+    "active_long_session_mib": 14.01,
+    "s4b_new_session_mib": 0.99,
+    "s4c_new_long_session_mib": 19.99,
+    "rsvu_files_ingested": 402,
     "rsvu_files_skipped": 0
+  },
+  "fidelity": {
+    "g1_pass": true,
+    "g4_pass": true,
+    "soft_mean": 0.925,
+    "pass": 17,
+    "warn": 3,
+    "fail": 0,
+    "total": 20
+  },
+  "selected_queries": {
+    "selection_rule": "deterministic target_repo (most sessions, lex tie-break); S1_search 5 target identifiers in 1%-5% corpus session df; S1_highfreq top-5 df >=4 chars; S2 largest target_repo user prompt[:400]",
+    "target_repo_sessions": 49,
+    "s1_search": [
+      "anchor_adapter_partial",
+      "anchor_manifest_missing",
+      "anchor_mapper_missing",
+      "anchor_selector_cached",
+      "anchor_table_delayed"
+    ],
+    "s1_highfreq": [
+      "keep",
+      "report",
+      "Check",
+      "across",
+      "json"
+    ],
+    "s2_prompt_len_chars": 400
   },
   "cold_build": {
     "rsvu": {
       "runs": 1,
       "measurement_scope": "standalone_process",
-      "wall_ms_p50": 352810.817,
-      "wall_ms_p95": 352810.817,
-      "wall_ms_max": 352810.817,
-      "cpu_ms_total_p50": 343860.0,
-      "peak_mib_p50": 28.969,
-      "peak_mib_max": 28.969,
-      "wall_ms": 352810.817,
-      "peak_mib": 28.969,
-      "db_total_mib": 1472.56,
-      "total_indexes_mib": 33.68,
-      "pr20_five_indexes_mib": 4.85,
-      "pr20_five_indexes_pct": 0.33,
-      "sessions": 1000,
-      "messages": 48180,
-      "actions": 34900,
-      "decisions": 340
+      "wall_ms_p50": 71689.339,
+      "wall_ms_p95": 71689.339,
+      "wall_ms_max": 71689.339,
+      "cpu_ms_total_p50": 69960.0,
+      "peak_mib_p50": 47.172,
+      "peak_mib_max": 47.172,
+      "wall_ms": 71689.339,
+      "peak_mib": 47.172,
+      "db_total_mib": 220.39,
+      "total_indexes_mib": 18.89,
+      "pr20_five_indexes_mib": 1.93,
+      "pr20_five_indexes_pct": 0.87,
+      "sessions": 402,
+      "messages": 25211,
+      "actions": 10491,
+      "decisions": 80
     },
     "deja_v0255": {
       "runs": 1,
       "measurement_scope": "standalone_process",
-      "wall_ms_p50": 50677.967,
-      "wall_ms_p95": 50677.967,
-      "wall_ms_max": 50677.967,
-      "cpu_ms_total_p50": 278330.0,
-      "peak_mib_p50": 2152.221,
-      "peak_mib_max": 2152.221,
-      "wall_ms": 50677.967,
-      "peak_mib": 2152.221,
-      "index_total_mib": 123.75,
-      "experience_gob_mib": 4.47
+      "wall_ms_p50": 28629.801,
+      "wall_ms_p95": 28629.801,
+      "wall_ms_max": 28629.801,
+      "cpu_ms_total_p50": 116620.0,
+      "peak_mib_p50": 927.423,
+      "peak_mib_max": 927.423,
+      "wall_ms": 28629.801,
+      "peak_mib": 927.423,
+      "index_total_mib": 147.81,
+      "experience_gob_mib": 13.98
     }
   },
   "scenarios": {
@@ -69,44 +95,44 @@
       "rsvu_ipc": {
         "runs": 20,
         "measurement_scope": "client_plus_shared_daemon",
-        "wall_ms_p50": 28.599,
-        "wall_ms_p95": 121.228,
-        "wall_ms_max": 127.622,
-        "cpu_ms_total_p50": 15.0,
+        "wall_ms_p50": 122.457,
+        "wall_ms_p95": 144.491,
+        "wall_ms_max": 146.207,
+        "cpu_ms_total_p50": 110.0,
         "client_cpu_ms_p50": 0.0,
-        "daemon_cpu_ms_p50": 15.0,
-        "peak_mib_p50": 15.415,
-        "peak_mib_max": 26.423,
-        "combined_mib_max": 26.423,
-        "client_peak_mib_max": 2.313,
-        "daemon_mib_max": 24.11
+        "daemon_cpu_ms_p50": 110.0,
+        "peak_mib_p50": 105.102,
+        "peak_mib_max": 136.798,
+        "combined_mib_max": 136.798,
+        "client_peak_mib_max": 2.032,
+        "daemon_mib_max": 134.782
       },
       "deja_v0255": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 234.672,
-        "wall_ms_p95": 586.037,
-        "wall_ms_max": 606.145,
-        "cpu_ms_total_p50": 250.0,
-        "peak_mib_p50": 46.719,
-        "peak_mib_max": 112.438
+        "wall_ms_p50": 41.769,
+        "wall_ms_p95": 45.582,
+        "wall_ms_max": 46.371,
+        "cpu_ms_total_p50": 40.0,
+        "peak_mib_p50": 22.329,
+        "peak_mib_max": 24.126
       }
     },
     "S1_highfreq": {
       "rsvu_ipc": {
         "runs": 20,
         "measurement_scope": "client_plus_shared_daemon",
-        "wall_ms_p50": 63.748,
-        "wall_ms_p95": 277.85,
-        "wall_ms_max": 294.978,
-        "cpu_ms_total_p50": 55.0,
+        "wall_ms_p50": 53.701,
+        "wall_ms_p95": 58.006,
+        "wall_ms_max": 58.604,
+        "cpu_ms_total_p50": 40.0,
         "client_cpu_ms_p50": 0.0,
-        "daemon_cpu_ms_p50": 55.0,
-        "peak_mib_p50": 15.337,
-        "peak_mib_max": 26.095,
-        "combined_mib_max": 26.095,
-        "client_peak_mib_max": 2.016,
-        "daemon_mib_max": 24.11,
+        "daemon_cpu_ms_p50": 40.0,
+        "peak_mib_p50": 105.048,
+        "peak_mib_max": 136.829,
+        "combined_mib_max": 136.829,
+        "client_peak_mib_max": 2.047,
+        "daemon_mib_max": 134.782,
         "timeouts": 0,
         "errors": 0,
         "ok_runs": 20
@@ -114,12 +140,12 @@
       "deja_v0255": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 3903.712,
-        "wall_ms_p95": 6380.89,
-        "wall_ms_max": 6424.49,
-        "cpu_ms_total_p50": 3890.0,
-        "peak_mib_p50": 573.337,
-        "peak_mib_max": 896.345,
+        "wall_ms_p50": 663.918,
+        "wall_ms_p95": 1340.564,
+        "wall_ms_max": 1347.26,
+        "cpu_ms_total_p50": 685.0,
+        "peak_mib_p50": 75.587,
+        "peak_mib_max": 132.298,
         "errors": 0,
         "ok_runs": 20
       }
@@ -128,142 +154,146 @@
       "rsvu_cli_db": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 11.511,
-        "wall_ms_p95": 14.104,
-        "wall_ms_max": 16.632,
+        "wall_ms_p50": 12.456,
+        "wall_ms_p95": 14.203,
+        "wall_ms_max": 15.325,
         "cpu_ms_total_p50": 0.0,
-        "peak_mib_p50": 2.867,
-        "peak_mib_max": 2.954
+        "peak_mib_p50": 2.688,
+        "peak_mib_max": 2.735,
+        "items_returned_p50": 5.0,
+        "items_returned_nonzero_ratio": 1.0
       },
       "deja_v0255": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 93.262,
-        "wall_ms_p95": 116.776,
-        "wall_ms_max": 118.068,
-        "cpu_ms_total_p50": 110.0,
-        "peak_mib_p50": 55.391,
-        "peak_mib_max": 59.735
+        "wall_ms_p50": 132.333,
+        "wall_ms_p95": 137.027,
+        "wall_ms_max": 138.564,
+        "cpu_ms_total_p50": 150.0,
+        "peak_mib_p50": 91.798,
+        "peak_mib_max": 129.641
       }
     },
     "S2_hook_warm": {
       "rsvu_ipc": {
         "runs": 20,
         "measurement_scope": "client_plus_shared_daemon",
-        "wall_ms_p50": 11.094,
-        "wall_ms_p95": 14.179,
-        "wall_ms_max": 23.897,
+        "wall_ms_p50": 11.84,
+        "wall_ms_p95": 13.581,
+        "wall_ms_max": 13.606,
         "cpu_ms_total_p50": 0.0,
         "client_cpu_ms_p50": 0.0,
         "daemon_cpu_ms_p50": 0.0,
-        "peak_mib_p50": 15.361,
-        "peak_mib_max": 26.095,
-        "combined_mib_max": 26.095,
-        "client_peak_mib_max": 2.032,
-        "daemon_mib_max": 24.11
+        "peak_mib_p50": 105.032,
+        "peak_mib_max": 136.72,
+        "combined_mib_max": 136.72,
+        "client_peak_mib_max": 1.969,
+        "daemon_mib_max": 134.782,
+        "items_returned_p50": 5.0,
+        "items_returned_nonzero_ratio": 1.0
       },
       "deja_v0255": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 82.587,
-        "wall_ms_p95": 89.797,
-        "wall_ms_max": 92.419,
-        "cpu_ms_total_p50": 90.0,
-        "peak_mib_p50": 44.665,
-        "peak_mib_max": 47.766
+        "wall_ms_p50": 104.049,
+        "wall_ms_p95": 107.537,
+        "wall_ms_max": 108.796,
+        "cpu_ms_total_p50": 110.0,
+        "peak_mib_p50": 40.383,
+        "peak_mib_max": 42.657
       }
     },
     "S3_cross_project": {
       "rsvu_ipc_zero_reload": {
         "runs": 20,
         "measurement_scope": "client_plus_shared_daemon",
-        "wall_ms_p50": 10.729,
-        "wall_ms_p95": 11.807,
-        "wall_ms_max": 14.065,
+        "wall_ms_p50": 12.152,
+        "wall_ms_p95": 13.332,
+        "wall_ms_max": 20.522,
         "cpu_ms_total_p50": 0.0,
         "client_cpu_ms_p50": 0.0,
         "daemon_cpu_ms_p50": 0.0,
-        "peak_mib_p50": 15.04,
-        "peak_mib_max": 26.048,
-        "combined_mib_max": 26.048,
+        "peak_mib_p50": 102.071,
+        "peak_mib_max": 126.048,
+        "combined_mib_max": 126.048,
         "client_peak_mib_max": 1.985,
-        "daemon_mib_max": 24.079
+        "daemon_mib_max": 124.11
       },
       "deja_v0255_manifest_touch": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 94.529,
-        "wall_ms_p95": 101.568,
-        "wall_ms_max": 106.87,
-        "cpu_ms_total_p50": 110.0,
-        "peak_mib_p50": 55.766,
-        "peak_mib_max": 58.423
+        "wall_ms_p50": 132.976,
+        "wall_ms_p95": 136.499,
+        "wall_ms_max": 141.629,
+        "cpu_ms_total_p50": 150.0,
+        "peak_mib_p50": 92.071,
+        "peak_mib_max": 128.829
       }
     },
     "S4a_long_session_tail_append": {
       "rsvu_cli_online": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 131.749,
-        "wall_ms_p95": 157.415,
-        "wall_ms_max": 165.234,
-        "cpu_ms_total_p50": 120.0,
-        "peak_mib_p50": 10.844,
-        "peak_mib_max": 14.547
+        "wall_ms_p50": 75.809,
+        "wall_ms_p95": 96.788,
+        "wall_ms_max": 118.806,
+        "cpu_ms_total_p50": 60.0,
+        "peak_mib_p50": 9.274,
+        "peak_mib_max": 15.579
       },
       "deja_v0255": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 2668.282,
-        "wall_ms_p95": 2956.885,
-        "wall_ms_max": 3000.561,
-        "cpu_ms_total_p50": 2960.0,
-        "peak_mib_p50": 89.001,
-        "peak_mib_max": 105.016
+        "wall_ms_p50": 2376.204,
+        "wall_ms_p95": 2459.981,
+        "wall_ms_max": 2464.002,
+        "cpu_ms_total_p50": 2385.0,
+        "peak_mib_p50": 140.579,
+        "peak_mib_max": 164.11
       }
     },
     "S4b_new_session_1mib": {
       "rsvu_cli_online": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 511.869,
-        "wall_ms_p95": 533.898,
-        "wall_ms_max": 615.069,
-        "cpu_ms_total_p50": 420.0,
-        "peak_mib_p50": 18.227,
-        "peak_mib_max": 18.844
+        "wall_ms_p50": 74.413,
+        "wall_ms_p95": 77.304,
+        "wall_ms_max": 79.694,
+        "cpu_ms_total_p50": 50.0,
+        "peak_mib_p50": 7.735,
+        "peak_mib_max": 8.032
       },
       "deja_v0255": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 698.413,
-        "wall_ms_p95": 716.259,
-        "wall_ms_max": 726.481,
-        "cpu_ms_total_p50": 535.0,
-        "peak_mib_p50": 61.844,
-        "peak_mib_max": 66.282
+        "wall_ms_p50": 990.952,
+        "wall_ms_p95": 1030.029,
+        "wall_ms_max": 1042.846,
+        "cpu_ms_total_p50": 545.0,
+        "peak_mib_p50": 115.438,
+        "peak_mib_max": 131.204
       }
     },
     "S4c_new_long_session_20mib": {
       "rsvu_cli_online": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 8135.082,
-        "wall_ms_p95": 8532.569,
-        "wall_ms_max": 8846.026,
-        "cpu_ms_total_p50": 7525.0,
-        "peak_mib_p50": 20.907,
-        "peak_mib_max": 21.469
+        "wall_ms_p50": 1485.418,
+        "wall_ms_p95": 1497.256,
+        "wall_ms_max": 1512.879,
+        "cpu_ms_total_p50": 1430.0,
+        "peak_mib_p50": 23.641,
+        "peak_mib_max": 24.532
       },
       "deja_v0255": {
         "runs": 20,
         "measurement_scope": "standalone_process",
-        "wall_ms_p50": 4514.717,
-        "wall_ms_p95": 4617.525,
-        "wall_ms_max": 4728.055,
-        "cpu_ms_total_p50": 4710.0,
-        "peak_mib_p50": 141.853,
-        "peak_mib_max": 149.923
+        "wall_ms_p50": 2537.14,
+        "wall_ms_p95": 2563.498,
+        "wall_ms_max": 2564.977,
+        "cpu_ms_total_p50": 2210.0,
+        "peak_mib_p50": 137.095,
+        "peak_mib_max": 162.407
       }
     }
   },
@@ -272,15 +302,15 @@
     "steady_window_sec": 30,
     "rsvu": {
       "processes": "1 daemon + 16 mcp-stdio",
-      "daemon_mib_max": 5.672,
-      "forwarder_single_mib_max": 1.86,
-      "combined_mib_max": 34.947,
+      "daemon_mib_max": 5.61,
+      "forwarder_single_mib_max": 1.875,
+      "combined_mib_max": 34.914,
       "idle_cpu_pct_mean": 0.0
     },
     "deja_v0255": {
       "processes": "16 deja mcp",
-      "single_proc_mib_max": 28.844,
-      "combined_mib_max": 431.918,
+      "single_proc_mib_max": 22.251,
+      "combined_mib_max": 339.247,
       "idle_cpu_pct_mean": 0.0
     }
   }

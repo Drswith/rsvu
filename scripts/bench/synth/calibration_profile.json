@@ -1,0 +1,528 @@
+{
+  "schema_version": 1,
+  "scale": {
+    "lines_per_mib": 240.91,
+    "file_size_bytes_quantiles": {
+      "p5": 99689.0,
+      "p10": 150768.9,
+      "p15": 267345.2,
+      "p20": 310108.0,
+      "p25": 341261.5,
+      "p30": 371794.3,
+      "p35": 414071.9,
+      "p40": 451776.8,
+      "p45": 493290.2,
+      "p50": 570406.5,
+      "p55": 641462.8,
+      "p60": 760339.2,
+      "p65": 855413.8,
+      "p70": 961070.7,
+      "p75": 1081696.0,
+      "p80": 1424518.8,
+      "p85": 2194016.5,
+      "p90": 4020001.6,
+      "p95": 8963214.1,
+      "p99": 48659435.2,
+      "max": 90809042.0,
+      "mean": 2669042.8
+    },
+    "top10pct_files_share_bytes": 0.7547,
+    "mean_file_bytes": 2669042.8
+  },
+  "record_composition": {
+    "by_type": {
+      "event_msg": {
+        "count_per_mib": 97.374,
+        "byte_share": 0.28087,
+        "line_bytes": {
+          "p50": 854.0,
+          "p90": 5604.3,
+          "p99": 66199.0,
+          "max": 791645.0,
+          "mean": 3024.6
+        }
+      },
+      "token_usage_record": {
+        "count_per_mib": 28.306,
+        "byte_share": 0.02455,
+        "line_bytes": {
+          "p50": 910.0,
+          "p90": 929.0,
+          "p99": 934.0,
+          "max": 938.0,
+          "mean": 909.6
+        }
+      },
+      "response_item:reasoning": {
+        "count_per_mib": 23.496,
+        "byte_share": 0.15722,
+        "line_bytes": {
+          "p50": 5977.0,
+          "p90": 11268.0,
+          "p99": 11708.8,
+          "max": 61054.0,
+          "mean": 7016.2
+        }
+      },
+      "response_item:custom_tool_call_output": {
+        "count_per_mib": 19.01,
+        "byte_share": 0.22632,
+        "line_bytes": {
+          "p50": 1787.0,
+          "p90": 17846.4,
+          "p99": 184179.0,
+          "max": 5494571.0,
+          "mean": 12483.6
+        }
+      },
+      "response_item:custom_tool_call": {
+        "count_per_mib": 19.007,
+        "byte_share": 0.0307,
+        "line_bytes": {
+          "p50": 1076.0,
+          "p90": 3258.0,
+          "p99": 9705.6,
+          "max": 46020.0,
+          "mean": 1693.7
+        }
+      },
+      "response_item:function_call_output": {
+        "count_per_mib": 10.984,
+        "byte_share": 0.06601,
+        "line_bytes": {
+          "p50": 645.0,
+          "p90": 9681.6,
+          "p99": 130779.3,
+          "max": 804389.0,
+          "mean": 6301.7
+        }
+      },
+      "response_item:function_call": {
+        "count_per_mib": 10.365,
+        "byte_share": 0.01613,
+        "line_bytes": {
+          "p50": 822.0,
+          "p90": 3841.2,
+          "p99": 7252.0,
+          "max": 24977.0,
+          "mean": 1632.2
+        }
+      },
+      "response_item:message:developer": {
+        "count_per_mib": 7.11,
+        "byte_share": 0.02712,
+        "line_bytes": {
+          "p50": 963.0,
+          "p90": 5335.0,
+          "p99": 50688.2,
+          "max": 77181.0,
+          "mean": 3999.3
+        }
+      },
+      "response_item:message:assistant": {
+        "count_per_mib": 6.618,
+        "byte_share": 0.00782,
+        "line_bytes": {
+          "p50": 1047.0,
+          "p90": 1794.0,
+          "p99": 4408.0,
+          "max": 16704.0,
+          "mean": 1239.4
+        }
+      },
+      "world_state": {
+        "count_per_mib": 4.384,
+        "byte_share": 0.03207,
+        "line_bytes": {
+          "p50": 220.0,
+          "p90": 32391.0,
+          "p99": 78840.9,
+          "max": 83723.0,
+          "mean": 7671.0
+        }
+      },
+      "response_item:agent_message": {
+        "count_per_mib": 3.798,
+        "byte_share": 0.00593,
+        "line_bytes": {
+          "p50": 1490.0,
+          "p90": 2278.4,
+          "p99": 4312.5,
+          "max": 11341.0,
+          "mean": 1636.3
+        }
+      },
+      "inter_agent_communication_metadata": {
+        "count_per_mib": 3.101,
+        "byte_share": 0.00039,
+        "line_bytes": {
+          "p50": 133.0,
+          "p90": 134.0,
+          "p99": 134.0,
+          "max": 134.0,
+          "mean": 132.9
+        }
+      },
+      "response_item:magpie_reasoning": {
+        "count_per_mib": 2.461,
+        "byte_share": 0.00387,
+        "line_bytes": {
+          "p50": 716.5,
+          "p90": 3845.2,
+          "p99": 13419.7,
+          "max": 52330.0,
+          "mean": 1647.7
+        }
+      },
+      "turn_context": {
+        "count_per_mib": 2.04,
+        "byte_share": 0.00361,
+        "line_bytes": {
+          "p50": 2018.0,
+          "p90": 3480.0,
+          "p99": 8433.7,
+          "max": 9995.0,
+          "mean": 1857.0
+        }
+      },
+      "response_item:message:user": {
+        "count_per_mib": 1.826,
+        "byte_share": 0.02173,
+        "line_bytes": {
+          "p50": 1736.0,
+          "p90": 16478.0,
+          "p99": 160663.1,
+          "max": 3564047.0,
+          "mean": 12474.2
+        }
+      },
+      "session_meta": {
+        "count_per_mib": 0.437,
+        "byte_share": 0.00986,
+        "line_bytes": {
+          "p50": 22478.0,
+          "p90": 28985.0,
+          "p99": 29361.0,
+          "max": 48691.0,
+          "mean": 23663.6
+        }
+      },
+      "response_item:additional_tools": {
+        "count_per_mib": 0.357,
+        "byte_share": 0.01068,
+        "line_bytes": {
+          "p50": 28512.0,
+          "p90": 48171.0,
+          "p99": 82485.6,
+          "max": 91043.0,
+          "mean": 31336.7
+        }
+      },
+      "compacted": {
+        "count_per_mib": 0.176,
+        "byte_share": 0.07427,
+        "line_bytes": {
+          "p50": 283396.0,
+          "p90": 852524.6,
+          "p99": 2055814.4,
+          "max": 6442397.0,
+          "mean": 441664.5
+        }
+      },
+      "response_item:configuration_update": {
+        "count_per_mib": 0.047,
+        "byte_share": 1e-05,
+        "line_bytes": {
+          "p50": 278.0,
+          "p90": 285.0,
+          "p99": 311.5,
+          "max": 312.0,
+          "mean": 278.7
+        }
+      },
+      "response_item:compaction": {
+        "count_per_mib": 0.013,
+        "byte_share": 0.00084,
+        "line_bytes": {
+          "p50": 79213.0,
+          "p90": 79213.0,
+          "p99": 90888.4,
+          "max": 92633.0,
+          "mean": 68780.4
+        }
+      }
+    },
+    "event_msg_subtypes": {
+      "item_completed": {
+        "count_per_mib": 62.933,
+        "count_share": 0.6463,
+        "byte_share": 0.89386
+      },
+      "token_count": {
+        "count_per_mib": 28.8,
+        "count_share": 0.29576,
+        "byte_share": 0.08233
+      },
+      "task_started": {
+        "count_per_mib": 1.877,
+        "count_share": 0.01927,
+        "byte_share": 0.00331
+      },
+      "task_complete": {
+        "count_per_mib": 1.812,
+        "count_share": 0.01861,
+        "byte_share": 0.00761
+      },
+      "thread_settings_applied": {
+        "count_per_mib": 1.809,
+        "count_share": 0.01858,
+        "byte_share": 0.0127
+      },
+      "turn_aborted": {
+        "count_per_mib": 0.077,
+        "count_share": 0.00079,
+        "byte_share": 7e-05
+      },
+      "raw_response_completed": {
+        "count_per_mib": 0.068,
+        "count_share": 0.00069,
+        "byte_share": 0.00011
+      }
+    },
+    "compacted": {
+      "count_per_mib": 0.1763,
+      "byte_share": 0.07427,
+      "line_bytes": {
+        "p50": 283396.0,
+        "p90": 852524.6,
+        "p99": 2055814.4,
+        "max": 6442397.0,
+        "mean": 441664.5
+      }
+    },
+    "reasoning": {
+      "count_per_mib": 23.4961,
+      "byte_share": 0.15722,
+      "line_bytes": {
+        "p50": 5977.0,
+        "p90": 11268.0,
+        "p99": 11708.8,
+        "max": 61054.0,
+        "mean": 7016.2
+      }
+    }
+  },
+  "tools": {
+    "custom_tool_names": {
+      "shares": {
+        "exec": 1.0
+      }
+    },
+    "function_tool_names": {
+      "shares": {
+        "exec_command": 0.32578,
+        "js": 0.1636,
+        "send_message": 0.15284,
+        "wait_agent": 0.14826,
+        "followup_task": 0.0877,
+        "wait": 0.04619,
+        "sleep": 0.02574,
+        "spawn_agent": 0.02398,
+        "list_agents": 0.01349,
+        "request_user_input_async": 0.00626,
+        "untrusted_input": 0.00264,
+        "write_stdin": 0.00229,
+        "interrupt_agent": 0.00062,
+        "send_message_to_user_async": 0.00035,
+        "deja": 0.00018,
+        "apply_patch": 9e-05
+      }
+    },
+    "custom_to_function_call_ratio": 1.8338,
+    "custom_output_bytes": {
+      "p10": 244.0,
+      "p25": 390.0,
+      "p50": 1300.0,
+      "p75": 5901.0,
+      "p90": 17364.0,
+      "p95": 31142.0,
+      "p99": 183759.5,
+      "max": 5494088.0,
+      "mean": 11998.2
+    },
+    "function_output_bytes": {
+      "p10": 0.0,
+      "p25": 34.0,
+      "p50": 158.0,
+      "p75": 1656.8,
+      "p90": 8720.5,
+      "p95": 10213.0,
+      "p99": 130301.1,
+      "max": 803917.0,
+      "mean": 5723.6
+    },
+    "message_text_bytes_by_role": {
+      "assistant": {
+        "p10": 98.0,
+        "p25": 142.0,
+        "p50": 221.0,
+        "p75": 338.0,
+        "p90": 862.4,
+        "p95": 1275.8,
+        "p99": 3385.2,
+        "max": 15427.0,
+        "mean": 401.9
+      },
+      "developer": {
+        "p10": 99.0,
+        "p25": 258.0,
+        "p50": 401.0,
+        "p75": 1660.2,
+        "p90": 4682.0,
+        "p95": 22236.0,
+        "p99": 49221.3,
+        "max": 74491.0,
+        "mean": 3378.3
+      },
+      "user": {
+        "p10": 51.0,
+        "p25": 117.0,
+        "p50": 561.0,
+        "p75": 4923.0,
+        "p90": 13917.0,
+        "p95": 17775.6,
+        "p99": 118461.0,
+        "max": 158926.0,
+        "mean": 5688.8
+      }
+    },
+    "exit_codes": {
+      "shares": {
+        "unmatched": 0.88641,
+        "0": 0.09964,
+        "1": 0.01081,
+        "nonzero_other": 0.00268,
+        "2": 0.00046
+      }
+    },
+    "output_categories": {
+      "shares": {
+        "json": 0.68656,
+        "other": 0.14109,
+        "empty": 0.08285,
+        "test_summary": 0.06506,
+        "rust_ts_py_error": 0.01343,
+        "stack_trace": 0.00426,
+        "file_list": 0.00393,
+        "diff_patch": 0.0028
+      }
+    },
+    "output_container_shares": {
+      "custom_tool_call_output": {
+        "list": 0.98851,
+        "str_text": 0.01134,
+        "str_json": 0.00014
+      },
+      "custom_list_item_types": {
+        "input_text": 0.98818,
+        "input_image": 0.01182
+      },
+      "function_call_output": {
+        "str_text": 0.64507,
+        "list": 0.18084,
+        "str_json": 0.1741
+      },
+      "function_list_item_types": {
+        "input_text": 0.94514,
+        "input_image": 0.05486
+      }
+    }
+  },
+  "text_sample_every_5": {
+    "tokens_per_mib": 21341.92,
+    "distinct_per_1k_tokens": 359.78,
+    "top20_token_share": 0.084,
+    "path_tokens_per_mib": 228.84,
+    "user_cjk_char_ratio": 0.08175,
+    "assistant_cjk_char_ratio": 0.3709,
+    "bench_terms_per_mib": {
+      "error": 24.356,
+      "cargo": 1.09,
+      "failed": 5.355,
+      "crates": 1.225,
+      "test": 53.049,
+      "src": 44.481,
+      "process_batch": 0.0,
+      "sqlite": 2.214,
+      "wal": 0.759
+    },
+    "tool_input_extensions": {
+      "shares": {
+        "md": 0.50823,
+        "json": 0.35771,
+        "js": 0.05058,
+        "html": 0.01219,
+        "toml": 0.01219,
+        "py": 0.01097,
+        "rs": 0.01036,
+        "ts": 0.00975,
+        "go": 0.00975,
+        "yaml": 0.00609,
+        "vue": 0.00488,
+        "sh": 0.00366,
+        "css": 0.00305,
+        "tsx": 0.00061
+      }
+    }
+  },
+  "session_structure": {
+    "user_turns_per_file": {
+      "p10": 1.0,
+      "p25": 2.0,
+      "p50": 2.0,
+      "p75": 2.0,
+      "p90": 7.0,
+      "p95": 16.5,
+      "p99": 57.1,
+      "max": 144.0,
+      "mean": 4.6
+    },
+    "sessions_per_cwd": {
+      "p25": 1.0,
+      "p50": 1.0,
+      "p75": 2.0,
+      "p90": 3.8,
+      "p95": 16.9,
+      "p99": 32.4,
+      "max": 49.0,
+      "mean": 3.0
+    },
+    "subagent_file_ratio": 0.19302,
+    "session_duration_sec": {
+      "p25": 37.4,
+      "p50": 158.0,
+      "p75": 696.2,
+      "p90": 79180.0,
+      "p95": 892202.9,
+      "p99": 7007784.8,
+      "max": 13410982.1,
+      "mean": 215763.1
+    },
+    "record_interval_sec": {
+      "p25": 0.0,
+      "p50": 0.0,
+      "p75": 0.9,
+      "p90": 5.6,
+      "p95": 11.5,
+      "p99": 44.4,
+      "max": 86398.6,
+      "mean": 56.6
+    },
+    "developer_msg_dup_ratio": 0.56925,
+    "cwds_per_session": 0.33256
+  },
+  "decision_signals": {
+    "user_decision_msg_ratio": 0.47174,
+    "decision_signals_per_mib": 12.023
+  }
+}
