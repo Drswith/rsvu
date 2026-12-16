@@ -196,7 +196,7 @@ pub(crate) fn lookup_action_matched_messages(
             "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
                     m.created_at, m.redacted_content, m.role, s.subpath, m.worktree_id
              FROM actions a
-             JOIN messages m
+             CROSS JOIN messages m
                ON m.host = a.host AND m.source_id = a.source_id
               AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
               AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
@@ -300,4 +300,67 @@ pub(crate) fn lookup_action_matched_messages(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsvu_storage::{MemoryBudget, StoragePool};
+
+    #[test]
+    fn action_lookup_uses_actions_index_before_messages() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let pool = StoragePool::open(&tmp.path().join("eqp.db"), MemoryBudget::default())?;
+        pool.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT m.host
+                     FROM actions a
+                     CROSS JOIN messages m
+                       ON m.host = a.host AND m.source_id = a.source_id
+                      AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
+                      AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
+                     LEFT JOIN sessions s
+                       ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
+                     WHERE a.repo_id = ?1 AND a.worktree_id = ?2
+                       AND ((?3 != '' AND (a.rel_path = ?3 OR a.rel_path LIKE '%' || ?3))
+                         OR (?4 != '' AND a.command_name LIKE ?4))
+                     ORDER BY m.created_at DESC
+                     LIMIT 16",
+                )
+                .map_err(|e| RsvuError::Storage {
+                    category: "eqp_prep",
+                    detail: e.to_string(),
+                })?;
+            let details: Vec<String> = stmt
+                .query_map(params!["r1", "w1", "qualification.rs", ""], |r| {
+                    r.get::<_, String>(3)
+                })
+                .map_err(|e| RsvuError::Storage {
+                    category: "eqp_query",
+                    detail: e.to_string(),
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RsvuError::Storage {
+                    category: "eqp_row",
+                    detail: e.to_string(),
+                })?;
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("idx_actions_scope_file")),
+                "expected idx_actions_scope_file in outer loop: {details:?}"
+            );
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("idx_messages_session_turn")),
+                "expected idx_messages_session_turn in inner lookup: {details:?}"
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
 }

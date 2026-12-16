@@ -107,8 +107,11 @@ impl DaemonServer {
 
         let budget = MemoryBudget {
             reader_count: config.max_concurrent_reads.max(1),
-            ..MemoryBudget::default()
+            ..config.memory_budget
         };
+        budget
+            .validate()
+            .map_err(|e| DaemonStartError::Failed(e.to_string()))?;
         let pool = Arc::new(
             StoragePool::open_with_tokenizer(
                 &config.db_path,

@@ -14,8 +14,8 @@ use rsvu_experience::{
 };
 use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor, fts5_code_zh_callback};
 use rsvu_storage::{
-    CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind, open_readonly_query_connection,
-    open_readonly_query_connection_with_tokenizer,
+    CustomTokenizer, MemoryBudget, MemoryBudgetProfile, StoragePool, TokenizerKind,
+    open_readonly_query_connection, open_readonly_query_connection_with_tokenizer,
 };
 
 pub(crate) fn run_ingest_codex(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
@@ -245,15 +245,31 @@ fn parse_query_identity(
 }
 
 pub(crate) fn open_default_pool(db_path: &Path) -> Result<StoragePool, RsvuError> {
+    open_pool_with_budget(db_path, MemoryBudget::default())
+}
+
+pub(crate) fn open_pool_with_budget(
+    db_path: &Path,
+    budget: MemoryBudget,
+) -> Result<StoragePool, RsvuError> {
     StoragePool::open_with_tokenizer(
         db_path,
-        MemoryBudget::default(),
+        budget,
         TokenizerKind::RsvuCodeZhV1,
         Some(CustomTokenizer {
             name: "rsvu_code_zh",
             callback: fts5_code_zh_callback,
         }),
     )
+}
+
+pub(crate) fn parse_memory_profile_flag(
+    args: &[OsString],
+) -> Result<MemoryBudgetProfile, RsvuError> {
+    match parse_str_flag(args, "--memory-profile") {
+        Some(raw) => MemoryBudgetProfile::parse(&raw),
+        None => Ok(MemoryBudgetProfile::Baseline),
+    }
 }
 
 fn is_boolean_flag(flag: &str) -> bool {

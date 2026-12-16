@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use rsvu_ipc::{
     DEFAULT_MAX_RESPONSE_BYTES, IPC_PROTOCOL_VERSION, MIN_COMPAT_PROTOCOL_VERSION, RuntimePaths,
 };
+use rsvu_storage::{MemoryBudget, MemoryBudgetProfile};
 
 /// Directory watched by FSEvents and reconciled by the daemon writer queue.
 #[derive(Debug, Clone)]
@@ -32,6 +33,8 @@ pub struct DaemonConfig {
     pub watch_sources: Vec<WatchSourceConfig>,
     /// Bounded read-only SQLite connection pool size (also read worker threads).
     pub max_concurrent_reads: usize,
+    /// SQLite page cache and process-wide heap-limit calibration quota (`baseline` | `expanded`).
+    pub memory_budget: MemoryBudget,
     /// Maximum staged input bytes per atomic ingest batch commit.
     pub max_write_batch_bytes: usize,
     /// Maximum serialized IPC response size in bytes.
@@ -73,6 +76,7 @@ impl DaemonConfig {
             db_path,
             watch_sources: Vec::new(),
             max_concurrent_reads: 2,
+            memory_budget: MemoryBudget::default(),
             max_write_batch_bytes: 256 * 1024,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_pending_write_jobs: 256,
@@ -89,6 +93,16 @@ impl DaemonConfig {
             test_mcp_protocol_version: None,
             log_to_stderr: false,
         }
+    }
+
+    /// Applies a calibrated [`MemoryBudgetProfile`] (`baseline` or `expanded`) to `memory_budget`
+    /// and updates `max_concurrent_reads` to match the profile's reader pool size.
+    #[must_use]
+    pub fn with_memory_profile(mut self, profile: MemoryBudgetProfile) -> Self {
+        let budget = profile.budget();
+        self.memory_budget = budget;
+        self.max_concurrent_reads = budget.reader_count;
+        self
     }
 }
 
