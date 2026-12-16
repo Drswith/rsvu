@@ -205,7 +205,7 @@ fn opencode_single_long_session_update_and_delete_reconcile_cleanly()
         for i in 0..180_u32 {
             let mid = format!("msg-{i:03}");
             let pid = format!("pt-{i:03}");
-            let txt = format!("decision longturnmarker{i:03} verified");
+            let txt = format!("canonical rule longturnmarker{i:03} always use");
             tx.execute(
                 "INSERT INTO message (id, session_id, time_created, data)
                  VALUES (?1, 'sess-long-1', ?2, ?3)",
@@ -255,12 +255,28 @@ fn opencode_single_long_session_update_and_delete_reconcile_cleanly()
     )?;
     assert_eq!(rep1.messages_upserted, 180);
 
+    let cands_before: i64 = {
+        let ro = open_ro(&local_db)?;
+        ro.query_row(
+            "SELECT COUNT(*) FROM experience_candidates WHERE source_id = ?1",
+            params![sid.as_str()],
+            |r| r.get(0),
+        )?
+    };
+    assert!(cands_before >= 180);
+    let decs_before: i64 = {
+        let ro = open_ro(&local_db)?;
+        ro.query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))?
+    };
+    assert!(decs_before >= 180);
+
     {
         let c = Connection::open(&oc_db)?;
         c.execute(
             "UPDATE part SET data = ?1 WHERE id = 'pt-005'",
             params![
-                json!({"type":"text","text":"decision longturnupdated005 verified"}).to_string()
+                json!({"type":"text","text":"canonical rule longturnupdated005 always use"})
+                    .to_string()
             ],
         )?;
         c.execute(
@@ -286,14 +302,41 @@ fn opencode_single_long_session_update_and_delete_reconcile_cleanly()
     let ro = open_ro(&local_db)?;
     for gone in [
         "longturnmarker000",
+        "longturnmarker005",
         "longturnmarker170",
         "longturnmarker179",
     ] {
         assert_eq!(count_like(&ro, gone)?, 0);
         assert_eq!(search_hits(&ro, &repo, gone)?, 0);
+        let pat = format!("%{gone}%");
+        let cand_hits: i64 = ro.query_row(
+            "SELECT COUNT(*) FROM experience_candidates WHERE source_id = ?1 AND claim_text LIKE ?2",
+            params![sid.as_str(), pat],
+            |r| r.get(0),
+        )?;
+        assert_eq!(cand_hits, 0);
+        let dec_hits: i64 = ro.query_row(
+            "SELECT COUNT(*) FROM decisions WHERE summary_text LIKE ?1",
+            params![pat],
+            |r| r.get(0),
+        )?;
+        assert_eq!(dec_hits, 0);
     }
-    assert_eq!(search_hits(&ro, &repo, "longturnmarker005")?, 0);
     assert_eq!(search_hits(&ro, &repo, "longturnupdated005")?, 1);
+    for kept in [
+        "longturnupdated005",
+        "longturnmarker001",
+        "longturnmarker100",
+        "longturnmarker178",
+    ] {
+        let pat = format!("%{kept}%");
+        let dec_hits: i64 = ro.query_row(
+            "SELECT COUNT(*) FROM decisions WHERE status = 'active' AND summary_text LIKE ?1",
+            params![pat],
+            |r| r.get(0),
+        )?;
+        assert!(dec_hits >= 1);
+    }
     for kept in [
         "longturnmarker001",
         "longturnmarker100",
@@ -303,7 +346,7 @@ fn opencode_single_long_session_update_and_delete_reconcile_cleanly()
     }
     let stale_cand_cnt: i64 = ro.query_row(
         "SELECT COUNT(*) FROM experience_candidates
-         WHERE source_id = ?1 AND (turn_seq = 0 OR turn_seq = 179)",
+         WHERE source_id = ?1 AND (turn_seq = 0 OR turn_seq = 170 OR turn_seq = 179)",
         params![sid.as_str()],
         |r| r.get(0),
     )?;
