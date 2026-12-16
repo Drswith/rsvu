@@ -65,6 +65,8 @@ pub struct DaemonConfig {
     pub test_mcp_protocol_version: Option<String>,
     /// Echo sanitized log records to stderr.
     pub log_to_stderr: bool,
+    /// Refuse ingestion unless legacy privacy policy migration has completed (`privacy_migration_state`).
+    pub require_migrated_policy: bool,
 }
 
 impl DaemonConfig {
@@ -92,6 +94,7 @@ impl DaemonConfig {
             test_block_drain_ms: None,
             test_mcp_protocol_version: None,
             log_to_stderr: false,
+            require_migrated_policy: false,
         }
     }
 

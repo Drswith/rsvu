@@ -31,8 +31,16 @@ pub(crate) fn apply_session_and_cwd(
         None => (false, true),
     };
 
-    // Protect existing/re-entered excluded sessions regardless of inline `cwd`.
-    if was_known && state.excluded {
+    // Protect existing/re-entered excluded sessions and forgotten/excluded-harness identities.
+    if (was_known && state.excluded)
+        || ctx
+            .exclusion
+            .evaluate_source_identity(ctx.host, Some(state.session_id.as_str()))
+            .is_some()
+    {
+        state.excluded = true;
+        state.workdir = None;
+        state.save_active_session();
         return Ok(None);
     }
 

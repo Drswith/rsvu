@@ -13,7 +13,8 @@ use rsvu_ingest::{
     parse_opencode_part_json, stage_opencode_part,
 };
 use rsvu_storage::{
-    ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, upsert_external_records_on_conn,
+    ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, record_scope_path_in_tx,
+    upsert_external_records_on_conn,
 };
 
 use crate::model::{IngestExtractMode, WindowBudget, WindowExtractReport};
@@ -63,6 +64,7 @@ pub(crate) fn apply_opencode_batch_on_conn(
     let mut staged_msgs: Vec<StagedMessage> = Vec::new();
     let mut staged_acts: Vec<StagedAction> = Vec::new();
     let mut staged_sids: BTreeSet<String> = BTreeSet::new();
+    let mut scope_paths: BTreeMap<(RepoId, WorktreeId), PathBuf> = BTreeMap::new();
     let mut touched_sessions: BTreeMap<(RepoId, WorktreeId, SessionId), (TurnSeq, bool)> =
         BTreeMap::new();
     let mut shared_bumped = BTreeSet::new();
@@ -88,8 +90,13 @@ pub(crate) fn apply_opencode_batch_on_conn(
                     redactor,
                     now_unix,
                 )? {
-                    RowOutcome::Staged(sid_str, msg, acts) => {
+                    RowOutcome::Staged(sid_str, msg, acts, dir_opt) => {
                         staged_sids.insert(sid_str);
+                        if let Some(dir) = dir_opt {
+                            scope_paths
+                                .entry((msg.repo_id.clone(), msg.worktree_id.clone()))
+                                .or_insert(dir);
+                        }
                         staged_msgs.push(*msg);
                         staged_acts.extend(acts);
                     }
@@ -135,6 +142,9 @@ pub(crate) fn apply_opencode_batch_on_conn(
         &staged_msgs,
         &staged_acts,
     )?;
+    for ((r, w), p) in scope_paths {
+        record_scope_path_in_tx(conn, &r, &w, &p)?;
+    }
     if rec_delta.messages_updated > 0 || !rec_delta.old_scopes.is_empty() {
         had_mutations_or_deletes = true;
     }
@@ -206,7 +216,12 @@ pub(crate) fn apply_opencode_batch_on_conn(
 }
 
 enum RowOutcome {
-    Staged(String, Box<StagedMessage>, Vec<StagedAction>),
+    Staged(
+        String,
+        Box<StagedMessage>,
+        Vec<StagedAction>,
+        Option<PathBuf>,
+    ),
     Purge {
         sid: Option<SessionId>,
         excluded: bool,
@@ -284,11 +299,18 @@ fn evaluate_upsert_row(
     let mid = MessageId::parse(&parsed.part_id)?;
     let turn_seq =
         resolve_fallback_turn_seq(conn, source_id, &parsed.session_id, &mid, next_seq_cache)?;
+    let resolved_dir = parsed
+        .workdir_hint
+        .clone()
+        .or_else(|| opts.default_workdir.clone());
     Ok(
         match stage_opencode_part(&parsed, opts, exclusion, redactor, turn_seq)? {
-            Some((msg, acts)) => {
-                RowOutcome::Staged(parsed.session_id.as_str().to_owned(), Box::new(msg), acts)
-            }
+            Some((msg, acts)) => RowOutcome::Staged(
+                parsed.session_id.as_str().to_owned(),
+                Box::new(msg),
+                acts,
+                resolved_dir,
+            ),
             None => RowOutcome::Purge {
                 sid: Some(parsed.session_id),
                 excluded: true,

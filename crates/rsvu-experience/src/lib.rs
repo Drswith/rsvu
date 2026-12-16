@@ -10,12 +10,17 @@ pub(crate) mod codex_extract_drain;
 pub mod cursor_extract;
 pub(crate) mod cursor_extract_batch;
 pub mod evidence;
+pub mod legacy_import;
+pub(crate) mod legacy_import_sql;
 pub mod model;
 pub mod opencode_extract;
 pub(crate) mod opencode_extract_batch;
 pub(crate) mod opencode_extract_meta;
 pub(crate) mod opencode_extract_purge;
 pub mod privacy;
+pub mod privacy_purge;
+pub(crate) mod privacy_purge_decisions;
+pub(crate) mod privacy_purge_scan;
 pub mod query_cache;
 pub(crate) mod rank_format;
 pub mod search;
@@ -35,6 +40,10 @@ pub use evidence::{
     EvidenceActionEntry, EvidenceLinkedDecision, EvidenceMessageEntry, EvidenceReadRequest,
     EvidenceReadResponse, read_evidence_with_conn,
 };
+pub use legacy_import::{
+    LEGACY_NOTE_HOST, LEGACY_REPO_MEMORY_HOST, LegacyAssetImportReport, import_legacy_notes_jsonl,
+    import_legacy_repo_memory_jsonl,
+};
 pub use model::{
     AuditMetrics, AuditSnapshot, CandidatePolarity, CodexExperienceIngestReport, ConfirmationState,
     DEFAULT_RULE_VERSION_NUM, DecisionScope, EvidencePointer, ExtractedCandidate,
@@ -43,6 +52,7 @@ pub use model::{
 };
 pub use opencode_extract::{OpencodeExperienceIngestReport, ingest_opencode_sqlite_and_extract};
 pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
+pub use privacy_purge::{migrate_legacy_privacy_and_purge, purge_excluded_and_forgotten_in_db};
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use search::{
     ScopedSearchRequest, ScopedSearchResponse, SearchHit, SearchHitKind, scoped_fts_search_sql,

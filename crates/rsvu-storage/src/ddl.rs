@@ -235,6 +235,40 @@ CREATE TABLE IF NOT EXISTS opencode_seen_parts (
     part_id     TEXT NOT NULL,
     PRIMARY KEY (host, source_id, session_id, part_id)
 );
+
+CREATE TABLE IF NOT EXISTS privacy_exclusion_rules (
+    rule_id     TEXT PRIMARY KEY,
+    rule_kind   TEXT NOT NULL CHECK (rule_kind IN ('prefix', 'component', 'glob', 'harness', 'project')),
+    pattern     TEXT NOT NULL,
+    origin      TEXT NOT NULL DEFAULT 'legacy_migration',
+    created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS forgotten_sessions (
+    host         TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    source_hint  TEXT NOT NULL DEFAULT '',
+    origin       TEXT NOT NULL DEFAULT 'legacy_migration',
+    forgotten_at INTEGER NOT NULL,
+    PRIMARY KEY (host, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS privacy_migration_state (
+    singleton_id          INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    policy_migrated       INTEGER NOT NULL DEFAULT 0 CHECK (policy_migrated IN (0, 1)),
+    locked_policy_version INTEGER NOT NULL DEFAULT 1 CHECK (locked_policy_version >= 1),
+    legacy_config_sha256  TEXT NOT NULL DEFAULT '',
+    tombstones_imported   INTEGER NOT NULL DEFAULT 0 CHECK (tombstones_imported >= 0),
+    exclusions_imported   INTEGER NOT NULL DEFAULT 0 CHECK (exclusions_imported >= 0),
+    migrated_at           INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS scope_path_registry (
+    repo_id     TEXT NOT NULL,
+    worktree_id TEXT NOT NULL,
+    scope_path  TEXT NOT NULL,
+    PRIMARY KEY (repo_id, worktree_id, scope_path)
+);
 ";
 
 pub(crate) const SEED_GLOBAL_META_SQL: &str = "

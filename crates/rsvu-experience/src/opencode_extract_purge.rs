@@ -63,10 +63,13 @@ pub(crate) fn is_workdir_excluded(
 }
 
 pub(crate) fn is_source_db_excluded(opencode_db_path: &Path, exclusion: &ExclusionPolicy) -> bool {
-    matches!(
-        exclusion.evaluate(opencode_db_path, None),
-        ExclusionDecision::Excluded { .. }
-    )
+    exclusion
+        .evaluate_source_identity(OPENCODE_HOST, None)
+        .is_some()
+        || matches!(
+            exclusion.evaluate(opencode_db_path, None),
+            ExclusionDecision::Excluded { .. }
+        )
 }
 
 pub(crate) fn has_tombstone(

@@ -1,6 +1,7 @@
 //! Per-batch transactional apply and window recomputation helpers for Cursor extraction (`DRS-205`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -14,7 +15,7 @@ use rsvu_ingest::{
 };
 use rsvu_storage::{
     ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, delete_external_message_on_conn,
-    upsert_external_records_on_conn,
+    record_scope_path_in_tx, upsert_external_records_on_conn,
 };
 
 use crate::model::{IngestExtractMode, WindowBudget, WindowExtractReport};
@@ -55,6 +56,7 @@ pub(crate) fn apply_cursor_batch_on_conn(
     let pre_topics = collect_source_candidate_topics(conn, CURSOR_HOST, source_id)?;
     let mut staged_msgs: Vec<StagedMessage> = Vec::new();
     let mut staged_acts: Vec<StagedAction> = Vec::new();
+    let mut scope_paths: BTreeMap<(RepoId, WorktreeId), PathBuf> = BTreeMap::new();
     let mut touched_sessions: BTreeMap<(RepoId, WorktreeId, SessionId), (TurnSeq, bool)> =
         BTreeMap::new();
     let mut deleted_count = 0_usize;
@@ -137,6 +139,16 @@ pub(crate) fn apply_cursor_batch_on_conn(
                     fallback_seq,
                 )? {
                     Some((msg, acts)) => {
+                        if let Some(dir) = parsed
+                            .workdir_hint
+                            .as_deref()
+                            .or_else(|| meta.and_then(|m| m.workspace_path.as_deref()))
+                            .or(opts.default_workdir.as_deref())
+                        {
+                            scope_paths
+                                .entry((msg.repo_id.clone(), msg.worktree_id.clone()))
+                                .or_insert_with(|| dir.to_path_buf());
+                        }
                         staged_msgs.push(msg);
                         staged_acts.extend(acts);
                     }
@@ -183,6 +195,9 @@ pub(crate) fn apply_cursor_batch_on_conn(
 
     let rec_delta =
         upsert_external_records_on_conn(conn, CURSOR_HOST, source_id, &staged_msgs, &staged_acts)?;
+    for ((r, w), p) in scope_paths {
+        record_scope_path_in_tx(conn, &r, &w, &p)?;
+    }
     if rec_delta.messages_updated > 0 || !rec_delta.old_scopes.is_empty() {
         had_mutations_or_deletes = true;
     }

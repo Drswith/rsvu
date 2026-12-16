@@ -17,6 +17,7 @@ pub mod ingest_types;
 pub mod nomem;
 pub mod pool;
 pub(crate) mod pool_conn;
+pub mod privacy_store;
 pub mod schema;
 
 pub use budget::{MemoryBudget, MemoryBudgetProfile, SelfCheckReport};
@@ -47,6 +48,12 @@ pub use nomem::{BatchCommitStats, commit_chunks_with_nomem_retry, is_sqlite_nome
 pub use pool::StoragePool;
 pub use pool_conn::{
     CustomTokenizer, open_readonly_query_connection, open_readonly_query_connection_with_tokenizer,
+};
+pub use privacy_store::{
+    ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule, PrivacyMigrationState,
+    apply_legacy_privacy_migration, finalize_privacy_migration_in_tx, load_forgotten_sessions,
+    load_persisted_exclusion_rules, read_privacy_migration_state, record_forgotten_session_in_tx,
+    record_scope_path_in_tx, stage_legacy_privacy_rules_in_tx,
 };
 pub use schema::{
     GlobalMeta, GlobalPolicyVersions, SCHEMA_VERSION, TokenizerKind, bump_repo_shared_version,

@@ -13,8 +13,9 @@ use rsvu_storage::{
 use crate::codex_parser::{build_compact_summary, hash_message_fields, remap_cwd_path};
 use crate::cursor_parser::{decode_workspace_path, normalize_rel_path};
 use crate::opencode_parser::{
-    OpencodeMessageMeta, OpencodeProjectMeta, OpencodeSessionMeta, ParsedOpencodePart,
-    normalize_unix_seconds, opencode_evidence_offset, parse_opencode_message_meta,
+    OPENCODE_HOST, OpencodeMessageMeta, OpencodeProjectMeta, OpencodeSessionMeta,
+    ParsedOpencodePart, normalize_unix_seconds, opencode_evidence_offset,
+    parse_opencode_message_meta,
 };
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
@@ -264,6 +265,12 @@ pub fn stage_opencode_part(
     redactor: &Redactor,
     turn_seq: u32,
 ) -> Result<Option<(StagedMessage, Vec<StagedAction>)>, RsvuError> {
+    if exclusion
+        .evaluate_source_identity(OPENCODE_HOST, Some(parsed.session_id.as_str()))
+        .is_some()
+    {
+        return Ok(None);
+    }
     let raw_dir = parsed
         .workdir_hint
         .as_deref()

@@ -1,11 +1,13 @@
 //! Privacy exclusion tightening and session forgetting with immediate `privacy_policy_version` bump.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId};
-use rsvu_storage::StoragePool;
+use rsvu_storage::{ForgottenSessionRecord, StoragePool, record_forgotten_session_in_tx};
 
+use crate::privacy_purge::delete_session_rows_and_collect_topics;
 use crate::topic_merge::{map_tx_err, reconcile_affected_topics_in_tx};
 
 /// Forgets an entire session, purges all raw & derived FTS/candidate/decision artifacts, reconciles
@@ -115,6 +117,21 @@ pub fn tighten_privacy_forget_session(
             params![host, source_id.as_str(), session_id.as_str()],
         )
         .map_err(map_tx_err)?;
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        record_forgotten_session_in_tx(
+            &tx,
+            &ForgottenSessionRecord {
+                host: host.to_owned(),
+                session_id: session_id.as_str().to_owned(),
+                source_hint: source_id.as_str().to_owned(),
+                origin: "forget_cli".to_owned(),
+                forgotten_at: now_unix,
+            },
+        )?;
 
         bump_privacy_and_scope_versions(&tx, &affected_scopes)?;
         tx.commit().map_err(map_tx_err)?;
@@ -298,162 +315,7 @@ pub fn tighten_privacy_purge_path_prefix(
     })
 }
 
-fn delete_session_rows_and_collect_topics(
-    tx: &rusqlite::Transaction<'_>,
-    host: &str,
-    source_id: &str,
-    session_id: &str,
-    repo_id: &RepoId,
-    worktree_id: &WorktreeId,
-    topics: &mut BTreeSet<Option<String>>,
-) -> Result<usize, RsvuError> {
-    let mut to_delete_msgs: Vec<(i64, String, String)> = Vec::new();
-    {
-        let mut st = tx
-            .prepare(
-                "SELECT id, message_id, redacted_content FROM messages
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-                   AND repo_id = ?4 AND worktree_id = ?5",
-            )
-            .map_err(map_tx_err)?;
-        let rows = st
-            .query_map(
-                params![
-                    host,
-                    source_id,
-                    session_id,
-                    repo_id.as_str(),
-                    worktree_id.as_str()
-                ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(map_tx_err)?;
-        for item in rows {
-            to_delete_msgs.push(item.map_err(map_tx_err)?);
-        }
-    }
-    for (rowid, mid, old_text) in &to_delete_msgs {
-        tx.execute(
-            "INSERT INTO fts_messages(fts_messages, rowid, redacted_content)
-             VALUES ('delete', ?1, ?2)",
-            params![rowid, old_text],
-        )
-        .map_err(map_tx_err)?;
-        tx.execute("DELETE FROM messages WHERE id = ?1", params![rowid])
-            .map_err(map_tx_err)?;
-        tx.execute(
-            "DELETE FROM decision_evidence
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND message_id = ?4",
-            params![host, source_id, session_id, mid],
-        )
-        .map_err(map_tx_err)?;
-    }
-
-    let mut scoped_cand_offsets: Vec<i64> = Vec::new();
-    {
-        let mut st = tx
-            .prepare(
-                "SELECT DISTINCT topic_key, evidence_offset FROM experience_candidates
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-                   AND repo_id = ?4 AND worktree_id = ?5",
-            )
-            .map_err(map_tx_err)?;
-        let rows = st
-            .query_map(
-                params![
-                    host,
-                    source_id,
-                    session_id,
-                    repo_id.as_str(),
-                    worktree_id.as_str()
-                ],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .map_err(map_tx_err)?;
-        for item in rows {
-            let (tk, off) = item.map_err(map_tx_err)?;
-            topics.insert(tk);
-            scoped_cand_offsets.push(off);
-        }
-    }
-    for off in scoped_cand_offsets {
-        tx.execute(
-            "DELETE FROM decision_evidence
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND evidence_offset = ?4",
-            params![host, source_id, session_id, off],
-        )
-        .map_err(map_tx_err)?;
-    }
-
-    tx.execute(
-        "DELETE FROM actions
-         WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-           AND repo_id = ?4 AND worktree_id = ?5",
-        params![
-            host,
-            source_id,
-            session_id,
-            repo_id.as_str(),
-            worktree_id.as_str()
-        ],
-    )
-    .map_err(map_tx_err)?;
-    tx.execute(
-        "DELETE FROM experience_candidates
-         WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-           AND repo_id = ?4 AND worktree_id = ?5",
-        params![
-            host,
-            source_id,
-            session_id,
-            repo_id.as_str(),
-            worktree_id.as_str()
-        ],
-    )
-    .map_err(map_tx_err)?;
-
-    let remaining_scope: Option<(String, String)> = tx
-        .query_row(
-            "SELECT repo_id, worktree_id FROM messages
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-             UNION
-             SELECT repo_id, worktree_id FROM actions
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-             LIMIT 1",
-            params![host, source_id, session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(map_tx_err)?;
-
-    if let Some((rem_repo, rem_wt)) = remaining_scope {
-        tx.execute(
-            "UPDATE sessions
-             SET repo_id = ?4, worktree_id = ?5, subpath = NULL
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-               AND repo_id = ?6 AND worktree_id = ?7",
-            params![
-                host,
-                source_id,
-                session_id,
-                rem_repo,
-                rem_wt,
-                repo_id.as_str(),
-                worktree_id.as_str()
-            ],
-        )
-        .map_err(map_tx_err)?;
-    } else {
-        tx.execute(
-            "DELETE FROM sessions WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
-            params![host, source_id, session_id],
-        )
-        .map_err(map_tx_err)?;
-    }
-    Ok(to_delete_msgs.len())
-}
-
-fn bump_privacy_and_scope_versions(
+pub(crate) fn bump_privacy_and_scope_versions(
     tx: &rusqlite::Transaction<'_>,
     scopes: &BTreeSet<(String, String)>,
 ) -> Result<(), RsvuError> {
