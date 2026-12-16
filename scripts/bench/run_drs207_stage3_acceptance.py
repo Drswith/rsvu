@@ -85,15 +85,16 @@ def verify_all_frozen(repo_root: Path) -> dict[str, str]:
 
 def build_clean_env() -> dict[str, str]:
     env = dict(os.environ)
+    stripped_prefixes = ("DEJA_", "CLAUDE_", "OPENCODE_", "CURSOR_", "CODEX_", "AGENT_")
+    stripped_exact = {
+        "RUSTUP_TOOLCHAIN",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    }
     for k in list(env):
-        if k.startswith("DEJA_") or k in (
-            "RUSTUP_TOOLCHAIN",
-            "CODEX_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_DATA_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_STATE_HOME",
-        ):
+        if k.startswith(stripped_prefixes) or k in stripped_exact:
             env.pop(k, None)
     return env
 
@@ -556,8 +557,25 @@ def run_real_four_host_e2e(rsvu_bin: Path, clean_env: dict[str, str]) -> dict[st
             r_oc = subprocess.run([opencode_bin, "mcp", "list", "--standalone"], env=e_oc, cwd=env_paths["repo_b_main"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0, check=False)
             r_oc_cfg = subprocess.run([opencode_bin, "debug", "config", "--standalone"], env=e_oc, cwd=env_paths["repo_b_main"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0, check=False)
             oc_cli_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            if r_oc.returncode != 0 or r_oc_cfg.returncode != 0 or '"rsvu"' not in r_oc_cfg.stdout or not (env_paths["repo_b_main"] / "opencode.json").is_file():
-                raise RuntimeError(f"opencode mcp/config check failed: rc={r_oc.returncode}/{r_oc_cfg.returncode} out={r_oc.stdout} cfg={r_oc_cfg.stdout} err={r_oc.stderr}")
+            has_oc_rsvu = False
+            if r_oc_cfg.returncode == 0 and r_oc_cfg.stdout.strip():
+                try:
+                    parsed_cfg = json.loads(r_oc_cfg.stdout)
+                    docs = parsed_cfg if isinstance(parsed_cfg, list) else [parsed_cfg]
+                    has_oc_rsvu = any(
+                        isinstance(d, dict)
+                        and isinstance(d.get("info"), dict)
+                        and isinstance(d["info"].get("mcp"), dict)
+                        and isinstance(d["info"]["mcp"].get("servers"), dict)
+                        and "rsvu" in d["info"]["mcp"]["servers"]
+                        for d in docs
+                    )
+                except json.JSONDecodeError:
+                    has_oc_rsvu = False
+            if r_oc.returncode != 0 or r_oc_cfg.returncode != 0 or not has_oc_rsvu or not (env_paths["repo_b_main"] / "opencode.json").is_file():
+                raise RuntimeError(
+                    f"opencode mcp/config check failed: list_rc={r_oc.returncode} cfg_rc={r_oc_cfg.returncode} has_rsvu={has_oc_rsvu}"
+                )
             p_oc = open_mcp(rsvu_bin, sock_path, "opencode", env_paths["repo_b_main"], "e2e-oc")
             s_oc = mcp_call(p_oc, 3, "rsvu_search", {"query": "repo_b_only_rule_99", "limit": 5})
             assert len(s_oc["result"]["structuredContent"]["hits"]) == 1
@@ -630,33 +648,42 @@ def run_profile_calibration(rsvu_bin: Path, clean_env: dict[str, str], profile: 
             search_ms: list[dict[str, float]] = []
             hook_ms: list[dict[str, float]] = []
 
-            def writer_worker() -> None:
+            def record_ingest_result(res: subprocess.CompletedProcess[str], elapsed_ms: float) -> None:
                 nonlocal nomem_errors, busy_errors
+                ingest_ms.append({"wall_ms": round(elapsed_ms, 3)})
+                if res.returncode != 0:
+                    if "SQLITE_NOMEM" in res.stderr or "SQLite out of memory" in res.stderr:
+                        nomem_errors += 1
+                    else:
+                        busy_errors += 1
+                else:
+                    try:
+                        rep_doc = json.loads(res.stdout)
+                        if not isinstance(rep_doc, dict) or int(rep_doc.get("messages_upserted", 0)) < 1:
+                            busy_errors += 1
+                    except json.JSONDecodeError:
+                        busy_errors += 1
+
+            def writer_worker() -> None:
                 for step in range(1, 26):
                     with watch_jsonl.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps({"timestamp": f"2026-04-02T11:{step // 60:02d}:{step % 60:02d}Z", "type": "response_item", "payload": {"type": "message", "id": f"w-{step}", "role": "user", "content": [{"type": "input_text", "text": f"canonical rule `cal_codex_{step}` prefer short SQLite transactions"}]}}) + "\n")
                     with env_paths["claude_jsonl"].open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps({"type": "user", "sessionId": "cl-s1", "uuid": f"cl-{step}", "cwd": str(env_paths["repo_b_main"]), "timestamp": f"2026-04-02T11:10:{step:02d}Z", "message": {"role": "user", "content": f"claude concurrent batch {step}"}}) + "\n")
                     t0 = time.perf_counter()
-                    r1 = subprocess.run([str(rsvu_bin), "ingest-claude", "--db", str(env_paths["db_path"]), "--jsonl", str(env_paths["claude_jsonl"]), "--cwd", str(env_paths["repo_b_main"]), "--source-id", "src-claude"], env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-                    ingest_ms.append({"wall_ms": round((time.perf_counter() - t0) * 1000.0, 3)})
-                    if r1.returncode != 0:
-                        if "SQLITE_NOMEM" in r1.stderr:
-                            nomem_errors += 1
-                        else:
-                            busy_errors += 1
+                    r1 = subprocess.run([str(rsvu_bin), "ingest-claude", "--db", str(env_paths["db_path"]), "--jsonl", str(env_paths["claude_jsonl"]), "--cwd", str(env_paths["repo_b_main"]), "--source-id", "src-claude", "--memory-profile", profile], env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+                    record_ingest_result(r1, (time.perf_counter() - t0) * 1000.0)
+
                     c_conn = sqlite3.connect(env_paths["cursor_db"], timeout=5.0)
                     c_conn.execute("INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)", (f"bubbleId:cur-feat:live{step}", json.dumps({"bubbleId": f"live{step}", "type": 1, "text": f"cursor concurrent {step}", "createdAt": 1775300200 + step})))
                     c_conn.commit()
                     if step % 10 == 0:
                         c_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
                     c_conn.close()
-                    r2 = subprocess.run([str(rsvu_bin), "ingest-cursor", "--db", str(env_paths["db_path"]), "--cursor-db", str(env_paths["cursor_db"]), "--source-id", "src-cursor"], env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-                    if r2.returncode != 0:
-                        if "SQLITE_NOMEM" in r2.stderr:
-                            nomem_errors += 1
-                        else:
-                            busy_errors += 1
+                    t1 = time.perf_counter()
+                    r2 = subprocess.run([str(rsvu_bin), "ingest-cursor", "--db", str(env_paths["db_path"]), "--cursor-db", str(env_paths["cursor_db"]), "--source-id", "src-cursor", "--memory-profile", profile], env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+                    record_ingest_result(r2, (time.perf_counter() - t1) * 1000.0)
+
                     o_conn = sqlite3.connect(env_paths["opencode_db"], timeout=5.0)
                     o_conn.execute("INSERT OR REPLACE INTO message (id, session_id, time_created, data) VALUES (?, 'oc-s1', ?, ?)", (f"om-live-{step}", 1775300300 + step, json.dumps({"role": "user", "path": {"cwd": str(env_paths["repo_a_main"])}})))
                     o_conn.execute("INSERT OR REPLACE INTO part (id, message_id, session_id, time_created, data) VALUES (?, ?, 'oc-s1', ?, ?)", (f"op-live-{step}", f"om-live-{step}", 1775300300 + step, json.dumps({"type": "text", "text": f"opencode concurrent {step}"})))
@@ -664,12 +691,9 @@ def run_profile_calibration(rsvu_bin: Path, clean_env: dict[str, str], profile: 
                     if step % 10 == 0:
                         o_conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
                     o_conn.close()
-                    r3 = subprocess.run([str(rsvu_bin), "ingest-opencode", "--db", str(env_paths["db_path"]), "--opencode-db", str(env_paths["opencode_db"]), "--source-id", "src-opencode"], env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-                    if r3.returncode != 0:
-                        if "SQLITE_NOMEM" in r3.stderr:
-                            nomem_errors += 1
-                        else:
-                            busy_errors += 1
+                    t2 = time.perf_counter()
+                    r3 = subprocess.run([str(rsvu_bin), "ingest-opencode", "--db", str(env_paths["db_path"]), "--opencode-db", str(env_paths["opencode_db"]), "--source-id", "src-opencode", "--memory-profile", profile], env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+                    record_ingest_result(r3, (time.perf_counter() - t2) * 1000.0)
 
             def reader_mcp_worker(idx_proc: int) -> None:
                 proc = mcp_procs[idx_proc]
@@ -678,6 +702,7 @@ def run_profile_calibration(rsvu_bin: Path, clean_env: dict[str, str], profile: 
                     resp = mcp_call(proc, 100 + q_i, "rsvu_search", {"query": "cache_token_stage3", "limit": 5})
                     search_ms.append({"wall_ms": round((time.perf_counter() - t0) * 1000.0, 3)})
                     assert resp["result"]["isError"] is False
+                    assert len(resp["result"]["structuredContent"]["hits"]) >= 1
 
             def reader_hook_worker() -> None:
                 for q_i in range(1, 26):
@@ -687,7 +712,7 @@ def run_profile_calibration(rsvu_bin: Path, clean_env: dict[str, str], profile: 
                         env=clean_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
                     )
                     hook_ms.append({"wall_ms": round((time.perf_counter() - t0) * 1000.0, 3)})
-                    assert hk.returncode == 0
+                    assert hk.returncode == 0 and "cache_token_stage3" in hk.stdout
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 f_w = ex.submit(writer_worker)
@@ -811,21 +836,35 @@ def run_equivalent_benchmark_and_17way_slo(
 
         # Alternating CLI benchmark (S1_search, S2_hook_cold, S4_incr_append) before starting resident daemon
         r_s1, d_s1, r_s2c, d_s2c, r_s2w, d_s2w, r_s4, d_s4 = [], [], [], [], [], [], [], []
+        audit_cold = tmp / "audit_s2_cold.json"
+        audit_warm = tmp / "audit_s2_warm.json"
         for i in range(runs + 1):
-            rc_r, _, _, m_r = run_timed([str(rsvu_bin), "search", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s1-{i}", "--query", "订单资格 qualification.rs"], env=clean_env)
+            rc_r, out_r, _, m_r = run_timed([str(rsvu_bin), "search", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s1-{i}", "--query", "订单资格 qualification.rs"], env=clean_env)
             rc_d, _, _, m_d = run_timed([deja_bin, "--json", "订单资格 qualification.rs"], env=deja_env, cwd=order_cwd)
             if rc_r != 0 or rc_d != 0:
                 raise RuntimeError(f"S1 failed rc_r={rc_r} rc_d={rc_d}")
+            s1_doc = json.loads(out_r)
+            if not s1_doc.get("hits"):
+                raise RuntimeError(f"S1 returned empty hits on run {i}")
             if i > 0:
                 r_s1.append(m_r)
                 d_s1.append(m_d)
 
             clear_deja_ephemeral()
+            audit_cold.unlink(missing_ok=True)
             hk_json = json.dumps({"prompt": "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "session_id": f"s2c-{i}", "cwd": str(order_cwd), "harness": "codex"}, ensure_ascii=False)
-            rc_r, _, _, m_r = run_timed([str(rsvu_bin), "hook-prompt", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2c-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值"], env=clean_env)
+            rc_r, out_r, _, m_r = run_timed([str(rsvu_bin), "hook-prompt", "--db", str(rsvu_db), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2c-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "--audit-json", str(audit_cold)], env=clean_env)
             rc_d, _, _, m_d = run_timed([deja_bin, "hook-prompt"], env=deja_env, cwd=order_cwd, stdin_text=hk_json)
             if rc_r != 0 or rc_d != 0:
                 raise RuntimeError(f"S2 cold failed rc_r={rc_r} rc_d={rc_d}")
+            cold_audit_doc = json.loads(audit_cold.read_text(encoding="utf-8"))
+            if (
+                cold_audit_doc.get("degraded_reason") is not None
+                or int(cold_audit_doc.get("items_returned", 0)) < 1
+                or "32 MiB" not in out_r
+                or "当前生效上限为 16 MiB" in out_r
+            ):
+                raise RuntimeError(f"S2 cold failed non-degraded oracle check on run {i}: audit={cold_audit_doc}")
             if i > 0:
                 r_s2c.append(m_r)
                 d_s2c.append(m_d)
@@ -833,12 +872,15 @@ def run_equivalent_benchmark_and_17way_slo(
             turn_line = json.dumps({"timestamp": f"2026-12-11T03:{i // 60:02d}:{i % 60:02d}Z", "type": "response_item", "payload": {"type": "message", "id": f"b-{i}", "role": "user", "content": [{"type": "input_text", "text": f"Stage3 等价压测轮次 {i}：继续保持模块化拆分"}]}}, ensure_ascii=False)
             with rsvu_long.open("a", encoding="utf-8") as fh:
                 fh.write(turn_line + "\n")
-            rc_r, _, _, m_r = run_timed([str(rsvu_bin), "ingest-codex", "--db", str(rsvu_db), "--file", str(rsvu_long), "--cwd", str(order_cwd), "--source-id", "sess_a_long.jsonl", "--path-remap", f"/workspace={ws_root}", "--mode", "online"], env=clean_env)
+            rc_r, out_r, _, m_r = run_timed([str(rsvu_bin), "ingest-codex", "--db", str(rsvu_db), "--file", str(rsvu_long), "--cwd", str(order_cwd), "--source-id", "sess_a_long.jsonl", "--path-remap", f"/workspace={ws_root}", "--mode", "online"], env=clean_env)
             with deja_long.open("a", encoding="utf-8") as fh:
                 fh.write(turn_line + "\n")
             rc_d, _, _, m_d = run_timed([deja_bin, "index", "--quiet"], env=deja_env)
             if rc_r != 0 or rc_d != 0:
                 raise RuntimeError(f"S4 failed rc_r={rc_r} rc_d={rc_d}")
+            s4_doc = json.loads(out_r)
+            if int(s4_doc.get("messages_upserted", 0)) < 1:
+                raise RuntimeError(f"S4 failed to upsert appended turn on run {i}: {s4_doc}")
             if i > 0:
                 r_s4.append(m_r)
                 d_s4.append(m_d)
@@ -853,10 +895,19 @@ def run_equivalent_benchmark_and_17way_slo(
                 s5_procs.append(open_mcp(rsvu_bin, sock_path, host, cwd, f"s5-{idx}"))
 
             for i in range(runs + 1):
-                rc_r, _, _, m_r = run_timed([str(rsvu_bin), "hook-prompt", "--socket", str(sock_path), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2w-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值"], env=clean_env)
+                audit_warm.unlink(missing_ok=True)
+                rc_r, out_r, _, m_r = run_timed([str(rsvu_bin), "hook-prompt", "--socket", str(sock_path), "--cwd", str(order_cwd), "--host", "codex", "--session", f"s2w-{i}", "--prompt", "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "--audit-json", str(audit_warm)], env=clean_env)
                 rc_d, _, _, m_d = run_timed([deja_bin, "hook-prompt"], env=deja_env, cwd=order_cwd, stdin_text=json.dumps({"prompt": "检查 cfg:sqlite_hard_heap_limit 最终定版数值", "session_id": "s2w-warm", "cwd": str(order_cwd), "harness": "codex"}, ensure_ascii=False))
                 if rc_r != 0 or rc_d != 0:
                     raise RuntimeError(f"S2 warm failed rc_r={rc_r} rc_d={rc_d}")
+                warm_audit_doc = json.loads(audit_warm.read_text(encoding="utf-8"))
+                if (
+                    warm_audit_doc.get("degraded_reason") is not None
+                    or int(warm_audit_doc.get("items_returned", 0)) < 1
+                    or "32 MiB" not in out_r
+                    or "当前生效上限为 16 MiB" in out_r
+                ):
+                    raise RuntimeError(f"S2 warm failed non-degraded oracle check on run {i}: audit={warm_audit_doc}")
                 if i > 0:
                     r_s2w.append(m_r)
                     d_s2w.append(m_d)
@@ -929,12 +980,18 @@ def run_drs194_and_stage3_regression(repo_root: Path, clean_env: dict[str, str])
 def decide_profile(baseline: dict[str, Any], expanded: dict[str, Any]) -> tuple[str, str]:
     base_ok = baseline["nomem_errors"] == 0 and baseline["busy_or_other_errors"] == 0 and baseline["forwarder_single_max_mib"] <= 2.0 and baseline["combined_17way_mib"] < 100.0
     exp_ok = expanded["nomem_errors"] == 0 and expanded["busy_or_other_errors"] == 0 and expanded["forwarder_single_max_mib"] <= 2.0 and expanded["combined_17way_mib"] < 100.0
+    if not base_ok and not exp_ok:
+        raise RuntimeError(
+            f"Neither baseline nor expanded profile passed concurrent calibration: "
+            f"baseline=(nomem={baseline['nomem_errors']}, busy={baseline['busy_or_other_errors']}, comb={baseline['combined_17way_mib']}) "
+            f"expanded=(nomem={expanded['nomem_errors']}, busy={expanded['busy_or_other_errors']}, comb={expanded['combined_17way_mib']})"
+        )
     if base_ok and not exp_ok:
-        return "baseline", "baseline 全部过关且扩展档未达稳态预算，锁定 baseline"
+        return "baseline", "baseline 零 SQLITE_NOMEM/竞争且满足预算，expanded 未达稳态/无错约束，锁定 baseline"
     if exp_ok and not base_ok:
         return "expanded", "expanded 消除了并发 SQLITE_NOMEM/竞争问题且总内存仍在 <100 MiB 预算内，锁定 expanded"
-    if expanded["concurrent_ingest"]["wall_ms_p95"] + 1.0 < baseline["concurrent_ingest"]["wall_ms_p95"] or expanded["nomem_errors"] < baseline["nomem_errors"]:
-        return "expanded", f"expanded（28 MiB 页缓存 / 44 MiB 硬上限，总占比 {expanded['cache_to_hard_limit_ratio']*100:.1f}%）在四源并发下提供更大安全余量且 17 路联合仅 {expanded['combined_17way_mib']} MiB (< 100 MiB)"
+    if expanded["concurrent_ingest"]["wall_ms_p95"] + 1.0 < baseline["concurrent_ingest"]["wall_ms_p95"]:
+        return "expanded", f"expanded（28 MiB 页缓存 / 44 MiB 硬上限，总占比 {expanded['cache_to_hard_limit_ratio']*100:.1f}%）在四源并发下入库 P95 更低且 17 路联合仅 {expanded['combined_17way_mib']} MiB (< 100 MiB)"
     return "baseline", f"两档均零 SQLITE_NOMEM/竞争且延迟持平，baseline（16 MiB 页缓存 / 32 MiB 硬上限，占比 50.0%，17 路联合 {baseline['combined_17way_mib']} MiB）内存更低、安全余量更充裕，保留 expanded 供大库显式切换"
 
 
@@ -1033,11 +1090,17 @@ def main() -> int:
 
     alt = eq_bench["alternating_1x"]
     s5 = eq_bench["s5_17way_idle"]
+    selected_cal = cal_baseline if selected_profile == "baseline" else cal_expanded
     gates = {
         "four_real_hosts_e2e_and_zero_residuals": real_hosts["all_hosts_passed"],
         "nomem_guard_readback_both_profiles": cal_baseline["real_nomem_guard_verified"] and cal_expanded["real_nomem_guard_verified"],
         "page_cache_le_70pct_hard_limit": cal_baseline["cache_to_hard_limit_ratio"] <= 0.70 and cal_expanded["cache_to_hard_limit_ratio"] <= 0.70,
-        "calibration_zero_unhandled_nomem": cal_baseline["nomem_errors"] == 0 or cal_expanded["nomem_errors"] == 0,
+        "calibration_selected_profile_zero_errors": (
+            selected_cal["nomem_errors"] == 0
+            and selected_cal["busy_or_other_errors"] == 0
+            and selected_cal["forwarder_single_max_mib"] <= 2.0
+            and selected_cal["combined_17way_mib"] < 100.0
+        ),
         "S1_search_p95_lt_80ms": alt["S1_search"]["rsvu"]["wall_ms_p95"] < 80.0,
         "S1_search_mem_lt_50mib": alt["S1_search"]["rsvu"]["peak_footprint_mib_max"] < 50.0,
         "S2_hook_cold_p95_lt_150ms": alt["S2_hook_cold"]["rsvu"]["wall_ms_p95"] < 150.0,

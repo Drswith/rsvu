@@ -15,8 +15,8 @@ use rsvu_storage::open_readonly_query_connection;
 
 use crate::ipc_cmds::{connect_and_hello, map_ipc_error_to_rsvu};
 use crate::query_cmds::{
-    has_flag, open_default_pool, parse_path_flag, parse_str_flag, parse_usize_flag,
-    write_json_stdout,
+    has_flag, open_pool_with_budget, parse_memory_profile_flag, parse_path_flag, parse_str_flag,
+    parse_usize_flag, write_json_stdout,
 };
 
 pub(crate) fn run_ingest_cursor(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
@@ -86,7 +86,8 @@ pub(crate) fn run_ingest_cursor(db_path: &Path, flags: &[OsString]) -> Result<()
         })?;
     }
 
-    let pool = open_default_pool(db_path)?;
+    let profile = parse_memory_profile_flag(flags)?;
+    let pool = open_pool_with_budget(db_path, profile.budget())?;
     let exclusion = ExclusionPolicy::with_standard_defaults();
     let redactor = Redactor::new_default()?;
     let now_unix = i64::try_from(

@@ -36,9 +36,9 @@ impl MemoryBudgetProfile {
         match raw {
             "baseline" => Ok(Self::Baseline),
             "expanded" => Ok(Self::Expanded),
-            other => Err(RsvuError::InvalidDomainValue {
+            _ => Err(RsvuError::InvalidDomainValue {
                 field: "--memory-profile",
-                reason: format!("unknown memory profile '{other}', expected baseline|expanded"),
+                reason: "invalid memory profile, expected baseline|expanded".to_owned(),
             }),
         }
     }

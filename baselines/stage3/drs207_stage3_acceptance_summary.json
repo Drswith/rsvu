@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-16T01:36:30Z",
+  "generated_at": "2026-12-16T01:53:58Z",
   "machine": {
     "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
     "arch": "arm64"
@@ -24,7 +24,7 @@
     "hosts": {
       "codex": {
         "cli_version": "codex-cli 0.177.4",
-        "cli_mcp_check_ms": 187.864,
+        "cli_mcp_check_ms": 189.334,
         "cli_verified": true,
         "mcp_tools": 4,
         "cancelled_midflight_ok": true,
@@ -33,7 +33,7 @@
       },
       "cursor": {
         "cli_version": "2026.12.10-bbb5732",
-        "cli_mcp_check_ms": 8881.224,
+        "cli_mcp_check_ms": 6800.117,
         "cli_spawned_4_tools": true,
         "worktree_isolation_ok": true,
         "hook_ok": true,
@@ -41,7 +41,7 @@
       },
       "claude_code": {
         "cli_version": "2.1.347 (Claude Code)",
-        "cli_mcp_check_ms": 694.185,
+        "cli_mcp_check_ms": 695.848,
         "cli_connected": true,
         "repo_isolation_ok": true,
         "hook_ok": true,
@@ -49,7 +49,7 @@
       },
       "opencode": {
         "cli_version": "opencode v2.5.1",
-        "cli_mcp_check_ms": 650.115,
+        "cli_mcp_check_ms": 702.662,
         "cli_config_verified": true,
         "repo_b_search_ok": true,
         "hook_ok": true,
@@ -71,43 +71,43 @@
       "cache_to_hard_limit_ratio": 0.5,
       "real_nomem_guard_verified": true,
       "concurrent_ingest": {
-        "runs": 25,
-        "wall_ms_p50": 11.328,
-        "wall_ms_p95": 12.33,
-        "wall_ms_max": 15.537,
+        "runs": 75,
+        "wall_ms_p50": 12.411,
+        "wall_ms_p95": 17.893,
+        "wall_ms_max": 22.901,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_mcp_search": {
         "runs": 50,
-        "wall_ms_p50": 0.635,
-        "wall_ms_p95": 1.898,
-        "wall_ms_max": 2.494,
+        "wall_ms_p50": 0.555,
+        "wall_ms_p95": 1.822,
+        "wall_ms_max": 2.231,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_hook_prompt": {
         "runs": 25,
-        "wall_ms_p50": 7.379,
-        "wall_ms_p95": 9.003,
-        "wall_ms_max": 10.151,
+        "wall_ms_p50": 7.109,
+        "wall_ms_p95": 7.963,
+        "wall_ms_max": 8.257,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "nomem_errors": 0,
       "busy_or_other_errors": 0,
-      "daemon_footprint_mib": 6.766,
+      "daemon_footprint_mib": 6.829,
       "forwarder_single_max_mib": 1.875,
-      "combined_17way_mib": 37.491,
+      "combined_17way_mib": 37.507,
       "daemon_metrics": {
         "kind": "pong",
-        "server_pid": 35562,
+        "server_pid": 85964,
         "events_received": 75,
-        "batches_flushed": 7,
-        "writes_completed": 8
+        "batches_flushed": 5,
+        "writes_completed": 6
       }
     },
     "expanded": {
@@ -121,67 +121,67 @@
       "cache_to_hard_limit_ratio": 0.6364,
       "real_nomem_guard_verified": true,
       "concurrent_ingest": {
-        "runs": 25,
-        "wall_ms_p50": 11.664,
-        "wall_ms_p95": 13.002,
-        "wall_ms_max": 13.133,
+        "runs": 75,
+        "wall_ms_p50": 13.174,
+        "wall_ms_p95": 19.546,
+        "wall_ms_max": 20.705,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_mcp_search": {
         "runs": 50,
-        "wall_ms_p50": 0.554,
-        "wall_ms_p95": 1.767,
-        "wall_ms_max": 2.143,
+        "wall_ms_p50": 0.565,
+        "wall_ms_p95": 1.818,
+        "wall_ms_max": 2.056,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "concurrent_hook_prompt": {
         "runs": 25,
-        "wall_ms_p50": 7.426,
-        "wall_ms_p95": 8.695,
-        "wall_ms_max": 12.026,
+        "wall_ms_p50": 7.312,
+        "wall_ms_p95": 8.407,
+        "wall_ms_max": 10.988,
         "peak_footprint_mib_max": 0.0,
         "cpu_user_ms_p50": 0.0,
         "cpu_sys_ms_p50": 0.0
       },
       "nomem_errors": 0,
       "busy_or_other_errors": 0,
-      "daemon_footprint_mib": 7.235,
-      "forwarder_single_max_mib": 1.907,
-      "combined_17way_mib": 37.991,
+      "daemon_footprint_mib": 7.0,
+      "forwarder_single_max_mib": 1.891,
+      "combined_17way_mib": 37.741,
       "daemon_metrics": {
         "kind": "pong",
-        "server_pid": 35707,
+        "server_pid": 86121,
         "events_received": 75,
-        "batches_flushed": 7,
-        "writes_completed": 8
+        "batches_flushed": 8,
+        "writes_completed": 9
       }
     },
     "selected_profile": "baseline",
-    "selection_reason": "两档均零 SQLITE_NOMEM/竞争且延迟持平，baseline（16 MiB 页缓存 / 32 MiB 硬上限，占比 50.0%，17 路联合 37.491 MiB）内存更低、安全余量更充裕，保留 expanded 供大库显式切换"
+    "selection_reason": "两档均零 SQLITE_NOMEM/竞争且延迟持平，baseline（16 MiB 页缓存 / 32 MiB 硬上限，占比 50.0%，17 路联合 37.507 MiB）内存更低、安全余量更充裕，保留 expanded 供大库显式切换"
   },
   "equivalent_benchmark": {
     "alternating_1x": {
       "S1_search": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 11.197,
-          "wall_ms_p95": 13.264,
-          "wall_ms_max": 24.945,
-          "peak_footprint_mib_max": 3.235,
+          "wall_ms_p50": 12.534,
+          "wall_ms_p95": 14.317,
+          "wall_ms_max": 15.942,
+          "peak_footprint_mib_max": 3.157,
           "cpu_user_ms_p50": 0.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 28.484,
-          "wall_ms_p95": 29.837,
-          "wall_ms_max": 30.679,
-          "peak_footprint_mib_max": 17.36,
+          "wall_ms_p50": 29.819,
+          "wall_ms_p95": 31.169,
+          "wall_ms_max": 31.203,
+          "peak_footprint_mib_max": 17.313,
           "cpu_user_ms_p50": 20.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
@@ -190,20 +190,20 @@
       "S2_hook_cold": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 10.509,
-          "wall_ms_p95": 11.885,
-          "wall_ms_max": 12.065,
-          "peak_footprint_mib_max": 2.813,
+          "wall_ms_p50": 11.491,
+          "wall_ms_p95": 14.611,
+          "wall_ms_max": 15.467,
+          "peak_footprint_mib_max": 2.797,
           "cpu_user_ms_p50": 0.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 52.182,
-          "wall_ms_p95": 54.676,
-          "wall_ms_max": 56.759,
-          "peak_footprint_mib_max": 20.079,
+          "wall_ms_p50": 54.216,
+          "wall_ms_p95": 57.788,
+          "wall_ms_max": 62.46,
+          "peak_footprint_mib_max": 20.313,
           "cpu_user_ms_p50": 30.0,
           "cpu_sys_ms_p50": 20.0,
           "block_output_ops_p50": 0.0
@@ -212,43 +212,43 @@
       "S2_hook_warm": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 8.982,
-          "wall_ms_p95": 10.594,
-          "wall_ms_max": 11.203,
-          "peak_footprint_mib_max": 1.907,
+          "wall_ms_p50": 10.279,
+          "wall_ms_p95": 11.195,
+          "wall_ms_max": 11.258,
+          "peak_footprint_mib_max": 1.891,
           "cpu_user_ms_p50": 0.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 51.146,
-          "wall_ms_p95": 55.292,
-          "wall_ms_max": 55.872,
-          "peak_footprint_mib_max": 19.548,
+          "wall_ms_p50": 54.696,
+          "wall_ms_p95": 58.662,
+          "wall_ms_max": 61.994,
+          "peak_footprint_mib_max": 19.657,
           "cpu_user_ms_p50": 30.0,
-          "cpu_sys_ms_p50": 10.0,
+          "cpu_sys_ms_p50": 20.0,
           "block_output_ops_p50": 0.0
         }
       },
       "S4_incr_append": {
         "rsvu": {
           "runs": 20,
-          "wall_ms_p50": 41.583,
-          "wall_ms_p95": 44.008,
-          "wall_ms_max": 44.224,
-          "peak_footprint_mib_max": 20.766,
+          "wall_ms_p50": 42.863,
+          "wall_ms_p95": 44.698,
+          "wall_ms_max": 44.716,
+          "peak_footprint_mib_max": 20.922,
           "cpu_user_ms_p50": 30.0,
           "cpu_sys_ms_p50": 0.0,
           "block_output_ops_p50": 0.0
         },
         "deja_v0_25_5": {
           "runs": 20,
-          "wall_ms_p50": 235.903,
-          "wall_ms_p95": 258.369,
-          "wall_ms_max": 264.452,
-          "peak_footprint_mib_max": 71.219,
-          "cpu_user_ms_p50": 230.0,
+          "wall_ms_p50": 243.306,
+          "wall_ms_p95": 254.534,
+          "wall_ms_max": 256.682,
+          "peak_footprint_mib_max": 70.063,
+          "cpu_user_ms_p50": 240.0,
           "cpu_sys_ms_p50": 40.0,
           "block_output_ops_p50": 0.0
         }
@@ -260,25 +260,25 @@
       "profile": "baseline",
       "steady_window_sec": 60,
       "idle_ticks": 12,
-      "daemon_mib_max": 6.063,
+      "daemon_mib_max": 5.891,
       "forwarder_single_mib_max": 1.829,
-      "forwarder_single_bytes_max": 1917336,
-      "combined_footprint_mib_max": 36.679,
-      "combined_footprint_bytes_max": 38460664,
+      "forwarder_single_bytes_max": 1917360,
+      "combined_footprint_mib_max": 36.554,
+      "combined_footprint_bytes_max": 38329592,
       "idle_cpu_pct_mean": 0.0
     }
   },
   "regression": {
     "stage1_acceptance_oracle_passed": true,
     "stage3_multihost_e2e_passed": true,
-    "oracle_summary_line": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.89s",
-    "stage3_summary_line": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s"
+    "oracle_summary_line": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.04s",
+    "stage3_summary_line": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s"
   },
   "gates": {
     "four_real_hosts_e2e_and_zero_residuals": true,
     "nomem_guard_readback_both_profiles": true,
     "page_cache_le_70pct_hard_limit": true,
-    "calibration_zero_unhandled_nomem": true,
+    "calibration_selected_profile_zero_errors": true,
     "S1_search_p95_lt_80ms": true,
     "S1_search_mem_lt_50mib": true,
     "S2_hook_cold_p95_lt_150ms": true,

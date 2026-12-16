@@ -224,15 +224,12 @@ impl McpClient {
     }
 
     fn recv_id(&self, id: u64) -> Result<Value, Box<dyn std::error::Error>> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let v = self
-                .rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-            if v.get("id").and_then(Value::as_u64) == Some(id) {
-                return Ok(v);
-            }
+        let v = self.rx.recv_timeout(Duration::from_secs(10))?;
+        let got = v.get("id").and_then(Value::as_u64);
+        if got != Some(id) {
+            return Err(format!("expected JSON-RPC id={id}, got {v}").into());
         }
+        Ok(v)
     }
 
     fn call_tool(
@@ -243,6 +240,20 @@ impl McpClient {
     ) -> Result<Value, Box<dyn std::error::Error>> {
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}))?;
         self.recv_id(id)
+    }
+
+    fn assert_search_hits(
+        &mut self,
+        id: u64,
+        query: &str,
+        expected: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let res = self.call_tool(id, "rsvu_search", json!({"query": query, "limit": 5}))?;
+        let got = res["result"]["structuredContent"]["hits"]
+            .as_array()
+            .map(Vec::len);
+        assert_eq!(got, Some(expected), "query={query}");
+        Ok(())
     }
 
     fn close_and_reap(mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -381,28 +392,10 @@ fn four_hosts_mcp_hooks_cancel_and_clean_reap_end_to_end() -> Result<(), Box<dyn
         )?;
         assert_eq!(ev_res["result"]["isError"], json!(false));
 
-        let s_cur = cursor.call_tool(
-            3,
-            "rsvu_search",
-            json!({"query":"cursorfeatnote8811","limit":5}),
-        )?;
-        assert_eq!(
-            s_cur["result"]["structuredContent"]["hits"]
-                .as_array()
-                .map(Vec::len),
-            Some(1)
-        );
-        let s_oc = opencode.call_tool(
-            3,
-            "rsvu_search",
-            json!({"query":"repobonlyrule99","limit":5}),
-        )?;
-        assert_eq!(
-            s_oc["result"]["structuredContent"]["hits"]
-                .as_array()
-                .map(Vec::len),
-            Some(1)
-        );
+        cursor.assert_search_hits(3, "cursorfeatnote8811", 1)?;
+        claude.assert_search_hits(5, "cursorfeatnote8811", 0)?;
+        opencode.assert_search_hits(3, "repobonlyrule99", 1)?;
+        opencode.assert_search_hits(4, "cache_token_stage3", 0)?;
 
         codex.send(&json!({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"rsvu_search","arguments":{"query":"__rsvu_test_slow_query__"}}}))?;
         std::thread::sleep(Duration::from_millis(60));
