@@ -6,13 +6,20 @@ mod claude_opencode_cmds;
 mod commands;
 mod cursor_cmds;
 mod cursor_hook;
+mod cutover_backup;
+mod cutover_cmds;
+mod cutover_hooks;
+mod cutover_toml;
+mod cutover_transform;
 mod daemon_cmd;
 mod hook_shared;
+mod ingest_dir_cmd;
 mod ipc_cmds;
 mod legacy_cmds;
 mod mcp_cmd;
 mod nomem_probe;
 mod opencode_hook;
+mod path_guard;
 mod query_cmds;
 
 use std::env;
@@ -25,7 +32,7 @@ fn main() -> ExitCode {
     let Some(first) = args.first() else {
         let _ = writeln!(
             io::stderr(),
-            "usage: rsvu <init-db|self-check|bench-fts|check-isolation|inventory-legacy|migrate-legacy-policy|import-legacy-assets|ingest-codex|ingest-cursor|ingest-claude|ingest-opencode|query-project|search|read-evidence|forget-session|hook-prompt|hook-cursor|hook-claude|hook-opencode|daemon|mcp-stdio> [options]"
+            "usage: rsvu <init-db|self-check|bench-fts|check-isolation|inventory-legacy|migrate-legacy-policy|import-legacy-assets|cutover|ingest-codex|ingest-codex-dir|ingest-cursor|ingest-claude|ingest-opencode|query-project|search|read-evidence|forget-session|hook-prompt|hook-codex|hook-cursor|hook-claude|hook-opencode|daemon|mcp-stdio> [options]"
         );
         return ExitCode::from(2);
     };
@@ -49,6 +56,10 @@ fn main() -> ExitCode {
 
     if subcmd == "hook-claude" {
         return claude_hook::run_hook_claude(&args[1..]);
+    }
+
+    if subcmd == "hook-codex" {
+        return claude_hook::run_hook_codex(&args[1..]);
     }
 
     if subcmd == "hook-opencode" {

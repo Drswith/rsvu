@@ -5,7 +5,7 @@ use std::io;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{RsvuError, SessionId};
 use rsvu_ipc::mcp::{
@@ -51,6 +51,7 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
                     &parsed.client_version,
                     parsed.min_protocol,
                     parsed.max_protocol,
+                    parsed.require_migrated_policy,
                 ))
             } else {
                 None
@@ -68,6 +69,7 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
                     &parsed.client_version,
                     parsed.min_protocol,
                     parsed.max_protocol,
+                    parsed.require_migrated_policy,
                 )
             });
             (sock, spawn)
@@ -158,9 +160,10 @@ fn build_spawn_config(
     client_version: &str,
     min_protocol: u32,
     max_protocol: u32,
+    require_migrated_policy: bool,
 ) -> SpawnUpgradeConfig {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rsvu"));
-    let daemon_args = vec![
+    let mut daemon_args = vec![
         "daemon".to_owned(),
         "--runtime-dir".to_owned(),
         paths.runtime_dir.to_string_lossy().into_owned(),
@@ -171,6 +174,9 @@ fn build_spawn_config(
         "--protocol-range".to_owned(),
         format!("{min_protocol}:{max_protocol}"),
     ];
+    if require_migrated_policy {
+        daemon_args.push("--require-migrated-policy".to_owned());
+    }
     SpawnUpgradeConfig {
         runtime_paths: paths,
         daemon_bin: exe,
@@ -191,12 +197,15 @@ struct McpCliArgs {
     client_version: String,
     min_protocol: u32,
     max_protocol: u32,
+    require_migrated_policy: bool,
 }
 
 fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
     let mut cwd: Option<PathBuf> = None;
+    let mut cwd_from_host_process = false;
     let mut host: Option<String> = None;
     let mut session: Option<String> = None;
+    let mut session_auto = false;
     let mut socket_path: Option<PathBuf> = None;
     let mut runtime_dir: Option<PathBuf> = None;
     let mut spawn_db: Option<PathBuf> = None;
@@ -206,12 +215,31 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
     let mut client_version = env!("CARGO_PKG_VERSION").to_owned();
     let mut min_protocol = MIN_COMPAT_PROTOCOL_VERSION;
     let mut max_protocol = IPC_PROTOCOL_VERSION;
+    let mut require_migrated_policy = false;
 
     let mut i = 0_usize;
     while i < args.len() {
         let Some(flag) = args[i].to_str() else {
             return Err("non_utf8_flag");
         };
+        match flag {
+            "--require-migrated-policy" => {
+                require_migrated_policy = true;
+                i += 1;
+                continue;
+            }
+            "--cwd-from-host-process" => {
+                cwd_from_host_process = true;
+                i += 1;
+                continue;
+            }
+            "--session-auto" => {
+                session_auto = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
         let next = args.get(i + 1).ok_or("missing_flag_value")?;
         match flag {
             "--cwd" => {
@@ -267,11 +295,40 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
         i += 2;
     }
 
-    let cwd = cwd.ok_or("missing_required_cwd")?;
+    let cwd = match cwd {
+        Some(p) => p,
+        None if cwd_from_host_process => {
+            let cur = std::env::current_dir().map_err(|_| "host_process_cwd_unavailable")?;
+            if !cur.is_absolute() {
+                return Err("cwd_must_be_absolute");
+            }
+            cur
+        }
+        None => return Err("missing_required_cwd"),
+    };
     let host = host
         .filter(|h| !h.trim().is_empty())
         .ok_or("missing_required_host")?;
-    let raw_session = session.ok_or("missing_required_session")?;
+    let raw_session = match session {
+        Some(s) => s,
+        None if session_auto => {
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0_u128, |d| d.as_millis());
+            let clean_host: String = host
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            format!("mcp-{clean_host}-{}-{ms}", std::process::id())
+        }
+        None => return Err("missing_required_session"),
+    };
     let session_id = SessionId::parse(&raw_session).map_err(|_| "invalid_session_id")?;
 
     Ok(McpCliArgs {
@@ -287,6 +344,7 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
         client_version,
         min_protocol,
         max_protocol,
+        require_migrated_policy,
     })
 }
 

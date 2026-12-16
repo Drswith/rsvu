@@ -1,4 +1,4 @@
-//! Claude Code lifecycle hook adapter (`UserPromptSubmit`, `PreToolUse`, no-op post hooks) (`DRS-206`).
+//! Claude Code & Codex CLI lifecycle hook adapter (`UserPromptSubmit`, `PreToolUse`, no-op post hooks) (`DRS-206`/`DRS-209`).
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -21,6 +21,14 @@ enum ClaudeHookKind {
 }
 
 pub(crate) fn run_hook_claude(flags: &[OsString]) -> ExitCode {
+    run_hook_json_for_host(flags, "claude-code")
+}
+
+pub(crate) fn run_hook_codex(flags: &[OsString]) -> ExitCode {
+    run_hook_json_for_host(flags, "codex")
+}
+
+fn run_hook_json_for_host(flags: &[OsString], host: &str) -> ExitCode {
     let started = Instant::now();
     let audit_path = parse_path_flag(flags, "--audit-json");
     let flag_event = parse_str_flag(flags, "--event");
@@ -68,15 +76,8 @@ pub(crate) fn run_hook_claude(flags: &[OsString]) -> ExitCode {
         ClaudeHookKind::PostNoop => String::new(),
     };
 
-    let ctx_opt = execute_hook_query_fail_open(
-        flags,
-        "claude-code",
-        cwd,
-        session_id,
-        query,
-        started,
-        &audit_path,
-    );
+    let ctx_opt =
+        execute_hook_query_fail_open(flags, host, cwd, session_id, query, started, &audit_path);
     write_claude_json(kind, ctx_opt.as_deref());
     ExitCode::SUCCESS
 }
@@ -85,8 +86,9 @@ fn classify_claude_event(name: Option<&str>) -> ClaudeHookKind {
     match name.map(str::trim) {
         Some("PreToolUse" | "preToolUse") => ClaudeHookKind::PreToolUse,
         Some(
-            "PostToolUse" | "postToolUse" | "PostToolUseFailure" | "Stop" | "Notification"
-            | "SubagentStop" | "SessionEnd",
+            "SessionStart" | "sessionStart" | "PreCompact" | "preCompact" | "PostToolUse"
+            | "postToolUse" | "PostToolUseFailure" | "postToolUseFailure" | "Stop" | "Notification"
+            | "SubagentStop" | "SessionEnd" | "sessionEnd",
         ) => ClaudeHookKind::PostNoop,
         _ => ClaudeHookKind::UserPromptSubmit,
     }
