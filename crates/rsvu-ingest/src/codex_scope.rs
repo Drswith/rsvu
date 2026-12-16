@@ -58,7 +58,7 @@ pub(crate) fn apply_session_and_cwd(
                 state.save_active_session();
                 return Ok(None);
             }
-            let Ok(resolved) = resolve_scope(&mapped) else {
+            let Ok(resolved) = resolve_mapped_scope(&mapped, ctx) else {
                 state.excluded = true;
                 state.workdir = None;
                 state.save_active_session();
@@ -86,6 +86,16 @@ pub(crate) fn apply_session_and_cwd(
     }
 }
 
+pub(crate) fn resolve_mapped_scope(
+    mapped: &Path,
+    ctx: &StageContext<'_>,
+) -> Result<ResolvedScope, RsvuError> {
+    if !ctx.default_excluded && ctx.default_workdir == Some(mapped) {
+        return Ok(ctx.default_scope.clone());
+    }
+    resolve_scope(mapped)
+}
+
 pub(crate) fn is_action_excluded(
     exclusion: &ExclusionPolicy,
     base_dir: Option<&Path>,
@@ -110,4 +120,55 @@ pub(crate) fn is_action_excluded(
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExclusionPolicy, Redactor};
+
+    #[test]
+    fn resolve_mapped_scope_reuses_default_scope_without_recomputing_and_falls_back_otherwise()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let real_repo = tmp.path().join("real-repo");
+        std::fs::create_dir_all(real_repo.join(".git"))?;
+        let other_dir = tmp.path().join("other-dir");
+        std::fs::create_dir_all(&other_dir)?;
+
+        let default_scope = resolve_scope(&real_repo)?;
+        let default_workdir = tmp.path().join("virtual-matching-cwd");
+        let exclusion = ExclusionPolicy::default();
+        let redactor = Redactor::new_default()?;
+
+        let ctx = StageContext {
+            host: "codex",
+            default_scope: &default_scope,
+            default_workdir: Some(default_workdir.as_path()),
+            default_excluded: false,
+            exclusion: &exclusion,
+            redactor: &redactor,
+            now_unix: 0,
+            path_prefix_remap: None,
+        };
+
+        // Matching non-excluded default_workdir returns default_scope without filesystem lookup.
+        let reused = resolve_mapped_scope(&default_workdir, &ctx)?;
+        assert_eq!(reused, default_scope);
+
+        // Different existing directory falls back to resolve_scope(mapped).
+        let fallback_other = resolve_mapped_scope(&other_dir, &ctx)?;
+        assert_eq!(fallback_other, resolve_scope(&other_dir)?);
+        assert_ne!(fallback_other.repo_id, default_scope.repo_id);
+
+        // When default_excluded is true, even a matching path must not blindly reuse default_scope.
+        let excluded_ctx = StageContext {
+            default_excluded: true,
+            ..ctx
+        };
+        let err = resolve_mapped_scope(&default_workdir, &excluded_ctx);
+        assert!(err.is_err());
+
+        Ok(())
+    }
 }
