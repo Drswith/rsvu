@@ -153,6 +153,18 @@ pub(crate) fn transform_flat_cursor_hooks(
     encode_json_pretty(&Value::Object(root))
 }
 
+pub(crate) fn json_nested_event_has_rsvu(val: &Value, event_name: &str) -> bool {
+    val.get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|m| event_nested_has_rsvu(m, event_name))
+}
+
+pub(crate) fn json_flat_event_has_rsvu(val: &Value, event_name: &str) -> bool {
+    val.get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|m| event_flat_has_rsvu(m, event_name))
+}
+
 pub(crate) fn count_nested_hooks(val: &Value) -> (usize, usize) {
     let Some(hooks_obj) = val.get("hooks").and_then(Value::as_object) else {
         return (0, 0);

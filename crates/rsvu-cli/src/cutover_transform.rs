@@ -9,8 +9,8 @@ use rsvu_core::RsvuError;
 
 use crate::cutover_hooks::{
     count_flat_cursor_hooks, count_nested_hooks, encode_json_pretty, extract_optional_object,
-    parse_json_doc, parse_optional_json_map, read_optional_utf8, transform_flat_cursor_hooks,
-    transform_nested_hooks,
+    json_flat_event_has_rsvu, json_nested_event_has_rsvu, parse_json_doc, parse_optional_json_map,
+    read_optional_utf8, transform_flat_cursor_hooks, transform_nested_hooks,
 };
 use crate::cutover_toml::{inspect_codex_toml_mcp, transform_codex_toml_to_rsvu};
 
@@ -74,6 +74,7 @@ pub(crate) struct SingleHookAudit {
     pub rsvu_hook_entries: usize,
     pub legacy_active: bool,
     pub rsvu_active: bool,
+    pub rsvu_prompt_hook_active: bool,
     pub dual_active: bool,
 }
 
@@ -85,6 +86,7 @@ pub(crate) fn inspect_client_dir(
     let mut legacy_hook = 0_usize;
     let mut rsvu_mcp = 0_usize;
     let mut rsvu_hook = 0_usize;
+    let mut prompt_hook_present = false;
 
     match client {
         ClientKind::Codex => {
@@ -98,6 +100,7 @@ pub(crate) fn inspect_client_dir(
                 let (l, r) = count_nested_hooks(&val);
                 legacy_hook += l;
                 rsvu_hook += r;
+                prompt_hook_present = json_nested_event_has_rsvu(&val, "UserPromptSubmit");
             }
         }
         ClientKind::Cursor => {
@@ -112,6 +115,7 @@ pub(crate) fn inspect_client_dir(
                 let (l, r) = count_flat_cursor_hooks(&val);
                 legacy_hook += l;
                 rsvu_hook += r;
+                prompt_hook_present = json_flat_event_has_rsvu(&val, "beforeSubmitPrompt");
             }
         }
         ClientKind::ClaudeCode => {
@@ -120,6 +124,7 @@ pub(crate) fn inspect_client_dir(
                 let (l, r) = count_nested_hooks(&val);
                 legacy_hook += l;
                 rsvu_hook += r;
+                prompt_hook_present = json_nested_event_has_rsvu(&val, "UserPromptSubmit");
                 let (lm, rm) = count_object_mcp_servers(&val, "mcpServers");
                 legacy_mcp += lm;
                 rsvu_mcp += rm;
@@ -135,11 +140,16 @@ pub(crate) fn inspect_client_dir(
             if fs::symlink_metadata(client_dir.join("plugins").join("deja.js")).is_ok() {
                 legacy_hook += 1;
             }
+            prompt_hook_present = rsvu_mcp > 0;
         }
     }
 
     let legacy_active = legacy_mcp + legacy_hook > 0;
     let rsvu_active = rsvu_mcp + rsvu_hook > 0;
+    let rsvu_prompt_hook_active = match client {
+        ClientKind::Codex | ClientKind::Cursor => prompt_hook_present && rsvu_mcp > 0,
+        ClientKind::ClaudeCode | ClientKind::Opencode => prompt_hook_present,
+    };
     Ok(SingleHookAudit {
         client: client.as_str().to_owned(),
         legacy_mcp_entries: legacy_mcp,
@@ -148,6 +158,7 @@ pub(crate) fn inspect_client_dir(
         rsvu_hook_entries: rsvu_hook,
         legacy_active,
         rsvu_active,
+        rsvu_prompt_hook_active,
         dual_active: legacy_active && rsvu_active,
     })
 }

@@ -77,7 +77,9 @@ fn run_check_single_hook(flags: &[OsString]) -> Result<(), RsvuError> {
     }
     if let Some(expect) = parse_str_flag(flags, "--expect-mode") {
         match expect.as_str() {
-            "rsvu" if !audit.rsvu_active || audit.legacy_active => {
+            "rsvu"
+                if !audit.rsvu_active || !audit.rsvu_prompt_hook_active || audit.legacy_active =>
+            {
                 return Err(RsvuError::InvalidDomainValue {
                     field: "--expect-mode",
                     reason: format!("expected rsvu-only active state for {}", client.as_str()),
@@ -212,7 +214,11 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
     }
 
     let audit = inspect_client_dir(client, &client_dir)?;
-    if audit.dual_active || !audit.rsvu_active || audit.legacy_active {
+    if audit.dual_active
+        || !audit.rsvu_active
+        || !audit.rsvu_prompt_hook_active
+        || audit.legacy_active
+    {
         return Err(RsvuError::InvalidDomainValue {
             field: "single_hook_guard",
             reason: format!(
