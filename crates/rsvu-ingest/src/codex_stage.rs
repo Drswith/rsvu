@@ -2,16 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use rsvu_core::{
-    ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, TurnSeq, resolve_scope,
-};
+use rsvu_core::{ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, TurnSeq};
 use rsvu_storage::{ActionExitUpdate, StagedAction, StagedMessage, StagedSession};
 
 use crate::codex_parser::{
     ParsedCodexEvent, build_compact_summary, extract_action_details, hash_message_fields,
     remap_cwd_path,
 };
-use crate::codex_scope::{apply_session_and_cwd, is_action_excluded};
+use crate::codex_scope::{apply_session_and_cwd, is_action_excluded, resolve_mapped_scope};
 use crate::codex_state::{
     ActiveStreamState, EventStateDelta, is_excluded_call_id, record_excluded_call_id,
     record_excluded_inline_action,
@@ -138,7 +136,7 @@ pub(crate) fn apply_parsed_event(
                         set_state_delta(&mut delta, state, None);
                         return Ok(delta);
                     }
-                    match resolve_scope(&mapped) {
+                    match resolve_mapped_scope(&mapped, ctx) {
                         Ok(resolved) => {
                             state.scope = resolved;
                             state.workdir = Some(mapped);

@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -146,10 +147,14 @@ pub(crate) fn run_ingest_codex_dir(db_path: &Path, flags: &[OsString]) -> Result
         elapsed_ms: 0,
     };
 
+    let mut scope_cache: HashMap<PathBuf, Option<ResolvedScope>> = HashMap::new();
     for path in files {
-        let Some((scope, workdir)) =
-            resolve_file_scope(&path, path_prefix_remap.as_ref(), fallback_cwd.as_ref())
-        else {
+        let Some((scope, workdir)) = resolve_file_scope(
+            &path,
+            path_prefix_remap.as_ref(),
+            fallback_cwd.as_ref(),
+            &mut scope_cache,
+        ) else {
             report.files_skipped_unresolvable_scope += 1;
             continue;
         };
@@ -234,6 +239,7 @@ fn resolve_file_scope(
     jsonl_path: &Path,
     remap: Option<&(PathBuf, PathBuf)>,
     fallback: Option<&(PathBuf, ResolvedScope)>,
+    scope_cache: &mut HashMap<PathBuf, Option<ResolvedScope>>,
 ) -> Option<(ResolvedScope, PathBuf)> {
     match probe_jsonl_cwd(jsonl_path) {
         Some(raw_cwd) => {
@@ -241,7 +247,10 @@ fn resolve_file_scope(
             if !mapped.is_absolute() {
                 return None;
             }
-            let scope = resolve_scope(&mapped).ok()?;
+            let cached = scope_cache
+                .entry(mapped.clone())
+                .or_insert_with(|| resolve_scope(&mapped).ok());
+            let scope = cached.clone()?;
             Some((scope, mapped))
         }
         None => fallback.map(|(p, s)| (s.clone(), p.clone())),
@@ -288,4 +297,76 @@ fn apply_prefix_remap(raw: &str, remap: Option<&(PathBuf, PathBuf)>) -> PathBuf 
         return to.join(rel);
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn resolve_file_scope_caches_resolved_cwd_and_handles_relative_or_missing_cwd()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let ws = tmp.path().join("ws-cached");
+        fs::create_dir_all(ws.join(".git"))?;
+        let fb_dir = tmp.path().join("fallback");
+        fs::create_dir_all(&fb_dir)?;
+        let fb_scope = resolve_scope(&fb_dir)?;
+
+        let jsonl_a = tmp.path().join("a.jsonl");
+        let jsonl_b = tmp.path().join("b.jsonl");
+        let jsonl_rel = tmp.path().join("rel.jsonl");
+        let jsonl_empty = tmp.path().join("empty.jsonl");
+
+        let meta_line = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}\n",
+            ws.display()
+        );
+        fs::write(&jsonl_a, &meta_line)?;
+        fs::write(&jsonl_b, &meta_line)?;
+        fs::write(
+            &jsonl_rel,
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"relative/path\"}}\n",
+        )?;
+        fs::write(&jsonl_empty, "{\"type\":\"event\"}\n")?;
+
+        let mut cache: HashMap<PathBuf, Option<ResolvedScope>> = HashMap::new();
+        let expected_scope = resolve_scope(&ws)?;
+
+        let resolved_a = resolve_file_scope(&jsonl_a, None, None, &mut cache);
+        assert_eq!(resolved_a, Some((expected_scope.clone(), ws.clone())));
+        assert_eq!(cache.len(), 1);
+
+        // Remove workspace dir from disk: second file with same cwd must still resolve via cache.
+        fs::remove_dir_all(&ws)?;
+        let resolved_b = resolve_file_scope(&jsonl_b, None, None, &mut cache);
+        assert_eq!(resolved_b, Some((expected_scope, ws)));
+        assert_eq!(cache.len(), 1);
+
+        // Relative cwd is rejected even when fallback is provided.
+        assert_eq!(
+            resolve_file_scope(
+                &jsonl_rel,
+                None,
+                Some(&(fb_dir.clone(), fb_scope.clone())),
+                &mut cache
+            ),
+            None
+        );
+
+        // Missing cwd returns fallback without polluting cache.
+        assert_eq!(
+            resolve_file_scope(
+                &jsonl_empty,
+                None,
+                Some(&(fb_dir.clone(), fb_scope.clone())),
+                &mut cache
+            ),
+            Some((fb_scope, fb_dir))
+        );
+        assert_eq!(cache.len(), 1);
+
+        Ok(())
+    }
 }

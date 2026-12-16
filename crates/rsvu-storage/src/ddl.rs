@@ -108,6 +108,10 @@ CREATE TABLE IF NOT EXISTS actions (
     UNIQUE (host, source_id, session_id, action_id)
 );
 CREATE INDEX IF NOT EXISTS idx_actions_scope_file ON actions (repo_id, worktree_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_actions_session_turn
+    ON actions (host, source_id, session_id, turn_seq);
+CREATE INDEX IF NOT EXISTS idx_actions_evidence_offset
+    ON actions (host, source_id, session_id, evidence_offset);
 
 CREATE TABLE IF NOT EXISTS experience_candidates (
     id                  INTEGER PRIMARY KEY,
@@ -132,6 +136,10 @@ CREATE INDEX IF NOT EXISTS idx_candidates_scope_topic
     ON experience_candidates (repo_id, worktree_id, status, topic_key);
 CREATE INDEX IF NOT EXISTS idx_candidates_session_turn
     ON experience_candidates (host, source_id, session_id, turn_seq);
+CREATE INDEX IF NOT EXISTS idx_candidates_repo_status_topic
+    ON experience_candidates (repo_id, status, topic_key);
+CREATE INDEX IF NOT EXISTS idx_candidates_evidence_offset
+    ON experience_candidates (host, source_id, session_id, evidence_offset);
 
 CREATE TABLE IF NOT EXISTS decisions (
     decision_id         TEXT PRIMARY KEY,
@@ -157,6 +165,8 @@ CREATE INDEX IF NOT EXISTS idx_decisions_worktree_active
 CREATE INDEX IF NOT EXISTS idx_decisions_global_only_active
     ON decisions (scope_kind, status, confirmation_state, valid_from DESC)
     WHERE scope_kind = 'global';
+CREATE INDEX IF NOT EXISTS idx_decisions_repo_scope_topic
+    ON decisions (repo_id, scope_kind, topic_key, worktree_id);
 
 CREATE TABLE IF NOT EXISTS decision_evidence (
     decision_id         TEXT NOT NULL,
