@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
 use rsvu_experience::ProjectExperienceEngine;
-use rsvu_ingest::fts5_code_zh_callback;
+use rsvu_ingest::{fts5_code_zh_callback, load_effective_exclusion_policy};
 use rsvu_ipc::{AdvisoryLock, write_private_file_nofollow};
 use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
 
@@ -127,11 +127,16 @@ impl DaemonServer {
 
         let metrics = Arc::new(DaemonMetrics::default());
         let logs = SanitizedLogSink::new(config.log_to_stderr);
+        if config.require_migrated_policy {
+            load_effective_exclusion_policy(&pool, true)
+                .map_err(|e| DaemonStartError::Failed(e.to_string()))?;
+        }
         let config_arc = Arc::new(config);
         let writer_worker = WriterQueueWorker::spawn(
             Arc::clone(&pool),
             config_arc.max_write_batch_bytes,
             config_arc.max_pending_write_jobs,
+            config_arc.require_migrated_policy,
             Arc::clone(&metrics),
             logs.clone(),
         )

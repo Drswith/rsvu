@@ -13,8 +13,8 @@ use rsvu_storage::{
 
 use crate::codex_parser::{build_compact_summary, hash_message_fields, remap_cwd_path};
 use crate::cursor_parser::{
-    CursorComposerMeta, ParsedCursorBubble, cursor_evidence_offset, normalize_rel_path,
-    parse_cursor_composer_json, parse_cursor_composer_pk,
+    CURSOR_HOST, CursorComposerMeta, ParsedCursorBubble, cursor_evidence_offset,
+    normalize_rel_path, parse_cursor_composer_json, parse_cursor_composer_pk,
 };
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
@@ -125,6 +125,12 @@ pub fn stage_cursor_bubble(
     redactor: &Redactor,
     fallback_turn_seq: u32,
 ) -> Result<Option<(StagedMessage, Vec<StagedAction>)>, RsvuError> {
+    if exclusion
+        .evaluate_source_identity(CURSOR_HOST, Some(bubble.session_id.as_str()))
+        .is_some()
+    {
+        return Ok(None);
+    }
     let raw_workdir = bubble
         .workdir_hint
         .as_deref()

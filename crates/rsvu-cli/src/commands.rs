@@ -178,6 +178,12 @@ pub(crate) fn run_bench_fts(flags: &[OsString]) -> Result<(), RsvuError> {
 }
 
 pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), RsvuError> {
+    if subcmd == "check-isolation" {
+        return crate::legacy_cmds::run_check_isolation(flags);
+    }
+    if subcmd == "inventory-legacy" {
+        return crate::legacy_cmds::run_inventory_legacy(flags);
+    }
     let has_ipc_flag = parse_path_flag(flags, "--socket").is_some()
         || parse_path_flag(flags, "--runtime-dir").is_some();
     let maybe_db = parse_path_flag(flags, "--db");
@@ -231,6 +237,8 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
         "search" => run_search(&db_path, flags),
         "read-evidence" => run_read_evidence_db(&db_path, flags),
         "forget-session" => run_forget_session(&db_path, flags),
+        "migrate-legacy-policy" => crate::legacy_cmds::run_migrate_legacy_policy(&db_path, flags),
+        "import-legacy-assets" => crate::legacy_cmds::run_import_legacy_assets(&db_path, flags),
         other => Err(RsvuError::InvalidDomainValue {
             field: "subcommand",
             reason: format!("unknown subcommand '{other}'"),

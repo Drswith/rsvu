@@ -12,7 +12,9 @@ use rsvu_experience::{
     ScopedSearchRequest, WindowBudget, ingest_codex_file_and_extract, search_project_with_conn,
     tighten_privacy_forget_session,
 };
-use rsvu_ingest::{ExclusionPolicy, IngestOptions, Redactor, fts5_code_zh_callback};
+use rsvu_ingest::{
+    IngestOptions, Redactor, fts5_code_zh_callback, load_effective_exclusion_policy,
+};
 use rsvu_storage::{
     CustomTokenizer, MemoryBudget, MemoryBudgetProfile, StoragePool, TokenizerKind,
     open_readonly_query_connection, open_readonly_query_connection_with_tokenizer,
@@ -84,7 +86,8 @@ pub(crate) fn run_ingest_codex(db_path: &Path, flags: &[OsString]) -> Result<(),
 
     let profile = parse_memory_profile_flag(flags)?;
     let pool = open_pool_with_budget(db_path, profile.budget())?;
-    let exclusion = ExclusionPolicy::with_standard_defaults();
+    let exclusion =
+        load_effective_exclusion_policy(&pool, has_flag(flags, "--require-migrated-policy"))?;
     let redactor = Redactor::new_default()?;
     let now_unix = i64::try_from(
         SystemTime::now()
@@ -297,10 +300,14 @@ pub(crate) fn parse_memory_profile_flag(
     Ok(MemoryBudgetProfile::Baseline)
 }
 
-fn is_boolean_flag(flag: &str) -> bool {
+pub(crate) fn is_boolean_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "--include-global" | "--verify-nomem-guard" | "--allow-cross-project" | "--log-stderr"
+        "--include-global"
+            | "--verify-nomem-guard"
+            | "--allow-cross-project"
+            | "--log-stderr"
+            | "--require-migrated-policy"
     )
 }
 

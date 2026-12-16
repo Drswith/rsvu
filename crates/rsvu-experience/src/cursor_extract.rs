@@ -60,7 +60,55 @@ pub fn ingest_cursor_sqlite_and_extract(
     budget: WindowBudget,
 ) -> Result<CursorExperienceIngestReport, RsvuError> {
     let rule_version = RuleVersion::new(DEFAULT_RULE_VERSION_NUM)?;
-    let preexisting_sessions = load_existing_cursor_sessions(pool, source_id)?;
+    if exclusion
+        .evaluate_source_identity(CURSOR_HOST, None)
+        .is_some()
+        || matches!(
+            exclusion.evaluate(cursor_db_path, None),
+            rsvu_ingest::ExclusionDecision::Excluded { .. }
+        )
+    {
+        let deleted = crate::privacy_purge::purge_external_sessions_in_db(
+            pool,
+            CURSOR_HOST,
+            source_id,
+            None,
+        )?;
+        return Ok(CursorExperienceIngestReport {
+            outcome: ExternalSyncOutcome::Completed,
+            external_journal_mode: "excluded".to_owned(),
+            messages_upserted: 0,
+            messages_updated: 0,
+            messages_deleted: deleted,
+            actions_upserted: 0,
+            excluded_records: 0,
+            telemetry: ExternalSyncTelemetry::default(),
+            windows: Vec::new(),
+        });
+    }
+
+    let mut preexisting_sessions = load_existing_cursor_sessions(pool, source_id)?;
+    let forgotten_cids: BTreeSet<String> = preexisting_sessions
+        .iter()
+        .filter(|cid| {
+            exclusion
+                .evaluate_source_identity(CURSOR_HOST, Some(cid.as_str()))
+                .is_some()
+        })
+        .cloned()
+        .collect();
+    let mut pre_deleted = 0_usize;
+    if !forgotten_cids.is_empty() {
+        pre_deleted = crate::privacy_purge::purge_external_sessions_in_db(
+            pool,
+            CURSOR_HOST,
+            source_id,
+            Some(&forgotten_cids),
+        )?;
+        for cid in &forgotten_cids {
+            preexisting_sessions.remove(cid);
+        }
+    }
     let mut composer_meta: BTreeMap<String, CursorComposerMeta> =
         match load_cursor_composer_meta_short_tx(pool, cursor_db_path, &opts.open_config)? {
             Ok(meta) => meta,
@@ -84,7 +132,7 @@ pub fn ingest_cursor_sqlite_and_extract(
         external_journal_mode: "unknown".to_owned(),
         messages_upserted: 0,
         messages_updated: 0,
-        messages_deleted: 0,
+        messages_deleted: pre_deleted,
         actions_upserted: 0,
         excluded_records: 0,
         telemetry: ExternalSyncTelemetry::default(),

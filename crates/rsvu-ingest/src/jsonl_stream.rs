@@ -34,10 +34,14 @@ pub(crate) fn ingest_jsonl_file_with_dialect(
     opts: &IngestOptions,
     hook: &mut dyn IngestCommitHook,
 ) -> Result<FileIngestOutcome, RsvuError> {
-    if matches!(
-        exclusion.evaluate(jsonl_path, None),
-        ExclusionDecision::Excluded { .. }
-    ) {
+    if exclusion
+        .evaluate_source_identity(dialect.host, None)
+        .is_some()
+        || matches!(
+            exclusion.evaluate(jsonl_path, None),
+            ExclusionDecision::Excluded { .. }
+        )
+    {
         let prev_cursor = pool.with_reader(|r| load_source_cursor(r, dialect.host, source_id))?;
         if prev_cursor.is_some() {
             let excluded_state =
@@ -116,6 +120,7 @@ pub(crate) fn ingest_jsonl_file_with_dialect(
     })?;
 
     let stage_ctx = StageContext {
+        host: dialect.host,
         default_scope,
         default_workdir: default_workdir_opt.as_deref(),
         default_excluded,

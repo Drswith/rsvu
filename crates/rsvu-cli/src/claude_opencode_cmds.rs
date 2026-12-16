@@ -9,10 +9,12 @@ use rsvu_experience::{
     IngestExtractMode, WindowBudget, ingest_claude_code_file_and_extract,
     ingest_opencode_jsonl_file_and_extract, ingest_opencode_sqlite_and_extract,
 };
-use rsvu_ingest::{ExclusionPolicy, IngestOptions, OpencodeIngestOptions, Redactor};
+use rsvu_ingest::{
+    IngestOptions, OpencodeIngestOptions, Redactor, load_effective_exclusion_policy,
+};
 
 use crate::query_cmds::{
-    open_pool_with_budget, parse_memory_profile_flag, parse_path_flag, parse_str_flag,
+    has_flag, open_pool_with_budget, parse_memory_profile_flag, parse_path_flag, parse_str_flag,
     parse_usize_flag, write_json_stdout,
 };
 
@@ -37,7 +39,8 @@ pub(crate) fn run_ingest_claude(db_path: &Path, flags: &[OsString]) -> Result<()
 
     let profile = parse_memory_profile_flag(flags)?;
     let pool = open_pool_with_budget(db_path, profile.budget())?;
-    let exclusion = ExclusionPolicy::with_standard_defaults();
+    let exclusion =
+        load_effective_exclusion_policy(&pool, has_flag(flags, "--require-migrated-policy"))?;
     let redactor = Redactor::new_default()?;
     let opts = IngestOptions {
         default_workdir: Some(cwd),
@@ -88,7 +91,10 @@ pub(crate) fn run_ingest_opencode(db_path: &Path, flags: &[OsString]) -> Result<
 
             let profile = parse_memory_profile_flag(flags)?;
             let pool = open_pool_with_budget(db_path, profile.budget())?;
-            let exclusion = ExclusionPolicy::with_standard_defaults();
+            let exclusion = load_effective_exclusion_policy(
+                &pool,
+                has_flag(flags, "--require-migrated-policy"),
+            )?;
             let redactor = Redactor::new_default()?;
             let opts = OpencodeIngestOptions {
                 default_workdir,
@@ -125,7 +131,10 @@ pub(crate) fn run_ingest_opencode(db_path: &Path, flags: &[OsString]) -> Result<
 
             let profile = parse_memory_profile_flag(flags)?;
             let pool = open_pool_with_budget(db_path, profile.budget())?;
-            let exclusion = ExclusionPolicy::with_standard_defaults();
+            let exclusion = load_effective_exclusion_policy(
+                &pool,
+                has_flag(flags, "--require-migrated-policy"),
+            )?;
             let redactor = Redactor::new_default()?;
             let opts = IngestOptions {
                 default_workdir: Some(cwd),
