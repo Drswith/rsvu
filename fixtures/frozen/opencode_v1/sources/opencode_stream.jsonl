@@ -1,0 +1,4 @@
+{"type":"session_meta","sessionID":"oc-jsonl-s1","directory":"__REPO_A_MAIN__/packages/cache","timestamp":1765610000000}
+{"id":"oc-jl-m1","sessionID":"oc-jsonl-s1","directory":"__REPO_A_MAIN__/packages/cache","role":"user","timestamp":1765610005000,"parts":[{"type":"text","text":"拍板确认：OpenCode JSONL 流式队列使用 bounded_ring_v2 并脱敏 sk-ant-api03-OpenCodeStreamSecret112233"}]}
+{"id":"oc-jl-m2","sessionID":"oc-jsonl-s1","directory":"__REPO_A_MAIN__/packages/cache","role":"assistant","timestamp":1765610010000,"parts":[{"type":"text","text":"已更新 packages/cache/ring.rs"},{"type":"tool","callID":"oc-jl-call1","tool":"bash","state":{"status":"completed","input":{"command":"cargo test -p cache-core --locked"},"output":"test ring_ok ... ok","metadata":{"exit":0}}}]}
+{"id":"oc-jl-env","sessionID":"oc-jsonl-s1","directory":"__REPO_A_MAIN__/packages/cache","role":"user","timestamp":1765610015000,"parts":[{"type":"text","text":"检查 secrets/prod.env 中的密钥 opencodeenvexcludedcanary66"}]}

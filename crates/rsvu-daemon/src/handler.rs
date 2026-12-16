@@ -372,13 +372,16 @@ impl HandlerState {
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(err);
         }
-        if ctx.host != "codex" && ctx.host != "cursor" {
+        if !matches!(
+            ctx.host.as_str(),
+            "codex" | "cursor" | "claude-code" | "opencode"
+        ) {
             self.metrics
                 .requests_rejected
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(IpcError {
                 code: IpcErrorCode::InvalidRequest,
-                message: "daemon ingest supports host='codex' or host='cursor' only".to_owned(),
+                message: "daemon ingest supports host='codex', 'cursor', 'claude-code', or 'opencode' only".to_owned(),
             });
         }
         if !file_path.is_absolute() {

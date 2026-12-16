@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "files": {
+    "README.md": "eded54821fcbf288c9d315092fcb83d26e0277f9521639da0ed487a105a8fda9",
+    "oracles/opencode_hook_cases.json": "73c643cd07a3d5fdddc09c62b88d3df2e7906f091d0cbab7535bf9109a98bb34",
+    "oracles/opencode_mcp_cases.json": "b6d0d7624438984758ddb2d8a214dda829e3731c850810637f9e4d74aa0947d8",
+    "sources/opencode_dataset.json": "dbf364cf6bbac5ad3786e15f376cd3618288f0ee7bbfb513fc5312b056cd14ee",
+    "sources/opencode_stream.jsonl": "db011b163999a0bd0b7e281a9df5399ec86690691b6f55f57f7ffbc473ce12db"
+  }
+}

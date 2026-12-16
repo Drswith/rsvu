@@ -1,10 +1,10 @@
-//! SQLite persistence and digest helpers for cross-window `TopicKey` reconciliation.
+//! Streaming SQLite persistence and digest helpers for cross-window `TopicKey` reconciliation.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-use rsvu_core::{RepoId, RsvuError, WorktreeId};
+use rsvu_core::{RepoId, RsvuError, WorktreeId, sha256_parts};
 
 use crate::model::{CandidatePolarity, ConfirmationState, DecisionScope};
 use crate::topic_merge::map_tx_err;
@@ -50,7 +50,11 @@ impl StoredCandidateRow {
     }
 }
 
-pub(crate) type ChainEntry = (String, StoredCandidateRow, Vec<StoredCandidateRow>);
+pub(crate) enum ChainStep {
+    ExactRepeat,
+    SameSessionReaffirm,
+    NewEntry,
+}
 
 fn is_supersession_override(claim: &str) -> bool {
     ["正式推翻", "正式取代", "改为", "切换为"]
@@ -58,61 +62,50 @@ fn is_supersession_override(claim: &str) -> bool {
         .any(|m| claim.contains(m))
 }
 
-pub(crate) fn fold_candidate_chain(
-    scope_kind: DecisionScope,
-    cands: Vec<StoredCandidateRow>,
-) -> Vec<ChainEntry> {
-    let mut chain: Vec<ChainEntry> = Vec::new();
-    for cand in cands {
-        if let Some((_, head, ev_list)) = chain.last_mut() {
-            let exact_repeat = head.polarity == cand.polarity && head.claim_text == cand.claim_text;
-            let same_sess_reaffirm = head.polarity == cand.polarity
-                && head.host == cand.host
-                && head.source_id == cand.source_id
-                && head.session_id == cand.session_id
-                && ev_list
-                    .last()
-                    .is_some_and(|prev| cand.turn_seq.saturating_sub(prev.turn_seq) <= 2)
-                && !is_supersession_override(&cand.claim_text);
-            if exact_repeat {
-                ev_list.push(cand);
-                continue;
-            }
-            if same_sess_reaffirm {
-                ev_list.push(cand.clone());
-                *head = cand;
-                continue;
-            }
-        }
-        let did = deterministic_decision_id(scope_kind, &cand);
-        let head = cand.clone();
-        chain.push((did, head, vec![cand]));
+pub(crate) fn classify_chain_step(
+    head: &StoredCandidateRow,
+    last_turn_seq: u32,
+    cand: &StoredCandidateRow,
+) -> ChainStep {
+    if head.polarity == cand.polarity && head.claim_text == cand.claim_text {
+        return ChainStep::ExactRepeat;
     }
-    chain
+    let same_sess = head.polarity == cand.polarity
+        && head.host == cand.host
+        && head.source_id == cand.source_id
+        && head.session_id == cand.session_id
+        && cand.turn_seq.saturating_sub(last_turn_seq) <= 2
+        && !is_supersession_override(&cand.claim_text);
+    if same_sess {
+        ChainStep::SameSessionReaffirm
+    } else {
+        ChainStep::NewEntry
+    }
+}
+
+fn encode_summary(head: &StoredCandidateRow) -> String {
+    let tag = if head.polarity == CandidatePolarity::Adopt {
+        "ADOPT"
+    } else {
+        "ABANDON"
+    };
+    format!("[{tag}] {}", head.claim_text)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_decision_and_evidence(
+pub(crate) fn insert_decision_row(
     tx: &Connection,
     repo_id: &RepoId,
     local_wt: Option<&WorktreeId>,
     topic_opt: Option<&str>,
     scope_kind: DecisionScope,
+    decision_id: &str,
+    head: &StoredCandidateRow,
     status: &str,
     superseded_by: Option<&str>,
     valid_until: Option<i64>,
-    entry: &ChainEntry,
 ) -> Result<(), RsvuError> {
-    let (did, head, ev_list) = entry;
-    let summary_tagged = format!(
-        "[{}] {}",
-        if head.polarity == CandidatePolarity::Adopt {
-            "ADOPT"
-        } else {
-            "ABANDON"
-        },
-        head.claim_text
-    );
+    let summary_tagged = encode_summary(head);
     tx.execute(
         "INSERT INTO decisions (
             decision_id, scope_kind, repo_id, worktree_id, topic_key,
@@ -120,7 +113,7 @@ pub(crate) fn write_decision_and_evidence(
             rule_version, summary_text
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
-            did,
+            decision_id,
             scope_kind.as_sql(),
             repo_id.as_str(),
             local_wt.map(WorktreeId::as_str),
@@ -135,171 +128,221 @@ pub(crate) fn write_decision_and_evidence(
         ],
     )
     .map_err(map_tx_err)?;
-
-    for ev in ev_list {
-        tx.execute(
-            "INSERT OR IGNORE INTO decision_evidence (
-                decision_id, host, source_id, session_id, message_id, evidence_offset, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                did,
-                ev.host,
-                ev.source_id,
-                ev.session_id,
-                ev.message_id,
-                i64::try_from(ev.evidence_offset).unwrap_or(0),
-                ev.created_at,
-            ],
-        )
-        .map_err(map_tx_err)?;
-    }
     Ok(())
 }
 
-pub(crate) fn load_topic_candidates(
+pub(crate) fn update_decision_on_reaffirm(
+    tx: &Connection,
+    decision_id: &str,
+    head: &StoredCandidateRow,
+) -> Result<(), RsvuError> {
+    let summary_tagged = encode_summary(head);
+    tx.execute(
+        "UPDATE decisions
+         SET confirmation_state = ?1, valid_from = ?2, rule_version = ?3, summary_text = ?4
+         WHERE decision_id = ?5",
+        params![
+            head.confirmation.as_sql(),
+            head.created_at,
+            i64::from(head.rule_version),
+            summary_tagged,
+            decision_id,
+        ],
+    )
+    .map_err(map_tx_err)?;
+    Ok(())
+}
+
+pub(crate) fn supersede_decision_row(
+    tx: &Connection,
+    decision_id: &str,
+    superseded_by: &str,
+    valid_until: i64,
+) -> Result<(), RsvuError> {
+    tx.execute(
+        "UPDATE decisions
+         SET status = 'superseded', superseded_by = ?1, valid_until = ?2
+         WHERE decision_id = ?3",
+        params![superseded_by, valid_until, decision_id],
+    )
+    .map_err(map_tx_err)?;
+    Ok(())
+}
+
+pub(crate) fn insert_decision_evidence_row(
+    tx: &Connection,
+    decision_id: &str,
+    ev: &StoredCandidateRow,
+) -> Result<(), RsvuError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO decision_evidence (
+            decision_id, host, source_id, session_id, message_id, evidence_offset, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            decision_id,
+            ev.host,
+            ev.source_id,
+            ev.session_id,
+            ev.message_id,
+            i64::try_from(ev.evidence_offset).unwrap_or(0),
+            ev.created_at,
+        ],
+    )
+    .map_err(map_tx_err)?;
+    Ok(())
+}
+
+pub(crate) fn for_each_topic_candidate<F>(
     tx: &Connection,
     repo_id: &RepoId,
     local_wt: Option<&WorktreeId>,
     topic_opt: Option<&str>,
-) -> Result<Vec<StoredCandidateRow>, RsvuError> {
-    let sql = match (local_wt.is_some(), topic_opt.is_some()) {
-        (false, true) => {
-            "SELECT c.repo_id, c.worktree_id, c.host, c.source_id, c.session_id,
-                    COALESCE(m.message_id, a.action_id, 'off-' || c.evidence_offset),
-                    c.turn_seq, c.evidence_offset, c.rule_version, c.candidate_kind,
-                    c.topic_key, c.claim_text, c.created_at
-             FROM experience_candidates c
-             LEFT JOIN messages m
-               ON m.host = c.host AND m.source_id = c.source_id
-              AND m.session_id = c.session_id AND m.byte_offset = c.evidence_offset
-             LEFT JOIN actions a
-               ON a.host = c.host AND a.source_id = c.source_id
-              AND a.session_id = c.session_id AND a.evidence_offset = c.evidence_offset
-             WHERE c.repo_id = ?1 AND c.status = 'active' AND c.topic_key = ?2
-               AND c.candidate_kind LIKE 'confirmed:%'
-             ORDER BY c.created_at ASC, c.host ASC, c.source_id ASC, c.session_id ASC, c.turn_seq ASC, c.evidence_offset ASC"
-        }
-        (true, true) => {
-            "SELECT c.repo_id, c.worktree_id, c.host, c.source_id, c.session_id,
-                    COALESCE(m.message_id, a.action_id, 'off-' || c.evidence_offset),
-                    c.turn_seq, c.evidence_offset, c.rule_version, c.candidate_kind,
-                    c.topic_key, c.claim_text, c.created_at
-             FROM experience_candidates c
-             LEFT JOIN messages m
-               ON m.host = c.host AND m.source_id = c.source_id
-              AND m.session_id = c.session_id AND m.byte_offset = c.evidence_offset
-             LEFT JOIN actions a
-               ON a.host = c.host AND a.source_id = c.source_id
-              AND a.session_id = c.session_id AND a.evidence_offset = c.evidence_offset
-             WHERE c.repo_id = ?1 AND c.worktree_id = ?2 AND c.status = 'active' AND c.topic_key = ?3
-               AND c.candidate_kind LIKE 'inferred:%'
-             ORDER BY c.created_at ASC, c.host ASC, c.source_id ASC, c.session_id ASC, c.turn_seq ASC, c.evidence_offset ASC"
-        }
-        (false, false) => {
-            "SELECT c.repo_id, c.worktree_id, c.host, c.source_id, c.session_id,
-                    COALESCE(m.message_id, a.action_id, 'off-' || c.evidence_offset),
-                    c.turn_seq, c.evidence_offset, c.rule_version, c.candidate_kind,
-                    c.topic_key, c.claim_text, c.created_at
-             FROM experience_candidates c
-             LEFT JOIN messages m
-               ON m.host = c.host AND m.source_id = c.source_id
-              AND m.session_id = c.session_id AND m.byte_offset = c.evidence_offset
-             LEFT JOIN actions a
-               ON a.host = c.host AND a.source_id = c.source_id
-              AND a.session_id = c.session_id AND a.evidence_offset = c.evidence_offset
-             WHERE c.repo_id = ?1 AND c.status = 'active' AND c.topic_key IS NULL
-               AND c.candidate_kind LIKE 'confirmed:%'
-             ORDER BY c.created_at ASC, c.host ASC, c.source_id ASC, c.session_id ASC, c.turn_seq ASC, c.evidence_offset ASC"
-        }
-        (true, false) => {
-            "SELECT c.repo_id, c.worktree_id, c.host, c.source_id, c.session_id,
-                    COALESCE(m.message_id, a.action_id, 'off-' || c.evidence_offset),
-                    c.turn_seq, c.evidence_offset, c.rule_version, c.candidate_kind,
-                    c.topic_key, c.claim_text, c.created_at
-             FROM experience_candidates c
-             LEFT JOIN messages m
-               ON m.host = c.host AND m.source_id = c.source_id
-              AND m.session_id = c.session_id AND m.byte_offset = c.evidence_offset
-             LEFT JOIN actions a
-               ON a.host = c.host AND a.source_id = c.source_id
-              AND a.session_id = c.session_id AND a.evidence_offset = c.evidence_offset
-             WHERE c.repo_id = ?1 AND c.worktree_id = ?2 AND c.status = 'active' AND c.topic_key IS NULL
-               AND c.candidate_kind LIKE 'inferred:%'
-             ORDER BY c.created_at ASC, c.host ASC, c.source_id ASC, c.session_id ASC, c.turn_seq ASC, c.evidence_offset ASC"
-        }
+    mut on_row: F,
+) -> Result<(), RsvuError>
+where
+    F: FnMut(StoredCandidateRow) -> Result<(), RsvuError>,
+{
+    let tier_pred = if local_wt.is_some() {
+        "c.worktree_id = ?2 AND c.candidate_kind LIKE 'inferred:%'"
+    } else {
+        "c.candidate_kind LIKE 'confirmed:%'"
     };
-    let mut stmt = tx.prepare(sql).map_err(map_tx_err)?;
-    let raw_vec = match (local_wt, topic_opt) {
-        (None, Some(t)) => collect_rows(&mut stmt, params![repo_id.as_str(), t])?,
-        (Some(wt), Some(t)) => collect_rows(&mut stmt, params![repo_id.as_str(), wt.as_str(), t])?,
-        (None, None) => collect_rows(&mut stmt, params![repo_id.as_str()])?,
-        (Some(wt), None) => collect_rows(&mut stmt, params![repo_id.as_str(), wt.as_str()])?,
+    let topic_pred = match (local_wt.is_some(), topic_opt.is_some()) {
+        (false, true) => "c.topic_key = ?2",
+        (true, true) => "c.topic_key = ?3",
+        (_, false) => "c.topic_key IS NULL",
     };
-    let mut out = Vec::with_capacity(raw_vec.len());
-    for (r_id, w_id, h, s_id, sess, mid, seq, off, rv, kind_str, tk, claim, ts) in raw_vec {
+    let sql = format!(
+        "SELECT c.repo_id, c.worktree_id, c.host, c.source_id, c.session_id,
+                COALESCE(m.message_id, a.action_id, 'off-' || c.evidence_offset),
+                c.turn_seq, c.evidence_offset, c.rule_version, c.candidate_kind,
+                c.topic_key, c.claim_text, c.created_at
+         FROM experience_candidates c
+         LEFT JOIN messages m
+           ON m.host = c.host AND m.source_id = c.source_id
+          AND m.session_id = c.session_id AND m.byte_offset = c.evidence_offset
+         LEFT JOIN actions a
+           ON a.host = c.host AND a.source_id = c.source_id
+          AND a.session_id = c.session_id AND a.evidence_offset = c.evidence_offset
+         WHERE c.repo_id = ?1 AND c.status = 'active' AND {tier_pred} AND {topic_pred}
+         ORDER BY c.created_at ASC, c.host ASC, c.source_id ASC, c.session_id ASC, c.turn_seq ASC, c.evidence_offset ASC"
+    );
+    let mut stmt = tx.prepare(&sql).map_err(map_tx_err)?;
+    match (local_wt, topic_opt) {
+        (None, Some(t)) => {
+            stream_candidate_rows(&mut stmt, params![repo_id.as_str(), t], &mut on_row)
+        }
+        (Some(wt), Some(t)) => stream_candidate_rows(
+            &mut stmt,
+            params![repo_id.as_str(), wt.as_str(), t],
+            &mut on_row,
+        ),
+        (None, None) => stream_candidate_rows(&mut stmt, params![repo_id.as_str()], &mut on_row),
+        (Some(wt), None) => stream_candidate_rows(
+            &mut stmt,
+            params![repo_id.as_str(), wt.as_str()],
+            &mut on_row,
+        ),
+    }
+}
+
+fn stream_candidate_rows<F>(
+    stmt: &mut rusqlite::Statement<'_>,
+    p: impl rusqlite::Params,
+    on_row: &mut F,
+) -> Result<(), RsvuError>
+where
+    F: FnMut(StoredCandidateRow) -> Result<(), RsvuError>,
+{
+    let mut rows = stmt.query(p).map_err(map_tx_err)?;
+    while let Some(r) = rows.next().map_err(map_tx_err)? {
+        let kind_str: String = r.get(9).map_err(map_tx_err)?;
         let Some((conf, pol)) = CandidatePolarity::decode_kind(&kind_str) else {
             continue;
         };
-        out.push(StoredCandidateRow {
-            repo_id: r_id,
-            worktree_id: w_id,
-            host: h,
-            source_id: s_id,
-            session_id: sess,
-            message_id: mid,
+        let seq: i64 = r.get(6).map_err(map_tx_err)?;
+        let off: i64 = r.get(7).map_err(map_tx_err)?;
+        let rv: i64 = r.get(8).map_err(map_tx_err)?;
+        on_row(StoredCandidateRow {
+            repo_id: r.get(0).map_err(map_tx_err)?,
+            worktree_id: r.get(1).map_err(map_tx_err)?,
+            host: r.get(2).map_err(map_tx_err)?,
+            source_id: r.get(3).map_err(map_tx_err)?,
+            session_id: r.get(4).map_err(map_tx_err)?,
+            message_id: r.get(5).map_err(map_tx_err)?,
             turn_seq: u32::try_from(seq).unwrap_or(0),
             evidence_offset: u64::try_from(off).unwrap_or(0),
             rule_version: u32::try_from(rv).unwrap_or(1),
             confirmation: conf,
             polarity: pol,
-            topic_key: tk,
-            claim_text: claim,
-            created_at: ts,
-        });
+            topic_key: r.get(10).map_err(map_tx_err)?,
+            claim_text: r.get(11).map_err(map_tx_err)?,
+            created_at: r.get(12).map_err(map_tx_err)?,
+        })?;
     }
-    Ok(out)
+    Ok(())
 }
 
-type RawCandTuple = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    i64,
-    String,
-    Option<String>,
-    String,
-    i64,
-);
-
-fn collect_rows(
-    stmt: &mut rusqlite::Statement<'_>,
-    p: impl rusqlite::Params,
-) -> Result<Vec<RawCandTuple>, RsvuError> {
-    let rows = stmt
-        .query_map(p, |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-                r.get(10)?,
-                r.get(11)?,
-                r.get(12)?,
-            ))
-        })
+pub(crate) fn find_next_confirmed_milestone(
+    tx: &Connection,
+    repo_id: &RepoId,
+    topic_str: &str,
+    after_key: &ChronologicalKey,
+) -> Result<Option<(ChronologicalKey, String, i64)>, RsvuError> {
+    let mut st = tx
+        .prepare_cached(
+            "SELECT d.decision_id, e.created_at, e.host, e.source_id, e.session_id,
+                    COALESCE(c.turn_seq, 0), e.evidence_offset
+             FROM decisions d
+             JOIN decision_evidence e ON e.decision_id = d.decision_id
+             LEFT JOIN experience_candidates c
+               ON c.repo_id = d.repo_id
+              AND c.host = e.host
+              AND c.source_id = e.source_id
+              AND c.session_id = e.session_id
+              AND c.evidence_offset = e.evidence_offset
+             WHERE d.repo_id = ?1
+               AND d.scope_kind = 'repo'
+               AND d.topic_key = ?2
+               AND (e.created_at, e.host, e.source_id, e.session_id, COALESCE(c.turn_seq, 0), e.evidence_offset)
+                   > (?3, ?4, ?5, ?6, ?7, ?8)
+             ORDER BY e.created_at ASC, e.host ASC, e.source_id ASC, e.session_id ASC,
+                      COALESCE(c.turn_seq, 0) ASC, e.evidence_offset ASC
+             LIMIT 1",
+        )
         .map_err(map_tx_err)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)
+    st.query_row(
+        params![
+            repo_id.as_str(),
+            topic_str,
+            after_key.created_at,
+            after_key.host,
+            after_key.source_id,
+            after_key.session_id,
+            i64::from(after_key.turn_seq),
+            i64::try_from(after_key.evidence_offset).unwrap_or(i64::MAX),
+        ],
+        |r| {
+            let did: String = r.get(0)?;
+            let ts: i64 = r.get(1)?;
+            let seq: i64 = r.get(5)?;
+            let off: i64 = r.get(6)?;
+            Ok((
+                ChronologicalKey {
+                    created_at: ts,
+                    host: r.get(2)?,
+                    source_id: r.get(3)?,
+                    session_id: r.get(4)?,
+                    turn_seq: u32::try_from(seq.max(0)).unwrap_or(0),
+                    evidence_offset: u64::try_from(off.max(0)).unwrap_or(0),
+                },
+                did,
+                ts,
+            ))
+        },
+    )
+    .optional()
+    .map_err(map_tx_err)
 }
 
 pub(crate) fn list_repo_decision_worktrees(
@@ -312,12 +355,10 @@ pub(crate) fn list_repo_decision_worktrees(
              WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id IS NOT NULL",
         )
         .map_err(map_tx_err)?;
-    let rows = st
-        .query_map(params![repo_id.as_str()], |r| r.get::<_, String>(0))
-        .map_err(map_tx_err)?;
+    let mut rows = st.query(params![repo_id.as_str()]).map_err(map_tx_err)?;
     let mut out = BTreeSet::new();
-    for item in rows {
-        out.insert(item.map_err(map_tx_err)?);
+    while let Some(r) = rows.next().map_err(map_tx_err)? {
+        out.insert(r.get::<_, String>(0).map_err(map_tx_err)?);
     }
     Ok(out)
 }
@@ -334,118 +375,97 @@ pub(crate) fn list_topic_candidate_worktrees(
                AND candidate_kind LIKE 'inferred:%'",
         )
         .map_err(map_tx_err)?;
-    let rows = st
-        .query_map(params![repo_id.as_str(), topic_str], |r| {
-            r.get::<_, String>(0)
-        })
+    let mut rows = st
+        .query(params![repo_id.as_str(), topic_str])
         .map_err(map_tx_err)?;
     let mut out = BTreeSet::new();
-    for item in rows {
-        out.insert(item.map_err(map_tx_err)?);
+    while let Some(r) = rows.next().map_err(map_tx_err)? {
+        out.insert(r.get::<_, String>(0).map_err(map_tx_err)?);
     }
     Ok(out)
 }
 
-pub(crate) fn snapshot_decisions_digest(
+pub(crate) fn snapshot_topics_digest(
     tx: &Connection,
     repo_id: &RepoId,
     local_wt: Option<&WorktreeId>,
+    affected_topics: &BTreeSet<Option<String>>,
 ) -> Result<String, RsvuError> {
     let mut hasher = Sha256::new();
-    let sql = if local_wt.is_some() {
-        "SELECT d.decision_id, d.status, COALESCE(d.superseded_by, ''), d.valid_from,
-                COALESCE(d.valid_until, -1), d.summary_text,
-                COALESCE(e.host, ''), COALESCE(e.source_id, ''), COALESCE(e.session_id, ''),
-                COALESCE(e.message_id, ''), COALESCE(e.evidence_offset, -1), COALESCE(e.created_at, -1)
-         FROM decisions d
-         LEFT JOIN decision_evidence e ON e.decision_id = d.decision_id
-         WHERE d.repo_id = ?1 AND d.scope_kind = 'worktree' AND d.worktree_id = ?2
-         ORDER BY d.decision_id ASC, e.created_at ASC, e.evidence_offset ASC"
+    let scope_cond = if local_wt.is_some() {
+        "d.scope_kind = 'worktree' AND d.worktree_id = ?2 AND d.topic_key IS ?3"
     } else {
+        "d.scope_kind = 'repo' AND d.topic_key IS ?2"
+    };
+    let sql = format!(
         "SELECT d.decision_id, d.status, COALESCE(d.superseded_by, ''), d.valid_from,
                 COALESCE(d.valid_until, -1), d.summary_text,
                 COALESCE(e.host, ''), COALESCE(e.source_id, ''), COALESCE(e.session_id, ''),
                 COALESCE(e.message_id, ''), COALESCE(e.evidence_offset, -1), COALESCE(e.created_at, -1)
          FROM decisions d
          LEFT JOIN decision_evidence e ON e.decision_id = d.decision_id
-         WHERE d.repo_id = ?1 AND d.scope_kind = 'repo'
+         WHERE d.repo_id = ?1 AND {scope_cond}
          ORDER BY d.decision_id ASC, e.created_at ASC, e.evidence_offset ASC"
-    };
-    type DigRow = (
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        String,
-        String,
-        String,
-        String,
-        String,
-        i64,
-        i64,
     );
-    let mut st = tx.prepare(sql).map_err(map_tx_err)?;
-    let map_dig = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DigRow> {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-            r.get(6)?,
-            r.get(7)?,
-            r.get(8)?,
-            r.get(9)?,
-            r.get(10)?,
-            r.get(11)?,
-        ))
-    };
-    let rows: Vec<DigRow> = if let Some(wt) = local_wt {
-        st.query_map(params![repo_id.as_str(), wt.as_str()], map_dig)
-            .map_err(map_tx_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_tx_err)?
-    } else {
-        st.query_map(params![repo_id.as_str()], map_dig)
-            .map_err(map_tx_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_tx_err)?
-    };
-    for (did, st_s, sup, vf, vu, sum, eh, es, esess, emid, eoff, ets) in rows {
-        hasher.update(
-            format!("{did}|{st_s}|{sup}|{vf}|{vu}|{sum}|{eh}|{es}|{esess}|{emid}|{eoff}|{ets}\n")
-                .as_bytes(),
-        );
+    let mut st = tx.prepare_cached(&sql).map_err(map_tx_err)?;
+    for topic_opt in affected_topics {
+        hasher.update(b"\x1e");
+        hasher.update(topic_opt.as_deref().unwrap_or("<null>").as_bytes());
+        hasher.update(b"\n");
+        let t_param = topic_opt.as_deref();
+        match local_wt {
+            Some(wt) => stream_digest_rows(
+                &mut st,
+                params![repo_id.as_str(), wt.as_str(), t_param],
+                &mut hasher,
+            )?,
+            None => stream_digest_rows(&mut st, params![repo_id.as_str(), t_param], &mut hasher)?,
+        }
     }
     Ok(hex_sha256(hasher))
 }
 
-pub(crate) fn deterministic_decision_id(scope: DecisionScope, cand: &StoredCandidateRow) -> String {
-    let mut h = Sha256::new();
-    h.update(scope.as_sql().as_bytes());
-    h.update(b"\x1f");
-    h.update(cand.repo_id.as_bytes());
-    h.update(b"\x1f");
-    if scope == DecisionScope::Worktree {
-        h.update(cand.worktree_id.as_bytes());
+fn stream_digest_rows(
+    st: &mut rusqlite::Statement<'_>,
+    p: impl rusqlite::Params,
+    hasher: &mut Sha256,
+) -> Result<(), RsvuError> {
+    let mut rows = st.query(p).map_err(map_tx_err)?;
+    while let Some(r) = rows.next().map_err(map_tx_err)? {
+        for idx in 0..12_usize {
+            if idx > 0 {
+                hasher.update(b"|");
+            }
+            if matches!(idx, 3 | 4 | 10 | 11) {
+                hasher.update(r.get::<_, i64>(idx).map_err(map_tx_err)?.to_le_bytes());
+            } else {
+                hasher.update(r.get::<_, String>(idx).map_err(map_tx_err)?.as_bytes());
+            }
+        }
+        hasher.update(b"\n");
     }
-    h.update(b"\x1f");
-    h.update(cand.topic_key.as_deref().unwrap_or("").as_bytes());
-    h.update(b"\x1f");
-    h.update(cand.host.as_bytes());
-    h.update(b"\x1f");
-    h.update(cand.source_id.as_bytes());
-    h.update(b"\x1f");
-    h.update(cand.session_id.as_bytes());
-    h.update(b"\x1f");
-    h.update(cand.turn_seq.to_le_bytes());
-    h.update(b"\x1f");
-    h.update(cand.evidence_offset.to_le_bytes());
-    h.update(b"\x1f");
-    h.update(cand.rule_version.to_le_bytes());
-    format!("dec-{}", &hex_sha256(h)[..24])
+    Ok(())
+}
+
+pub(crate) fn deterministic_decision_id(scope: DecisionScope, cand: &StoredCandidateRow) -> String {
+    let wt_bytes = if scope == DecisionScope::Worktree {
+        cand.worktree_id.as_bytes()
+    } else {
+        b""
+    };
+    let digest = sha256_parts(&[
+        scope.as_sql().as_bytes(),
+        cand.repo_id.as_bytes(),
+        wt_bytes,
+        cand.topic_key.as_deref().unwrap_or("").as_bytes(),
+        cand.host.as_bytes(),
+        cand.source_id.as_bytes(),
+        cand.session_id.as_bytes(),
+        &cand.turn_seq.to_le_bytes(),
+        &cand.evidence_offset.to_le_bytes(),
+        &cand.rule_version.to_le_bytes(),
+    ]);
+    format!("dec-{}", &digest[..24])
 }
 
 fn hex_sha256(hasher: Sha256) -> String {

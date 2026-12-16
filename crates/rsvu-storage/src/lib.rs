@@ -7,6 +7,7 @@ pub mod external_records;
 pub mod external_wal;
 pub mod external_wal_backup;
 pub(crate) mod external_wal_pk;
+pub mod external_wal_read;
 pub mod external_wal_sync;
 pub(crate) mod external_wal_tx;
 pub(crate) mod ingest_actions;
@@ -30,6 +31,7 @@ pub use external_wal::{
     open_external_readonly, validate_sql_ident,
 };
 pub use external_wal_backup::BackupFallbackPolicy;
+pub use external_wal_read::{ExternalTableReadQuery, stream_external_table_pages};
 pub use external_wal_sync::{
     ExternalKvPrefixQuery, read_external_kv_prefix_rows, sync_external_sqlite_source,
 };
