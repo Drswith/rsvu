@@ -10,10 +10,10 @@
 
 在多窗口、多客户端并行的 Coding Agent 日常负载下，本地记忆系统主要面临四类瓶颈：
 
-1. **多客户端并发内存膨胀**：传统架构下每个 `stdio` MCP 实例各自加载索引与运行时；在 402 会话（`1,029.91 MiB` `synth_v2` 高保真统计校准）规模下，**16 路并发（4 客户端 × 4 窗口）** 时旧版驻留达 **`339.25 MiB`**（在真实多月历史 `experience.gob` 更大时可进一步膨胀）。`rsvu` 将前端拆分为零 Tokio、基于 `poll(2)` 的超薄 `mcp-stdio` 转发进程（单进程 `<= 1.88 MiB`），全部客户端共享单一 `rsvu daemon`（空闲期 `5.61 MiB`；活跃查询/入库高峰可驻留至 `~134.8 MiB`，不随窗口数线性倍增）：
+1. **多客户端并发内存膨胀**：传统架构下每个 `stdio` MCP 实例各自加载索引与运行时；在 402 会话（`1,029.91 MiB` `synth_v2` 高保真统计校准）规模下，**16 路并发（4 客户端 × 4 窗口）** 时旧版驻留达 **`341.76 MiB`**（在真实多月历史 `experience.gob` 更大时可进一步膨胀）。`rsvu` 将前端拆分为零 Tokio、基于 `poll(2)` 的超薄 `mcp-stdio` 转发进程（单进程 `<= 1.81 MiB`），全部客户端共享单一 `rsvu daemon`（空闲期 `5.97 MiB`；活跃查询期合并约 `~21.1 MiB`，不随窗口数线性倍增）：
    * **4 路四宿主并发**（Codex / Cursor / Claude Code / OpenCode，冻结基线）：合计 **`12.21 MiB`**（Daemon `5.04 MiB` + 单转发 ≤ `1.82 MiB`）
-   * **16 路高并发多窗口**（4 宿主 × 4 窗口，`1,029.91 MiB` 语料）：合计 **`34.91 MiB`**（线性增量仅约 `1.8 MiB / 路`，对比减少 **9.7×**）
-2. **内存尖峰受控与长会话断点续读**：`rsvu` 采用流式 `ByteOffset` 断点续读 + **前缀冻结滑窗** + `TopicKey` 跨窗口归并，配合 SQLite `sqlite3_hard_heap_limit64`（32 MiB 硬上限）与折半重试；在 `1,029.91 MiB` 语料全量冷建库时峰值内存受控在 **`47.17 MiB`**（对比旧版 `927.42 MiB` 降低 **19.7×**）；向 **`14.01 MiB` 已建库长会话**尾部追加一轮交互仅需 **`75.81 ms` / `15.58 MiB`**（对比旧版全量重解析 `2,376.20 ms` / `164.11 MiB`，**31.3× 更快**）。同时需注意：**单写者冷建库耗时（`71.69 s` vs `28.63 s`）高于多核并行的旧版**，且 `S1_search` 低频精确词查询 P50（`122.46 ms` vs `41.77 ms`）当前慢于旧版（详见下文第 2 节与「已知局限」）。
+   * **16 路高并发多窗口**（4 宿主 × 4 窗口，`1,029.91 MiB` 语料）：合计 **`34.87 MiB`**（线性增量仅约 `1.8 MiB / 路`，对比减少 **9.8×**）
+2. **内存尖峰受控与长会话断点续读**：`rsvu` 采用流式 `ByteOffset` 断点续读 + **前缀冻结滑窗** + `TopicKey` 跨窗口归并，配合 SQLite `sqlite3_hard_heap_limit64`（32 MiB 硬上限）与折半重试；在 `1,029.91 MiB` 语料全量冷建库（已含 `custom_tool_call*`、`list`/`str_json` 与 64 KiB 截断存储）时峰值内存受控在 **`37.08 MiB`**（对比旧版 `934.08 MiB` 降低 **25.2×**）；向 **`14.01 MiB` 已建库长会话**尾部追加一轮交互仅需 **`74.15 ms` / `11.25 MiB`**（对比旧版全量重解析 `2,320.79 ms` / `146.45 MiB`，**31.3× 更快**）。同时需注意：**单写者冷建库耗时（`189.79 s` vs `27.92 s`）、新增 `19.99 MiB` 超长会话首导耗时（`3,181.63 ms` vs `2,483.34 ms`）与 `S1_search` 低频词 P50（`78.61 ms` vs `41.35 ms`）高于/慢于多核旧版**（详见下文第 2 节与「已知局限」）。
 3. **跨项目缓存雪崩**：旧版以全局索引文件修改时间判断缓存失效，其他项目的写入会触发当前项目缓存失效。`rsvu` 将作用域严格收敛到规范化的 `(RepoId, WorktreeId)`，缓存绑定 `(ProjectVersion, RuleVersion)`，无关项目写入 **0 次重载**，2×/5× 无关历史扩充下 Hook 扫描行数恒定为 `18` 行。
 4. **误注入与反向提醒**：通过说话人/引用/否定/恢复生命周期识别 + 证据链原文锚点，`rsvu` 消除了 13 类已知旧版误判，在 `110` 例非空库分层负样本上达到 **`0.0%` 误注入率**与 **`100%` 显式决策 Top-5 召回**。
 
@@ -39,7 +39,7 @@
 
 ### 2. 公开可复现 402 会话（`1,029.91 MiB` `synth_v2` 统计校准 Coding Agent 语料）大库对比
 
-> **口径、校准依据与一键复现**：由 [`run_synthetic_scale_bench.py`](scripts/bench/run_synthetic_scale_bench.py) 经 [`synth/`](scripts/bench/synth/) 在 `/tmp` 确定性生成（`402` 份合成 Codex JSONL，总计 `1,029.91 MiB`、可提取消息 `25,211` 条（`24.48 msg/MiB`）、工具调用 `10,491` 次（`10.19 action/MiB`）、`80` 条决策，覆盖 `134` 个隔离 git 仓库，`seed=20261216`）。语料结构与分布（`P50=574.4 KiB / P90=3.85 MiB / P95=8.54 MiB`）严格依据脱敏后的只读比例配置 [`calibration_profile.json`](scripts/bench/synth/calibration_profile.json) 与 [`schema_skeleton.json`](scripts/bench/synth/schema_skeleton.json) 生成（零绝对规模数、零真实文本/路径），并通过 `17/20` 项软门禁（`G1=True / G4=True / soft_mean=0.925`）。所有查询词（`S1_search`、`S1_highfreq`、`S2`）均由目标仓语料按确定性文档频率规则自动筛选，零硬编码凑分词。
+> **口径、校准依据与一键复现**：由 [`run_synthetic_scale_bench.py`](scripts/bench/run_synthetic_scale_bench.py) 经 [`synth/`](scripts/bench/synth/) 在 `/tmp` 确定性生成（`402` 份合成 Codex JSONL，总计 `1,029.91 MiB`、已全量解析消息 `43,963` 条（`42.69 msg/MiB`）、工具调用 `29,243` 次（`28.39 action/MiB`）、`224` 条决策，覆盖 `134` 个隔离 git 仓库，`seed=20261216`）。语料结构与分布（`P50=574.4 KiB / P90=3.85 MiB / P95=8.54 MiB`）严格依据脱敏后的只读比例配置 [`calibration_profile.json`](scripts/bench/synth/calibration_profile.json) 与 [`schema_skeleton.json`](scripts/bench/synth/schema_skeleton.json) 生成（零绝对规模数、零真实文本/路径），并通过 `17/20` 项软门禁（`G1=True / G4=True / soft_mean=0.925`）。所有查询词（`S1_search`、`S1_highfreq`、`S2`）均由目标仓语料按确定性文档频率规则自动筛选，零硬编码凑分词。
 >
 > **同口径测量说明**：下文 8 项查询、钩子与增量更新场景严格每组 **`N=20`** 次独立测量；凡经共享 Daemon 执行的 IPC 场景，**`rsvu` 内存与 CPU 均按 `CLI + 共享 Daemon` 合并计入**（其中共享 Daemon 可同时服务全机多个并发窗口，不按连接数线性倍增）。首次 ~1 GiB 全量冷建库作为初始化观测（`N=1`，可用 `--runs-cold-build K` 重复）单独列出。完整数据见 [`synthetic_realistic_report.md`](baselines/synthetic_scale/synthetic_realistic_report.md) 与 [`synthetic_realistic_summary.json`](baselines/synthetic_scale/synthetic_realistic_summary.json)。
 >
@@ -51,23 +51,23 @@
 
 | 场景 | `rsvu` 耗时 | `rsvu` 峰值内存 & 磁盘产物 | `deja v0.25.5` 耗时 | `deja` 峰值内存 & 磁盘产物 | 权衡说明 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| 首次全量建库 (`402` 会话 / `1,029.91 MiB`, `N=1`) | 71.69 s | **47.17 MiB**（DB `220.39 MiB`，总索引 `18.89 MiB`） | **28.63 s** | 927.42 MiB（索引 `147.81 MiB` / `experience.gob` `13.98 MiB`） | **旧版多核建库快 2.5×**；`rsvu` 单写者峰值低 **19.7×**（含 PR #20 5 索引 `1.93 MiB` / `0.87%`；注：`custom_tool_call*` 暂未解析） |
+| 首次全量建库 (`402` 会话 / `1,029.91 MiB`, `N=1`) | 189.79 s | **37.08 MiB**（DB `459.82 MiB`，总索引 `38.47 MiB`） | **27.92 s** | 934.08 MiB（索引 `147.81 MiB` / `experience.gob` `13.98 MiB`） | **旧版多核建库快 6.8×**；`rsvu` 单写者峰值低 **25.2×**（含 PR #20 5 索引 `5.31 MiB` / `1.16%`，全量含 `custom_tool_call*` 解析） |
 
 #### 日常工作负载：查询、钩子、增量与 16 路并发（每组 `N=20`，IPC 含共享 Daemon）
 
 | 场景 | `rsvu` P50 / P95 | `rsvu` 同口径峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 | 备注（含优势与劣势场景） |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `S1_search` 目标仓低频技术词 (`anchor_*`, `N=20`, IPC) | 122.46 / 144.49 ms | 136.80 MiB（CLI `2.03` + Daemon `134.78`） | **41.77 / 45.58 ms** | **24.13 MiB** | **旧版精确检索 P50 快 2.9× 且峰值更低**（`rsvu` 受单页缓存驻留及 FTS5 全文排序开销影响） |
-| `S1_highfreq` 高频通用词 (`keep`/`report` 等, `N=20`, IPC) | **53.70 / 58.01 ms**（`0` 超时） | 136.83 MiB（CLI `2.05` + Daemon `134.78`） | 663.92 / 1,340.56 ms | 132.30 MiB | P50 快 **12.4×**、P95 快 **23.1×**；极端密度下存在 3s 超时风险（见 `DRS-219`） |
-| `S2_hook_cold` 冷钩子 (`N=20`, 独立进程) | **12.46 / 14.20 ms** | **2.74 MiB** | 132.33 / 137.03 ms | 129.64 MiB | P50 快 **10.6×**，内存低 **47.4×**（`items P50=5.0`） |
-| `S2_hook_warm` 热钩子 (`N=20`, IPC) | **11.84 / 13.58 ms** | 136.72 MiB（CLI `1.97` + Daemon `134.78`） | 104.05 / 107.54 ms | **42.66 MiB** | P50 快 **8.8×**（`items P50=5.0`；共享 Daemon 含活跃页缓存） |
-| `S3_cross_project` 跨项目隔离 (`N=20`, IPC) | **12.15 / 13.33 ms**（0 重载） | **126.05 MiB**（CLI `1.99` + Daemon `124.11`） | 132.98 / 136.50 ms | 128.83 MiB | P50 快 **10.9×**，无关项目写入 **0 次缓存重载** |
-| `S4a_tail_append` `14.01 MiB` 长会话尾部追加 (`N=20`) | **75.81 / 96.79 ms** | **15.58 MiB** | 2,376.20 / 2,459.98 ms | 164.11 MiB | **`rsvu` 31.3× 更快**，内存低 **10.5×**（`ByteOffset` 断点续读） |
-| `S4b_new_session` 新增 `0.99 MiB` 会话 (`N=20`) | **74.41 / 77.30 ms** | **8.03 MiB** | 990.95 / 1,030.03 ms | 131.20 MiB | **`rsvu` 快 13.3×**，内存低 **16.3×** |
-| `S4c_new_long_session` 新增 `19.99 MiB` 长会话首导 (`N=20`) | **1,485.42 / 1,497.26 ms** | **24.53 MiB** | 2,537.14 / 2,563.50 ms | 162.41 MiB | **`rsvu` 快 1.7×**，峰值内存低 **6.6×** |
-| **16 路并发 MCP**（4 宿主 × 4 窗口，30s） | —（空闲 CPU `0.0%`） | **34.91 MiB**（Daemon `5.61` + 单转发 ≤ `1.88`） | —（空闲 CPU `0.0%`） | **339.25 MiB**（单路 ≤ `22.25`） | **并发驻留低 9.7×** |
+| `S1_search` 目标仓低频技术词 (`anchor_*`, `N=20`, IPC) | 78.61 / 83.53 ms | **21.13 MiB**（CLI `2.00` + Daemon `19.14`） | **41.35 / 44.50 ms** | 23.69 MiB | **旧版精确检索 P50 快 1.9×**，`rsvu` 内存略低（`21.13` vs `23.69 MiB`） |
+| `S1_highfreq` 高频通用词 (`keep`/`report` 等, `N=20`, IPC) | **57.36 / 67.14 ms**（`0` 超时） | **21.14 MiB**（CLI `2.02` + Daemon `19.14`） | 660.79 / 1,337.35 ms | 133.63 MiB | P50 快 **11.5×**、P95 快 **19.9×**、内存低 **6.3×**；极端密度超时风险见 `DRS-219` |
+| `S2_hook_cold` 冷钩子 (`N=20`, 独立进程) | **12.46 / 13.42 ms** | **2.86 MiB** | 131.26 / 137.67 ms | 130.49 MiB | P50 快 **10.5×**，内存低 **45.6×**（`items P50=5.0`） |
+| `S2_hook_warm` 热钩子 (`N=20`, IPC) | **11.54 / 12.64 ms** | **21.09 MiB**（CLI `1.97` + Daemon `19.14`） | 104.50 / 108.44 ms | 42.05 MiB | P50 快 **9.1×**，合并内存低 **2.0×**（`items P50=5.0`） |
+| `S3_cross_project` 跨项目隔离 (`N=20`, IPC) | **12.02 / 13.48 ms**（0 重载） | **21.08 MiB**（CLI `1.99` + Daemon `19.13`） | 133.38 / 138.48 ms | 129.59 MiB | P50 快 **11.1×**，内存低 **6.1×**，无关项目写入 **0 次缓存重载** |
+| `S4a_tail_append` `14.01 MiB` 长会话尾部追加 (`N=20`) | **74.15 / 98.99 ms** | **11.25 MiB** | 2,320.79 / 2,371.44 ms | 146.45 MiB | **`rsvu` 31.3× 更快**，内存低 **13.0×**（`ByteOffset` 断点续读） |
+| `S4b_new_session` 新增 `0.99 MiB` 会话 (`N=20`) | **149.76 / 157.92 ms** | **12.13 MiB** | 969.16 / 1,094.03 ms | 131.50 MiB | **`rsvu` 快 6.5×**，内存低 **10.8×** |
+| `S4c_new_long_session` 新增 `19.99 MiB` 长会话首导 (`N=20`) | 3,181.63 / 3,328.90 ms | **23.25 MiB** | **2,483.34 / 2,536.63 ms** | 157.85 MiB | **旧版快 1.3×**（`rsvu` 单写者需全量脱敏、FTS5 与滑窗建库），`rsvu` 峰值低 **6.8×** |
+| **16 路并发 MCP**（4 宿主 × 4 窗口，30s） | —（空闲 CPU `0.0%`） | **34.87 MiB**（Daemon `5.97` + 单转发 ≤ `1.81`） | —（空闲 CPU `0.0%`） | **341.76 MiB**（单路 ≤ `22.66`） | **并发驻留低 9.8×** |
 
-* **PR #20 复合索引写入与空间开销对照**：在 120 会话（`~196.6 MiB` DB）A/B 实测（`N=20`）中，新增的 5 条复合索引使总索引占用由 `3.83 MiB` 增至 `4.54 MiB`（`+0.66 MiB`，占全量 `1,029.91 MiB` `synth_v2` 语料库 `220.39 MiB` DB 的 `1.93 MiB / 0.87%`）；`S4a` P50 耗时从 `127.32 ms` 变为 `125.74 ms`，`S4b` 从 `408.05 ms` 变为 `393.79 ms`（事务内读取加速抵消了索引维护开销）。
+* **PR #20 复合索引写入与空间开销对照**：在 120 会话（`~196.6 MiB` DB）A/B 实测（`N=20`）中，新增的 5 条复合索引使总索引占用由 `3.83 MiB` 增至 `4.54 MiB`（`+0.66 MiB`，占全量 `1,029.91 MiB` `synth_v2` 语料库 `459.82 MiB` DB 的 `5.31 MiB / 1.16%`）；`S4a` P50 耗时从 `127.32 ms` 变为 `125.74 ms`，`S4b` 从 `408.05 ms` 变为 `393.79 ms`（事务内读取加速抵消了索引维护开销）。
 
 ---
 
@@ -170,7 +170,7 @@ rsvu migrate-legacy-policy --db "$DB"
 # 4. 导入旧版 notes.jsonl 与仓库记忆文件（存在时导入）
 rsvu import-legacy-assets --db "$DB" --legacy-data-dir ~/.local/share/deja --require-migrated-policy
 
-# 5. 构建 rsvu 本地索引（1 GiB 级 `synth_v2` 语料按上述基准约耗时 `~72 s`、SQLite DB 约占原日志 `21%` 磁盘空间；若全量为 `function_call` 重文本则比例更高）
+# 5. 构建 rsvu 本地索引（1 GiB 级 `synth_v2` 语料按上述全量解析基准约耗时 `~3 分钟`、SQLite DB 约占原日志 `45%` 磁盘空间；支持按需导入 Codex / Cursor / Claude / OpenCode）
 rsvu ingest-codex-dir --db "$DB" --dir ~/.codex/sessions --require-migrated-policy
 
 # 6. 单客户端备份 → 切换 → 单钩子互斥核验（支持 codex | cursor | claude-code | opencode）
@@ -190,12 +190,12 @@ rsvu cutover check-single-hook --client codex --client-dir ~/.codex --expect-mod
 
 ## 已知局限与架构权衡
 
-1. **首次全量建库较慢且 SQLite DB 体积大于轻量索引**：为守住单写者有界内存（`< 32 MiB` SQLite 硬堆上限）并保留脱敏正文 + 动作明细 + 全量 FTS5 倒排以支持毫秒级 `read-evidence` 追溯，`1,029.91 MiB` 语料全量冷建库需 **`71.69 s`**（`deja` 多核并发为 `28.63 s`），且 `rsvu.db` 占 **`220.39 MiB`**（对比 `deja` 索引目录 `147.81 MiB`），换取了建库峰值低 **19.7×**（`47.17 MiB` vs `927.42 MiB`）。
-2. **`custom_tool_call*`（约占工具调用字节的 80%）当前暂未解析**：[`codex_parser.rs`](crates/rsvu-ingest/src/codex_parser.rs) 目前提取 `function_call` / `function_call_output`（且仅字符串型 `output`），尚将新版 Codex CLI 的 `custom_tool_call` / `custom_tool_call_output` 与 `list` 结构输出视作忽略事件（后续版本单独跟踪）。`synth_v2` 如实保留了真实日志中上述记录占比（约 87%–90% 原始字节当前被解析器跳过），因此 `rsvu.db` 在此分布下体积与写入耗时同步偏小——这部分字节缺口来自未接入的记录类型，而非算法压缩。
-3. **长尾场景下 `S1_search` 延迟、高频通用词超时风险与 Daemon 活跃期内存**：
-   * 在包含真实长尾消息的 `synth_v2` 下，`S1_search` 目标仓低频词 P50 为 `122.46 ms`（慢于 `deja` 的 `41.77 ms`），且长生命周期 `rsvu daemon` 在连续读写与查询后合并峰值常驻可达 `126–137 MiB`（空闲期 16 路并发 MCP 仅 `34.91 MiB`）。
-   * [`SCOPED_FTS_SEARCH_SQL`](crates/rsvu-experience/src/search.rs#L86-L107) 对 `fts_messages` 全局倒排表执行 `ORDER BY bm25(fts_messages) ASC LIMIT 64`，在 `25k` 消息口径下 `S1_highfreq` P50 为 `53.70 ms`（`0` 超时），但在 `20 万+` 极端命中密度下仍存在触发 3 秒 `ipc_timeout` 降级的风险（Linear `DRS-219` 跟踪优化中）。
-4. **合成基准（`v1 -> v2`）方法与诚实边界**：`v2` 生成器通过只读比例配置 [`calibration_profile.json`](scripts/bench/synth/calibration_profile.json) 与结构骨架 [`schema_skeleton.json`](scripts/bench/synth/schema_skeleton.json) 对齐长尾分布、消息字节分布及工具容器比例，并通过确定性规则自动筛选查询词；其中 `deja` 产出的 `experience.gob` 为 `13.98 MiB`（在长期多仓库日常积累产生数百 MiB `experience.gob` 的真实重度环境中，旧版并发驻留与重解析开销会更高）。高保真重尾语料也在实测中提前暴露了 `rsvu search` 曾因未截断大正文而在 IPC 超过 512 KiB 失败的缺陷，已于 `DRS-221`（PR #22）通过 UTF-8 安全摘要截断修复。
+1. **首次全量建库较慢且 SQLite DB 体积大于轻量索引**：为守住单写者有界内存（`< 32 MiB` SQLite 硬堆上限）并保留脱敏正文 + 动作明细 + 全量 FTS5 倒排以支持毫秒级 `read-evidence` 追溯，`1,029.91 MiB` 语料全量冷建库（已于 `DRS-222` 补齐 `custom_tool_call*`、`list` / `str_json` 容器解析及 64 KiB 首尾安全截断）需 **`189.79 s`**（`deja` 多核并发为 `27.92 s`），且 `rsvu.db` 占 **`459.82 MiB`**（对比 `deja` 索引目录 `147.81 MiB`），换取了建库峰值低 **25.2×**（`37.08 MiB` vs `934.08 MiB`）。
+2. **首次导入全新 ~20 MiB 超长会话耗时略高于多核旧版**：`rsvu` 的 `ByteOffset` 优势主要体现在「已建库长会话的尾部追加」（`14.01 MiB` 追加一轮仅 `74.15 ms` / `11.25 MiB`）；若是一次性全量解析并写入此前从未入库的 **`19.99 MiB` 全新超长会话（`S4c`）**，`rsvu` 单写者耗时 **`3,181.63 ms`**（慢于多核并行的 `deja` `2,483.34 ms`），但峰值内存仍低 **6.8×**（`23.25 MiB` vs `157.85 MiB`）。
+3. **长尾场景下 `S1_search` 延迟与高频通用词超时风险**：
+   * 在全量开启 `custom_tool_call*`（含 `list` 与 64 KiB 截断存储）后的 `synth_v2` 下，`S1_search` 目标仓低频词 P50 为 `78.61 ms`（慢于 `deja` 的 `41.35 ms`，但合并内存 `21.13 MiB` 仍略低于 `23.69 MiB`）。
+   * [`SCOPED_FTS_SEARCH_SQL`](crates/rsvu-experience/src/search.rs#L86-L107) 对 `fts_messages` 全局倒排表执行 `ORDER BY bm25(fts_messages) ASC LIMIT 64`，在 `44k` 消息口径下 `S1_highfreq` P50 为 `57.36 ms`（`0` 超时），但在 `20 万+` 极端命中密度下仍存在触发 3 秒 `ipc_timeout` 降级的风险（Linear `DRS-219` 跟踪优化中）。
+4. **单条工具输出落库上限与合成基准（`v2`）方法边界**：[`codex_stage.rs`](crates/rsvu-ingest/src/codex_stage.rs) 在对完整工具输出先执行路径排除扫描后，会按 64 KiB 首尾保留上限截断落库（`evidence_offset` 仍精确指向 JSONL 原文偏移）。`v2` 生成器通过只读比例配置 [`calibration_profile.json`](scripts/bench/synth/calibration_profile.json) 与结构骨架 [`schema_skeleton.json`](scripts/bench/synth/schema_skeleton.json) 对齐长尾分布、消息字节分布及工具容器比例，并通过确定性规则自动筛选查询词；其中 `deja` 产出的 `experience.gob` 为 `13.98 MiB`（在长期多仓库日常积累产生数百 MiB `experience.gob` 的真实重度环境中，旧版并发驻留与重解析开销会更高）。高保真重尾语料也在实测中提前暴露了 `rsvu search` 曾因未截断大正文而在 IPC 超过 512 KiB 失败的缺陷，已于 `DRS-221`（PR #22）修复。
 
 ---
 

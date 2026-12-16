@@ -14,6 +14,7 @@ use crate::codex_state::{
     ActiveStreamState, EventStateDelta, is_excluded_call_id, record_excluded_call_id,
     record_excluded_inline_action,
 };
+use crate::codex_tool_parse::{MAX_STORED_TOOL_OUTPUT_BYTES, bound_tool_output_utf8};
 use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
 
 pub(crate) struct EventDelta {
@@ -350,8 +351,9 @@ pub(crate) fn apply_parsed_event(
             }
             let turn = TurnSeq::new(state.turn_seq);
             let mid = MessageId::parse(&id)?;
-            let (redacted_cow, _) = ctx.redactor.redact(&output);
-            let redacted_content = redacted_cow.into_owned();
+            let (redacted_full, _) = ctx.redactor.redact(&output);
+            let redacted_content =
+                bound_tool_output_utf8(&redacted_full, MAX_STORED_TOOL_OUTPUT_BYTES);
             let summary = build_compact_summary(&redacted_content, 240);
             let content_hash = hash_message_fields("tool", turn.as_u32(), &redacted_content);
 
