@@ -12,7 +12,7 @@ use super::jsonrpc::{JsonRpcFrameKind, JsonRpcId, classify_jsonrpc_line, parse_j
 use crate::client::IpcClient;
 use crate::protocol::{MAX_IPC_FRAME_BYTES, RequestContext};
 use crate::runtime_paths::RuntimePaths;
-use crate::upgrade::{UpgradePolicy, connect_or_upgrade_daemon};
+use crate::upgrade::{UpgradePolicy, connect_or_upgrade_daemon, verify_server_policy_info};
 
 /// Static non-recoverable reconnect failure categories triggering clean exit + stderr diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +85,10 @@ pub struct SocketCoreReconnector {
     pub reconnect_timeout: Duration,
     /// Optional daemon spawn/upgrade configuration.
     pub spawn_upgrade: Option<SpawnUpgradeConfig>,
+    /// Optional expected DB path enforced across reconnects.
+    pub expected_db_path: Option<PathBuf>,
+    /// When `true`, refuses reconnecting to daemons without migrated privacy policy.
+    pub require_migrated_policy: bool,
 }
 
 impl CoreReconnector for SocketCoreReconnector {
@@ -95,6 +99,8 @@ impl CoreReconnector for SocketCoreReconnector {
                 min_protocol: self.min_protocol,
                 max_protocol: self.max_protocol,
                 connect_timeout: self.reconnect_timeout,
+                expected_db_path: self.expected_db_path.clone(),
+                require_migrated_policy: self.require_migrated_policy,
                 ..UpgradePolicy::default()
             };
             connect_or_upgrade_daemon(
@@ -104,12 +110,24 @@ impl CoreReconnector for SocketCoreReconnector {
                 &policy,
             )
         } else {
-            IpcClient::connect(&self.socket_path, self.reconnect_timeout)
+            match IpcClient::connect(&self.socket_path, self.reconnect_timeout) {
+                Ok(mut c) => {
+                    match verify_server_policy_info(
+                        &mut c,
+                        self.expected_db_path.as_deref(),
+                        self.require_migrated_policy,
+                    ) {
+                        Ok(()) => Ok(c),
+                        Err(e) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            }
         };
 
         let client = match client {
             Ok(c) => c,
-            Err(RsvuError::ProtocolMismatch { .. }) => {
+            Err(RsvuError::ProtocolMismatch { .. }) | Err(RsvuError::InvalidDomainValue { .. }) => {
                 return ReconnectOutcome::FatalIncompatible(FatalReconnectReason::ProtocolMismatch);
             }
             Err(_) => return ReconnectOutcome::TransientUnavailable,

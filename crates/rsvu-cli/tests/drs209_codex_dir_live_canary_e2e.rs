@@ -324,3 +324,171 @@ fn ingest_codex_dir_and_live_cutover_hook_plus_mcp_flow() -> Result<(), Box<dyn 
     assert!(!codex_dir.join("hooks.json").exists());
     Ok(())
 }
+
+#[test]
+fn ingest_dir_distinct_roots_preserve_both_and_mcp_rejects_unverified_daemon()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    let repo_a = base.join("repo_a");
+    let repo_b = base.join("repo_b");
+    init_git(&repo_a)?;
+    init_git(&repo_b)?;
+
+    let root_a = base.join("roots/a/2026/12/16");
+    let root_b = base.join("roots/b/2026/12/16");
+    fs::create_dir_all(&root_a)?;
+    fs::create_dir_all(&root_b)?;
+    for (r_dir, repo, sess, tok) in [
+        (&root_a, &repo_a, "sess-a", "roottokalpha77"),
+        (&root_b, &repo_b, "sess-b", "roottokbeta88"),
+    ] {
+        fs::write(
+            r_dir.join("rollout-shared.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "timestamp": "2026-12-16T01:00:00Z",
+                    "type": "session_meta",
+                    "payload": { "id": sess, "cwd": repo }
+                }),
+                json!({
+                    "timestamp": "2026-12-16T01:00:02Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": format!("canonical rule `{tok}` always enforce isolation") }]
+                    }
+                })
+            ),
+        )?;
+    }
+
+    let rsvu_dir = base.join("rsvu_state");
+    fs::create_dir_all(&rsvu_dir)?;
+    let db_a = rsvu_dir.join("rsvu_a.db");
+    let db_b = rsvu_dir.join("rsvu_b.db");
+    let leg_cfg = base.join("leg_cfg");
+    let leg_idx = base.join("leg_idx");
+    fs::create_dir_all(&leg_cfg)?;
+    fs::create_dir_all(&leg_idx)?;
+    fs::write(leg_cfg.join("config.toml"), "exclude_projects = []\n")?;
+
+    for db in [&db_a, &db_b] {
+        run_ok(&["init-db", "--db", &db.to_string_lossy()])?;
+        run_ok(&[
+            "migrate-legacy-policy",
+            "--db",
+            &db.to_string_lossy(),
+            "--legacy-config-dir",
+            &leg_cfg.to_string_lossy(),
+            "--legacy-index-dir",
+            &leg_idx.to_string_lossy(),
+        ])?;
+    }
+
+    run_ok(&[
+        "ingest-codex-dir",
+        "--db",
+        &db_a.to_string_lossy(),
+        "--dir",
+        &base.join("roots/a").to_string_lossy(),
+        "--require-migrated-policy",
+    ])?;
+    run_ok(&[
+        "ingest-codex-dir",
+        "--db",
+        &db_a.to_string_lossy(),
+        "--dir",
+        &base.join("roots/b").to_string_lossy(),
+        "--require-migrated-policy",
+    ])?;
+
+    let q_a = run_ok(&[
+        "search",
+        "--db",
+        &db_a.to_string_lossy(),
+        "--cwd",
+        &repo_a.to_string_lossy(),
+        "--host",
+        "codex",
+        "--session",
+        "p-a",
+        "--query",
+        "roottokalpha77",
+    ])?;
+    assert!(!q_a["hits"].as_array().ok_or("hits_a")?.is_empty());
+
+    // Start daemon WITHOUT --require-migrated-policy on db_a: mcp-stdio requiring policy OR db_b must fail closed!
+    let rt_dir = rsvu_dir.join("rt");
+    fs::create_dir_all(&rt_dir)?;
+    let sock = rt_dir.join("rsvu.sock");
+    let mut unverified_daemon = Command::new(rsvu_bin())
+        .args([
+            "daemon",
+            "--runtime-dir",
+            &rt_dir.to_string_lossy(),
+            "--db",
+            &db_a.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let check_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let out1 = Command::new(rsvu_bin())
+            .args([
+                "mcp-stdio",
+                "--runtime-dir",
+                &rt_dir.to_string_lossy(),
+                "--host",
+                "codex",
+                "--cwd",
+                &repo_a.to_string_lossy(),
+                "--session",
+                "s1",
+                "--require-migrated-policy",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            !out1.status.success(),
+            "mcp-stdio must reject daemon without --require-migrated-policy"
+        );
+
+        let out2 = Command::new(rsvu_bin())
+            .args([
+                "mcp-stdio",
+                "--runtime-dir",
+                &rt_dir.to_string_lossy(),
+                "--spawn-db",
+                &db_b.to_string_lossy(),
+                "--host",
+                "codex",
+                "--cwd",
+                &repo_b.to_string_lossy(),
+                "--session",
+                "s2",
+                "--require-migrated-policy",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            !out2.status.success(),
+            "mcp-stdio must reject daemon serving wrong db_path"
+        );
+        Ok(())
+    })();
+
+    let _ = unverified_daemon.kill();
+    let _ = unverified_daemon.wait();
+    check_res
+}

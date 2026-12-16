@@ -613,7 +613,7 @@ def main() -> int:
         "live_hook_codex_all_20_hits": hook_hits == 20,
         "warm_cache_reloads_delta_zero": max_reloads_delta == 0,
         "live_mcp_stdio_recall_ok": mcp_ok,
-        "mcp_stdio_footprint_under_3_mib": 0.0 < mcp_footprint_mib <= 3.0,
+        "mcp_stdio_footprint_under_2_mib": 0.0 < mcp_footprint_mib <= 2.0,
         "rollback_byte_exact_and_legacy_only": (
             rollback_byte_exact
             and rb_json.get("all_sha256_matched") is True

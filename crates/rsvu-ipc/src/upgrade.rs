@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
@@ -30,6 +30,10 @@ pub struct UpgradePolicy {
     pub drain_timeout: Duration,
     /// Maximum time the coordinator waits for `daemon.lock` release after `DrainAndStop`.
     pub lock_release_timeout: Duration,
+    /// Optional expected SQLite database path verified against an existing or spawned daemon.
+    pub expected_db_path: Option<PathBuf>,
+    /// When `true`, refuses attaching unless daemon enforces and has migrated privacy rules.
+    pub require_migrated_policy: bool,
 }
 
 impl Default for UpgradePolicy {
@@ -41,7 +45,57 @@ impl Default for UpgradePolicy {
             connect_timeout: Duration::from_millis(2_000),
             drain_timeout: Duration::from_millis(1_500),
             lock_release_timeout: Duration::from_millis(2_000),
+            expected_db_path: None,
+            require_migrated_policy: false,
         }
+    }
+}
+
+/// Verifies daemon DB identity and privacy-migration enforcement against [`IpcRequest::ServerPolicyInfo`].
+pub fn verify_server_policy_info(
+    client: &mut IpcClient,
+    expected_db_path: Option<&Path>,
+    require_migrated_policy: bool,
+) -> Result<(), RsvuError> {
+    if expected_db_path.is_none() && !require_migrated_policy {
+        return Ok(());
+    }
+    match client.call(IpcRequest::ServerPolicyInfo)? {
+        IpcResponse::ServerPolicyInfo {
+            db_path,
+            require_migrated_policy: srv_required,
+            policy_migrated,
+        } => {
+            if let Some(expected) = expected_db_path {
+                let exp_canon =
+                    std::fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+                let raw_got = Path::new(&db_path);
+                let got_canon =
+                    std::fs::canonicalize(raw_got).unwrap_or_else(|_| raw_got.to_path_buf());
+                if exp_canon != got_canon {
+                    return Err(RsvuError::InvalidDomainValue {
+                        field: "daemon_db",
+                        reason: "running daemon is attached to a different database path"
+                            .to_owned(),
+                    });
+                }
+            }
+            if require_migrated_policy && (!srv_required || !policy_migrated) {
+                return Err(RsvuError::InvalidDomainValue {
+                    field: "privacy_migration",
+                    reason: "daemon does not enforce migrated privacy policy".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        IpcResponse::Error(err) => Err(RsvuError::Storage {
+            category: "server_policy_info",
+            detail: err.message,
+        }),
+        _ => Err(RsvuError::Storage {
+            category: "server_policy_info",
+            detail: "unexpected IPC response to ServerPolicyInfo".to_owned(),
+        }),
     }
 }
 
@@ -131,6 +185,11 @@ pub fn connect_or_upgrade_daemon<S: AsRef<OsStr>>(
                     ),
                 });
             }
+            verify_server_policy_info(
+                &mut client,
+                policy.expected_db_path.as_deref(),
+                policy.require_migrated_policy,
+            )?;
             Ok(client)
         }
     }
@@ -156,7 +215,17 @@ fn try_connect_checked(paths: &RuntimePaths, policy: &UpgradePolicy) -> ProbeOut
             if compare_semver(&server_version, &policy.client_version) == Ordering::Less {
                 ProbeOutcome::NeedsUpgrade
             } else {
-                ProbeOutcome::Compatible(client)
+                match verify_server_policy_info(
+                    &mut client,
+                    policy.expected_db_path.as_deref(),
+                    policy.require_migrated_policy,
+                ) {
+                    Ok(()) => ProbeOutcome::Compatible(client),
+                    Err(err @ RsvuError::InvalidDomainValue { .. }) => {
+                        ProbeOutcome::ProtocolIncompatible(err)
+                    }
+                    Err(_) => ProbeOutcome::UnavailableOrDraining,
+                }
             }
         }
         Err(err @ RsvuError::ProtocolMismatch { .. }) => ProbeOutcome::ProtocolIncompatible(err),

@@ -74,7 +74,7 @@ pub(crate) fn transform_nested_hooks(
         *groups = rewritten_groups;
     }
 
-    if count_nested_hooks_map(&hooks_map).1 == 0 {
+    if !event_nested_has_rsvu(&hooks_map, default_event) {
         let arr = hooks_map
             .entry(default_event.to_owned())
             .or_insert_with(|| Value::Array(Vec::new()));
@@ -138,7 +138,7 @@ pub(crate) fn transform_flat_cursor_hooks(
         *entries = kept;
     }
 
-    if count_flat_cursor_hooks_map(&hooks_map).1 == 0 {
+    if !event_flat_has_rsvu(&hooks_map, "beforeSubmitPrompt") {
         let arr = hooks_map
             .entry("beforeSubmitPrompt".to_owned())
             .or_insert_with(|| Value::Array(Vec::new()));
@@ -158,6 +158,35 @@ pub(crate) fn count_nested_hooks(val: &Value) -> (usize, usize) {
         return (0, 0);
     };
     count_nested_hooks_map(hooks_obj)
+}
+
+fn event_nested_has_rsvu(hooks_obj: &Map<String, Value>, event_name: &str) -> bool {
+    let Some(groups) = hooks_obj.get(event_name).and_then(Value::as_array) else {
+        return false;
+    };
+    groups.iter().any(|group| {
+        group
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|inner| {
+                inner.iter().any(|item| {
+                    item.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_rsvu_command)
+                })
+            })
+    })
+}
+
+fn event_flat_has_rsvu(hooks_obj: &Map<String, Value>, event_name: &str) -> bool {
+    let Some(entries) = hooks_obj.get(event_name).and_then(Value::as_array) else {
+        return false;
+    };
+    entries.iter().any(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(is_rsvu_command)
+    })
 }
 
 fn count_nested_hooks_map(hooks_obj: &Map<String, Value>) -> (usize, usize) {

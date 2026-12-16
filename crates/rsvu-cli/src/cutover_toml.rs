@@ -5,7 +5,7 @@
 pub(crate) fn inspect_codex_toml_mcp(content: &str) -> (usize, usize) {
     let mut legacy_count = 0_usize;
     let mut rsvu_count = 0_usize;
-    let mut current_section: Option<String> = None;
+    let mut current_section: Option<Vec<String>> = None;
 
     for raw_line in content.lines() {
         let code = strip_toml_comment(raw_line).trim();
@@ -13,27 +13,30 @@ pub(crate) fn inspect_codex_toml_mcp(content: &str) -> (usize, usize) {
             continue;
         }
         if let Some(hdr) = parse_section_header(code) {
-            let norm = normalize_header(&hdr);
-            current_section = Some(norm.clone());
-            if is_exact_or_child(&norm, "mcp_servers.deja") {
+            let segs = parse_header_segments(&hdr);
+            if segments_match(&segs, &["mcp_servers", "deja"]) {
                 legacy_count += 1;
-            } else if is_exact_or_child(&norm, "mcp_servers.rsvu") {
+            } else if segments_match(&segs, &["mcp_servers", "rsvu"]) {
                 rsvu_count += 1;
             }
+            current_section = Some(segs);
             continue;
         }
         if let Some(key) = parse_assignment_key(code) {
-            let norm_key = normalize_header(&key);
-            if current_section.as_deref() == Some("mcp_servers") {
-                if norm_key == "deja" || is_exact_or_child(&norm_key, "deja") {
+            let key_segs = parse_header_segments(&key);
+            if current_section
+                .as_deref()
+                .is_some_and(|s| s == ["mcp_servers"])
+            {
+                if segments_match(&key_segs, &["deja"]) {
                     legacy_count += 1;
-                } else if norm_key == "rsvu" || is_exact_or_child(&norm_key, "rsvu") {
+                } else if segments_match(&key_segs, &["rsvu"]) {
                     rsvu_count += 1;
                 }
             } else if current_section.is_none() {
-                if is_exact_or_child(&norm_key, "mcp_servers.deja") {
+                if segments_match(&key_segs, &["mcp_servers", "deja"]) {
                     legacy_count += 1;
-                } else if is_exact_or_child(&norm_key, "mcp_servers.rsvu") {
+                } else if segments_match(&key_segs, &["mcp_servers", "rsvu"]) {
                     rsvu_count += 1;
                 }
             }
@@ -53,7 +56,7 @@ pub(crate) fn transform_codex_toml_to_rsvu(
     args: &[String],
 ) -> String {
     let mut out_lines: Vec<String> = Vec::new();
-    let mut current_section: Option<String> = None;
+    let mut current_section: Option<Vec<String>> = None;
     let mut skip_section = false;
     let mut skip_value_balance: i32 = 0;
 
@@ -67,10 +70,10 @@ pub(crate) fn transform_codex_toml_to_rsvu(
         if !code.is_empty()
             && let Some(hdr) = parse_section_header(code)
         {
-            let norm = normalize_header(&hdr);
-            current_section = Some(norm.clone());
-            skip_section = is_exact_or_child(&norm, "mcp_servers.deja")
-                || is_exact_or_child(&norm, "mcp_servers.rsvu");
+            let segs = parse_header_segments(&hdr);
+            skip_section = segments_match(&segs, &["mcp_servers", "deja"])
+                || segments_match(&segs, &["mcp_servers", "rsvu"]);
+            current_section = Some(segs);
             if skip_section {
                 continue;
             }
@@ -81,14 +84,14 @@ pub(crate) fn transform_codex_toml_to_rsvu(
         }
 
         if let Some((key, rhs)) = split_assignment(code) {
-            let norm_key = normalize_header(&key);
+            let key_segs = parse_header_segments(&key);
             let is_managed = match current_section.as_deref() {
-                Some("mcp_servers") => {
-                    is_exact_or_child(&norm_key, "deja") || is_exact_or_child(&norm_key, "rsvu")
+                Some([s]) if s == "mcp_servers" => {
+                    segments_match(&key_segs, &["deja"]) || segments_match(&key_segs, &["rsvu"])
                 }
                 None => {
-                    is_exact_or_child(&norm_key, "mcp_servers.deja")
-                        || is_exact_or_child(&norm_key, "mcp_servers.rsvu")
+                    segments_match(&key_segs, &["mcp_servers", "deja"])
+                        || segments_match(&key_segs, &["mcp_servers", "rsvu"])
                 }
                 _ => false,
             };
@@ -121,14 +124,15 @@ pub(crate) fn transform_codex_toml_to_rsvu(
     result
 }
 
-fn is_exact_or_child(path: &str, root: &str) -> bool {
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('.'))
+fn segments_match(segs: &[String], prefix: &[&str]) -> bool {
+    segs.len() >= prefix.len()
+        && segs
+            .iter()
+            .zip(prefix.iter())
+            .all(|(a, b)| a.as_str() == *b)
 }
 
-fn normalize_header(raw: &str) -> String {
+fn parse_header_segments(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     for seg in split_dotted_segments(raw) {
         let trimmed = seg.trim();
@@ -141,7 +145,7 @@ fn normalize_header(raw: &str) -> String {
         };
         parts.push(unquoted.to_owned());
     }
-    parts.join(".")
+    parts
 }
 
 fn split_dotted_segments(s: &str) -> Vec<&str> {
@@ -344,5 +348,17 @@ codex_hooks = true
         // Idempotent second pass.
         let out2 = transform_codex_toml_to_rsvu(&out, "/usr/local/bin/rsvu", &args);
         assert_eq!(out, out2);
+
+        // Quoted dotted server name `[mcp_servers."deja.other"]` must NEVER be removed.
+        let quoted = concat!(
+            "[mcp_servers.\"deja.other\"]\n",
+            "command = \"/usr/bin/true\"\n\n",
+            "[mcp_servers.deja]\n",
+            "command = \"/usr/bin/deja\"\n",
+        );
+        assert_eq!(inspect_codex_toml_mcp(quoted), (1, 0));
+        let q_out = transform_codex_toml_to_rsvu(quoted, "/usr/local/bin/rsvu", &args);
+        assert!(q_out.contains("[mcp_servers.\"deja.other\"]"));
+        assert!(!q_out.contains("[mcp_servers.deja]"));
     }
 }

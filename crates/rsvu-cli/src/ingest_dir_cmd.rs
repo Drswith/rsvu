@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -106,8 +106,12 @@ pub(crate) fn run_ingest_codex_dir(db_path: &Path, flags: &[OsString]) -> Result
         })?;
     }
 
+    let canon_dir = fs::canonicalize(&dir).map_err(|e| RsvuError::Storage {
+        category: "ingest_dir_canon",
+        detail: e.kind().to_string(),
+    })?;
     let mut files = Vec::new();
-    collect_jsonl_files(&dir, 0, &mut files)?;
+    collect_jsonl_files(&canon_dir, 0, &mut files)?;
     // Codex logs live under YYYY/MM/DD/rollout-...; reverse lexicographic order prioritizes newest logs cleanly.
     files.sort();
     files.reverse();
@@ -149,8 +153,12 @@ pub(crate) fn run_ingest_codex_dir(db_path: &Path, flags: &[OsString]) -> Result
             report.files_skipped_unresolvable_scope += 1;
             continue;
         };
-        let rel = path.strip_prefix(&dir).unwrap_or(&path);
-        let rel_hash = sha256_parts(&[rel.to_string_lossy().as_bytes()]);
+        let rel = path.strip_prefix(&canon_dir).unwrap_or(&path);
+        let rel_hash = sha256_parts(&[
+            canon_dir.to_string_lossy().as_bytes(),
+            b"\0",
+            rel.to_string_lossy().as_bytes(),
+        ]);
         let short_hex: String = rel_hash.chars().take(16).collect();
         let source_id = SourceId::parse(&format!("codex-dir-{short_hex}"))?;
 
@@ -242,17 +250,13 @@ fn resolve_file_scope(
 
 fn probe_jsonl_cwd(jsonl_path: &Path) -> Option<String> {
     let file = File::open(jsonl_path).ok()?;
-    let mut reader = BufReader::new(file);
+    let bounded = file.take(u64::try_from(PROBE_MAX_BYTES).unwrap_or(65_536));
+    let mut reader = BufReader::new(bounded);
     let mut line = String::new();
-    let mut bytes_read = 0_usize;
     for _ in 0..PROBE_MAX_LINES {
         line.clear();
         let n = reader.read_line(&mut line).ok()?;
         if n == 0 {
-            break;
-        }
-        bytes_read = bytes_read.saturating_add(n);
-        if bytes_read > PROBE_MAX_BYTES {
             break;
         }
         let trimmed = line.trim();

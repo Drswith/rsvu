@@ -147,6 +147,9 @@ impl HandlerState {
             ),
             IpcRequest::Cancel { .. } => IpcResponse::CancelAck,
             IpcRequest::DrainAndStop { .. } => IpcResponse::DrainAck,
+            IpcRequest::ServerPolicyInfo => {
+                crate::handler_helpers::handle_server_policy_info(&self.config, &self.pool)
+            }
             IpcRequest::AttachMcpSession { ctx } => {
                 if let Err(err) = ctx.validate() {
                     IpcResponse::Error(err)

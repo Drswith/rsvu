@@ -14,7 +14,7 @@ use rsvu_ipc::mcp::{
 };
 use rsvu_ipc::{
     IPC_PROTOCOL_VERSION, IpcClient, MIN_COMPAT_PROTOCOL_VERSION, RequestContext, RuntimePaths,
-    UpgradePolicy, connect_or_upgrade_daemon,
+    UpgradePolicy, connect_or_upgrade_daemon, verify_server_policy_info,
 };
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 2_000;
@@ -93,6 +93,8 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
             min_protocol: parsed.min_protocol,
             max_protocol: parsed.max_protocol,
             connect_timeout: timeout,
+            expected_db_path: parsed.spawn_db.clone(),
+            require_migrated_policy: parsed.require_migrated_policy,
             ..UpgradePolicy::default()
         };
         connect_or_upgrade_daemon(
@@ -103,8 +105,15 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
         )
         .map_err(|_| McpRunError::StaticTag("ipc_connect_failed"))?
     } else {
-        IpcClient::connect(&socket_path, timeout)
-            .map_err(|_| McpRunError::StaticTag("ipc_connect_failed"))?
+        let mut c = IpcClient::connect(&socket_path, timeout)
+            .map_err(|_| McpRunError::StaticTag("ipc_connect_failed"))?;
+        verify_server_policy_info(
+            &mut c,
+            parsed.spawn_db.as_deref(),
+            parsed.require_migrated_policy,
+        )
+        .map_err(|_| McpRunError::StaticTag("policy_or_db_mismatch"))?;
+        c
     };
 
     let (core_stream, initial_core_bytes) = client
@@ -134,6 +143,8 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
         max_protocol: parsed.max_protocol,
         reconnect_timeout,
         spawn_upgrade,
+        expected_db_path: parsed.spawn_db,
+        require_migrated_policy: parsed.require_migrated_policy,
     };
 
     let stdin = io::stdin();

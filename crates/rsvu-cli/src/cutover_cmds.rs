@@ -10,13 +10,14 @@ use rsvu_storage::{open_readonly_query_connection, read_privacy_migration_state}
 
 use crate::cutover_backup::{
     ensure_relative_path_no_symlinks, load_and_verify_manifest, parse_client_flag,
-    parse_existing_real_dir, remove_regular_file_if_exists, run_backup, write_atomic_file,
+    parse_existing_real_dir, remove_regular_file_if_exists, run_backup,
+    verify_live_matches_manifest,
 };
 use crate::cutover_transform::{
     CutoverTargetConfig, SingleHookAudit, inspect_client_dir, render_client_cutover,
 };
 use crate::legacy_cmds::collect_isolation_report;
-use crate::path_guard::resolve_path_strict;
+use crate::path_guard::{reject_user_symlinks_in_path, resolve_path_strict, write_atomic_file};
 use crate::query_cmds::{parse_path_flag, parse_str_flag, write_json_stdout};
 
 #[derive(Debug, Serialize)]
@@ -82,13 +83,10 @@ fn run_check_single_hook(flags: &[OsString]) -> Result<(), RsvuError> {
                     reason: format!("expected rsvu-only active state for {}", client.as_str()),
                 });
             }
-            "legacy" if audit.rsvu_active => {
+            "legacy" if audit.rsvu_active || audit.dual_active || !audit.legacy_active => {
                 return Err(RsvuError::InvalidDomainValue {
                     field: "--expect-mode",
-                    reason: format!(
-                        "expected zero rsvu entries in legacy mode for {}",
-                        client.as_str()
-                    ),
+                    reason: format!("expected active legacy-only state for {}", client.as_str()),
                 });
             }
             "rsvu" | "legacy" => {}
@@ -111,6 +109,7 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
             field: "--backup-dir",
             reason: "missing required --backup-dir <DIR> argument".to_owned(),
         })?;
+    reject_user_symlinks_in_path("--backup-dir", &raw_backup)?;
     let backup_dir = resolve_path_strict("--backup-dir", &raw_backup)?;
     let db_path = parse_path_flag(flags, "--db").ok_or_else(|| RsvuError::InvalidDomainValue {
         field: "--db",
@@ -178,8 +177,10 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
     }
     drop(conn);
 
-    // Gate 3: valid verified backup manifest must exist before mutating client configs.
-    let (_, backup_manifest_sha256) = load_and_verify_manifest(client, &backup_dir)?;
+    // Gate 3: valid verified backup manifest matching live files must exist before mutating configs.
+    let (manifest, backup_manifest_sha256) =
+        load_and_verify_manifest(client, &client_dir, &backup_dir)?;
+    verify_live_matches_manifest(&client_dir, &manifest)?;
 
     let db_resolved = resolve_path_strict("--db", &db_path)?;
     let rt_resolved = resolve_path_strict("--runtime-dir", &rt_dir)?;
@@ -238,8 +239,9 @@ fn run_rollback(flags: &[OsString]) -> Result<(), RsvuError> {
             field: "--backup-dir",
             reason: "missing required --backup-dir <DIR> argument".to_owned(),
         })?;
+    reject_user_symlinks_in_path("--backup-dir", &raw_backup)?;
     let backup_dir = resolve_path_strict("--backup-dir", &raw_backup)?;
-    let (manifest, _) = load_and_verify_manifest(client, &backup_dir)?;
+    let (manifest, _) = load_and_verify_manifest(client, &client_dir, &backup_dir)?;
 
     let files_dir = backup_dir.join("files");
     let mut files_restored = 0_usize;

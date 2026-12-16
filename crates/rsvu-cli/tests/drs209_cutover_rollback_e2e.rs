@@ -182,6 +182,30 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
     fs::write(oc_dir.join("opencode.json"), &orig_oc_json)?;
     fs::write(oc_dir.join("plugins/deja.js"), orig_oc_plugin)?;
 
+    // P0-1: symlinked backup directory must be refused before any mutation.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::set_permissions(
+            codex_dir.join("config.toml"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+        let bak_target = base.join("bak_victim");
+        fs::create_dir_all(&bak_target)?;
+        let bak_link = base.join("bak_symlink");
+        symlink(&bak_target, &bak_link)?;
+        run_fail(&[
+            "cutover",
+            "backup",
+            "--client",
+            "codex",
+            "--client-dir",
+            &codex_dir.to_string_lossy(),
+            "--backup-dir",
+            &bak_link.to_string_lossy(),
+        ])?;
+    }
+
     // Backup Codex & verify overwrite guard + private permissions.
     let codex_bak = base.join("bak/codex");
     let bak_rep = backup_client("codex", &codex_dir, &codex_bak)?;
@@ -244,6 +268,94 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
     );
     run_fail(&bad_ov)?;
 
+    // P0-3: cross-directory backup, incomplete manifest, and stale live-file drift must fail.
+    let wrong_client_dir = base.join("wrong_codex");
+    fs::create_dir_all(&wrong_client_dir)?;
+    fs::write(wrong_client_dir.join("config.toml"), orig_codex_toml)?;
+    fs::write(wrong_client_dir.join("hooks.json"), &orig_codex_hooks)?;
+    let wrong_s = wrong_client_dir.to_string_lossy().into_owned();
+    let wrong_args = apply_args(
+        "codex",
+        &wrong_s,
+        &codex_bak_s,
+        &db_s,
+        &rt_s,
+        &lc_s,
+        &ld_s,
+        &li_s,
+    );
+    run_fail(&wrong_args)?;
+
+    // Verify P0-3 incomplete manifest rejection & live drift rejection.
+    let mf_path = codex_bak.join("manifest.sha256.json");
+    let saved_mf = fs::read(&mf_path)?;
+    let mut bad_mf: Value = serde_json::from_slice(&saved_mf)?;
+    bad_mf["files"].as_array_mut().ok_or("files")?.pop();
+    fs::write(&mf_path, serde_json::to_vec_pretty(&bad_mf)?)?;
+    run_fail(&apply_args(
+        "codex",
+        &codex_s,
+        &codex_bak_s,
+        &db_s,
+        &rt_s,
+        &lc_s,
+        &ld_s,
+        &li_s,
+    ))?;
+    fs::write(&mf_path, saved_mf)?;
+
+    fs::write(wrong_client_dir.join("hooks.json"), "{\"hooks\":{}}")?;
+    let wrong_bak = base.join("bak/wrong_codex");
+    backup_client("codex", &wrong_client_dir, &wrong_bak)?;
+    fs::write(
+        wrong_client_dir.join("config.toml"),
+        "model = \"drifted\"\n",
+    )?;
+    run_fail(&apply_args(
+        "codex",
+        &wrong_client_dir.to_string_lossy(),
+        &wrong_bak.to_string_lossy(),
+        &db_s,
+        &rt_s,
+        &lc_s,
+        &ld_s,
+        &li_s,
+    ))?;
+
+    // P1-2: client with ONLY SessionStart legacy hook must still get UserPromptSubmit installed.
+    let session_only_dir = base.join("codex_sess_only");
+    fs::create_dir_all(&session_only_dir)?;
+    fs::write(
+        session_only_dir.join("hooks.json"),
+        serde_json::to_string_pretty(&json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{ "type": "command", "command": "/Users/drs/.config/deja/bin/deja-hook ss", "timeout": 5 }]
+                }]
+            }
+        }))?,
+    )?;
+    let sess_bak = base.join("bak/codex_sess_only");
+    backup_client("codex", &session_only_dir, &sess_bak)?;
+    run_ok(&apply_args(
+        "codex",
+        &session_only_dir.to_string_lossy(),
+        &sess_bak.to_string_lossy(),
+        &db_s,
+        &rt_s,
+        &lc_s,
+        &ld_s,
+        &li_s,
+    ))?;
+    let sess_hooks_out: Value =
+        serde_json::from_str(&fs::read_to_string(session_only_dir.join("hooks.json"))?)?;
+    assert!(
+        sess_hooks_out["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "UserPromptSubmit must be added when legacy had only SessionStart"
+    );
+
     for (client, cdir) in [
         ("codex", &codex_dir),
         ("cursor", &cursor_dir),
@@ -275,6 +387,17 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
 
     let new_codex_toml = fs::read_to_string(codex_dir.join("config.toml"))?;
     assert!(new_codex_toml.contains("[mcp_servers.custom_tool]"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(codex_dir.join("config.toml"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
     assert!(!new_codex_toml.contains("mcp_servers.deja"));
     assert!(fs::read_to_string(codex_dir.join("hooks.json"))?.contains("/usr/local/bin/keep-me"));
     assert!(fs::read_to_string(cursor_dir.join("mcp.json"))?.contains("other_srv"));
@@ -348,33 +471,19 @@ fn cutover_backup_four_clients_dual_guard_and_verified_rollback()
         ])?;
     }
 
-    assert_eq!(
-        fs::read_to_string(codex_dir.join("config.toml"))?,
-        orig_codex_toml
-    );
-    assert_eq!(
-        fs::read_to_string(codex_dir.join("hooks.json"))?,
-        orig_codex_hooks
-    );
-    assert_eq!(
-        fs::read_to_string(cursor_dir.join("mcp.json"))?,
-        orig_cursor_mcp
-    );
-    assert_eq!(
-        fs::read_to_string(cursor_dir.join("hooks.json"))?,
-        orig_cursor_hooks
-    );
-    assert_eq!(
-        fs::read_to_string(claude_dir.join("settings.json"))?,
-        orig_claude_settings
-    );
-    assert_eq!(
-        fs::read_to_string(oc_dir.join("opencode.json"))?,
-        orig_oc_json
-    );
-    assert_eq!(
-        fs::read_to_string(oc_dir.join("plugins/deja.js"))?,
-        orig_oc_plugin
-    );
+    for (path, orig) in [
+        (codex_dir.join("config.toml"), orig_codex_toml),
+        (codex_dir.join("hooks.json"), orig_codex_hooks.as_str()),
+        (cursor_dir.join("mcp.json"), orig_cursor_mcp.as_str()),
+        (cursor_dir.join("hooks.json"), orig_cursor_hooks.as_str()),
+        (
+            claude_dir.join("settings.json"),
+            orig_claude_settings.as_str(),
+        ),
+        (oc_dir.join("opencode.json"), orig_oc_json.as_str()),
+        (oc_dir.join("plugins/deja.js"), orig_oc_plugin),
+    ] {
+        assert_eq!(fs::read_to_string(path)?, orig);
+    }
     Ok(())
 }

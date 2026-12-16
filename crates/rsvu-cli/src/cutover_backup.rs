@@ -1,16 +1,20 @@
-//! Verified configuration backup manifest, atomic file operations, and path guards (`DRS-209`).
+//! Verified configuration backup manifest, completeness validation, and path guards (`DRS-209`).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{RsvuError, sha256_parts};
 
 use crate::cutover_transform::ClientKind;
-use crate::path_guard::resolve_path_strict;
+use crate::path_guard::{
+    ensure_dir_chain_no_symlinks, extract_file_mode, reject_user_symlinks_in_path,
+    resolve_path_strict, symlink_exists, write_atomic_file,
+};
 use crate::query_cmds::{has_flag, parse_path_flag, parse_str_flag, write_json_stdout};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -28,6 +32,7 @@ pub(crate) struct BackupFileEntry {
 pub(crate) struct BackupManifest {
     pub schema_version: u32,
     pub client: String,
+    pub client_dir_sha256: String,
     pub created_at_unix: i64,
     pub files: Vec<BackupFileEntry>,
 }
@@ -40,6 +45,11 @@ struct CutoverBackupReport {
     manifest_sha256: String,
 }
 
+pub(crate) fn canonical_dir_sha256(dir: &Path) -> Result<String, RsvuError> {
+    let canon = resolve_path_strict("--client-dir", dir)?;
+    Ok(sha256_parts(&[canon.to_string_lossy().as_bytes()]))
+}
+
 pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
     let client = parse_client_flag(flags)?;
     let client_dir = parse_existing_real_dir(flags, "--client-dir")?;
@@ -48,6 +58,7 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
             field: "--backup-dir",
             reason: "missing required --backup-dir <DIR> argument".to_owned(),
         })?;
+    reject_user_symlinks_in_path("--backup-dir", &raw_backup)?;
     let backup_dir = resolve_path_strict("--backup-dir", &raw_backup)?;
     let manifest_path = backup_dir.join("manifest.sha256.json");
 
@@ -65,8 +76,8 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
     }
 
     let files_dir = backup_dir.join("files");
-    ensure_dir_private(&backup_dir)?;
-    ensure_dir_private(&files_dir)?;
+    ensure_dir_chain_no_symlinks("--backup-dir", &backup_dir, Some(0o700))?;
+    ensure_dir_chain_no_symlinks("--backup-dir", &files_dir, Some(0o700))?;
 
     let mut entries = Vec::new();
     let mut files_backed_up = 0_usize;
@@ -102,9 +113,7 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if fs::symlink_metadata(&dst).is_ok() {
-                    let _ = fs::remove_file(&dst);
-                }
+                let _ = remove_regular_file_if_exists(&dst)?;
                 files_absent += 1;
                 entries.push(BackupFileEntry {
                     rel_path: (*rel).to_owned(),
@@ -126,6 +135,7 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
     let manifest = BackupManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         client: client.as_str().to_owned(),
+        client_dir_sha256: canonical_dir_sha256(&client_dir)?,
         created_at_unix: now_unix_secs(),
         files: entries,
     };
@@ -146,8 +156,10 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
 
 pub(crate) fn load_and_verify_manifest(
     expected_client: ClientKind,
+    expected_client_dir: &Path,
     backup_dir: &Path,
 ) -> Result<(BackupManifest, String), RsvuError> {
+    reject_user_symlinks_in_path("--backup-dir", backup_dir)?;
     let manifest_path = backup_dir.join("manifest.sha256.json");
     let meta = fs::symlink_metadata(&manifest_path).map_err(|e| RsvuError::Storage {
         category: "manifest_stat",
@@ -185,19 +197,34 @@ pub(crate) fn load_and_verify_manifest(
             ),
         });
     }
+    let expected_dir_sha = canonical_dir_sha256(expected_client_dir)?;
+    if manifest.client_dir_sha256 != expected_dir_sha {
+        return Err(RsvuError::InvalidDomainValue {
+            field: "manifest",
+            reason: "backup manifest belongs to a different --client-dir".to_owned(),
+        });
+    }
+
+    let managed: BTreeSet<&str> = expected_client
+        .managed_relative_files()
+        .iter()
+        .copied()
+        .collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let files_dir = backup_dir.join("files");
+    reject_user_symlinks_in_path("--backup-dir", &files_dir)?;
+
     for entry in &manifest.files {
-        if !expected_client
-            .managed_relative_files()
-            .contains(&entry.rel_path.as_str())
-        {
+        if !managed.contains(entry.rel_path.as_str()) {
             return Err(RsvuError::InvalidDomainValue {
                 field: "manifest",
-                reason: format!(
-                    "manifest contains unmanaged path '{}' for {}",
-                    entry.rel_path,
-                    expected_client.as_str()
-                ),
+                reason: format!("manifest contains unmanaged path '{}'", entry.rel_path),
+            });
+        }
+        if !seen.insert(entry.rel_path.clone()) {
+            return Err(RsvuError::InvalidDomainValue {
+                field: "manifest",
+                reason: format!("manifest contains duplicate entry '{}'", entry.rel_path),
             });
         }
         if !entry.existed {
@@ -214,6 +241,16 @@ pub(crate) fn load_and_verify_manifest(
         let rel = Path::new(&entry.rel_path);
         ensure_relative_path_no_symlinks(&files_dir, rel)?;
         let fpath = files_dir.join(rel);
+        let fmeta = fs::symlink_metadata(&fpath).map_err(|e| RsvuError::Storage {
+            category: "backup_verify_stat",
+            detail: e.kind().to_string(),
+        })?;
+        if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+            return Err(RsvuError::InvalidDomainValue {
+                field: "backup_verify",
+                reason: format!("backup file '{}' must be a regular file", entry.rel_path),
+            });
+        }
         let bytes = fs::read(&fpath).map_err(|e| RsvuError::Storage {
             category: "backup_verify_read",
             detail: e.kind().to_string(),
@@ -225,7 +262,82 @@ pub(crate) fn load_and_verify_manifest(
             });
         }
     }
+    if seen.len() != managed.len() {
+        return Err(RsvuError::InvalidDomainValue {
+            field: "manifest",
+            reason: "backup manifest is incomplete for managed client files".to_owned(),
+        });
+    }
     Ok((manifest, manifest_sha))
+}
+
+pub(crate) fn verify_live_matches_manifest(
+    client_dir: &Path,
+    manifest: &BackupManifest,
+) -> Result<(), RsvuError> {
+    for entry in &manifest.files {
+        let rel = Path::new(&entry.rel_path);
+        ensure_relative_path_no_symlinks(client_dir, rel)?;
+        let live_path = client_dir.join(rel);
+        match fs::symlink_metadata(&live_path) {
+            Ok(meta) => {
+                if !entry.existed {
+                    return Err(RsvuError::InvalidDomainValue {
+                        field: "backup_stale",
+                        reason: format!(
+                            "live file '{}' exists now but was absent in backup; re-run cutover backup",
+                            entry.rel_path
+                        ),
+                    });
+                }
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(RsvuError::InvalidDomainValue {
+                        field: "client_config_path",
+                        reason: format!("live path '{}' must be a regular file", entry.rel_path),
+                    });
+                }
+                let expected_sha =
+                    entry
+                        .sha256
+                        .as_deref()
+                        .ok_or_else(|| RsvuError::InvalidDomainValue {
+                            field: "manifest",
+                            reason: "existed=true entry missing sha256".to_owned(),
+                        })?;
+                let bytes = fs::read(&live_path).map_err(|e| RsvuError::Storage {
+                    category: "live_verify_read",
+                    detail: e.kind().to_string(),
+                })?;
+                if sha256_parts(&[&bytes]) != expected_sha {
+                    return Err(RsvuError::InvalidDomainValue {
+                        field: "backup_stale",
+                        reason: format!(
+                            "live file '{}' changed since backup; re-run cutover backup",
+                            entry.rel_path
+                        ),
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if entry.existed {
+                    return Err(RsvuError::InvalidDomainValue {
+                        field: "backup_stale",
+                        reason: format!(
+                            "live file '{}' missing since backup; re-run cutover backup",
+                            entry.rel_path
+                        ),
+                    });
+                }
+            }
+            Err(e) => {
+                return Err(RsvuError::Storage {
+                    category: "live_verify_stat",
+                    detail: e.kind().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_client_flag(flags: &[OsString]) -> Result<ClientKind, RsvuError> {
@@ -244,12 +356,7 @@ pub(crate) fn parse_existing_real_dir(
         field,
         reason: format!("missing required {field} <DIR> argument"),
     })?;
-    if !raw.is_absolute() {
-        return Err(RsvuError::InvalidDomainValue {
-            field,
-            reason: format!("{field} must be an absolute path"),
-        });
-    }
+    reject_user_symlinks_in_path(field, &raw)?;
     let meta = fs::symlink_metadata(&raw).map_err(|e| RsvuError::Storage {
         category: "client_dir_stat",
         detail: e.kind().to_string(),
@@ -307,114 +414,6 @@ pub(crate) fn remove_regular_file_if_exists(path: &Path) -> Result<bool, RsvuErr
             category: "config_stat",
             detail: e.kind().to_string(),
         }),
-    }
-}
-
-pub(crate) fn write_atomic_file(
-    path: &Path,
-    bytes: &[u8],
-    mode: Option<u32>,
-) -> Result<(), RsvuError> {
-    if symlink_exists(path)? {
-        return Err(RsvuError::InvalidDomainValue {
-            field: "config_path",
-            reason: "refusing to overwrite symlink target".to_owned(),
-        });
-    }
-    let parent = path.parent().ok_or_else(|| RsvuError::InvalidDomainValue {
-        field: "config_path",
-        reason: "target path has no parent directory".to_owned(),
-    })?;
-    fs::create_dir_all(parent).map_err(|e| RsvuError::Storage {
-        category: "config_mkdir",
-        detail: e.kind().to_string(),
-    })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.rsvu-tmp-{}-{nanos}",
-        std::process::id()
-    ));
-
-    let write_res = (|| -> Result<(), RsvuError> {
-        let mut f = File::create(&tmp_path).map_err(|e| RsvuError::Storage {
-            category: "config_tmp_create",
-            detail: e.kind().to_string(),
-        })?;
-        f.write_all(bytes).map_err(|e| RsvuError::Storage {
-            category: "config_tmp_write",
-            detail: e.kind().to_string(),
-        })?;
-        f.sync_all().map_err(|e| RsvuError::Storage {
-            category: "config_tmp_sync",
-            detail: e.kind().to_string(),
-        })?;
-        #[cfg(unix)]
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(m))
-                .map_err(|e| RsvuError::Storage {
-                    category: "config_tmp_chmod",
-                    detail: e.kind().to_string(),
-                })?;
-        }
-        drop(f);
-        fs::rename(&tmp_path, path).map_err(|e| RsvuError::Storage {
-            category: "config_rename",
-            detail: e.kind().to_string(),
-        })
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
-fn symlink_exists(path: &Path) -> Result<bool, RsvuError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(meta.file_type().is_symlink()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(RsvuError::Storage {
-            category: "symlink_stat",
-            detail: e.kind().to_string(),
-        }),
-    }
-}
-
-fn ensure_dir_private(dir: &Path) -> Result<(), RsvuError> {
-    fs::create_dir_all(dir).map_err(|e| RsvuError::Storage {
-        category: "backup_mkdir",
-        detail: e.kind().to_string(),
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            RsvuError::Storage {
-                category: "backup_chmod",
-                detail: e.kind().to_string(),
-            }
-        })?;
-    }
-    Ok(())
-}
-
-fn extract_file_mode(meta: &fs::Metadata) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(meta.permissions().mode() & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
     }
 }
 

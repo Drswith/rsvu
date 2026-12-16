@@ -1,6 +1,6 @@
 # DRS-209 Stage 4.2 Canary Cutover & Verified Rollback Rehearsal Report
 
-- Generated: `2026-12-16T03:29:32.502859+00:00`
+- Generated: `2026-12-16T03:53:52.098948+00:00`
 - All gates passed: `True`
 
 ## 1. Real Codex Session Segmented Build & Sandbox Canary Telemetry
@@ -10,12 +10,12 @@
 | Real `~/.codex/sessions` discovered | 388 | Read-only source |
 | Selected segmented build batch | 12 files | `segment_turns=32` |
 | Skipped unresolvable scopes (deleted workdirs) | 0 | Fail-closed scope guard |
-| Ingest peak memory footprint | 14.704 MiB | `< 200 MiB` |
+| Ingest peak memory footprint | 14.891 MiB | `< 200 MiB` |
 | SQLite `hard_heap_limit64` | 33554432 B | Verified via `self-check` |
 | `hook-codex` latency p50 / p95 (N=20) | 10.0 / 10.0 ms | Warm IPC query |
 | `hook-codex` decision hit count | 20 / 20 | `100%` |
 | `daemon` physical footprint | 5.035 MiB | Resident daemon |
-| `mcp-stdio` physical footprint | 1.785 MiB | `1.5–2 MiB` budget |
+| `mcp-stdio` physical footprint | 1.755 MiB | `1.5–2 MiB` budget |
 | Max `cache_reloads_by_project` (total / warm delta) | 0 / 0 | `0` cache reloads on warm path |
 
 ## 2. Acceptance Gates
@@ -36,7 +36,7 @@
 | `live_hook_codex_all_20_hits` | `PASS` |
 | `warm_cache_reloads_delta_zero` | `PASS` |
 | `live_mcp_stdio_recall_ok` | `PASS` |
-| `mcp_stdio_footprint_under_3_mib` | `PASS` |
+| `mcp_stdio_footprint_under_2_mib` | `PASS` |
 | `rollback_byte_exact_and_legacy_only` | `PASS` |
 | `legacy_v0255_recall_ok` | `PASS` |
 
