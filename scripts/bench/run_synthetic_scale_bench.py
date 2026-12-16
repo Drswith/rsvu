@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """100% open-source, statistically calibrated large-scale benchmark (`rsvu` vs `déjà vu v0.25.5`).
 
-Generates a realistic multi-repo Coding Agent Codex JSONL corpus inside `/tmp`
-(1,000 sessions = 910 regular + 80 long + 10 very-long, ~982 MiB raw logs across
-30 temporary git repositories and 6,000 unique source paths) featuring:
-- Heavy-tailed session sizes & tool outputs calibrated to real aggregate ratios
-- Diverse per-module symbols, error codes, configs, and explicit/abandoned/restored decisions
-- `S1_search` + `S1_highfreq` (20x each) and `S2_hook_cold`/`S2_hook_warm`/`S3_cross_project` (20x each)
-- `S4a` (tail-append to ~15.7 MiB long session), `S4b` (new ~1.2 MiB session), `S4c` (new ~22 MiB long session)
-- Same-basis accounting: IPC scenarios measure combined `CLI + shared daemon` peak footprint and CPU
-- `S5` 16-way (4x4) concurrent multi-host MCP steady-state footprint (`footprint -j`)
+Generates a multi-repo Codex rollout JSONL corpus inside `/tmp` via `synth.corpus`
+(`calibration_profile.json` + `schema_skeleton.json`, default 1,024 MiB) and selects
+all benchmark queries deterministically from the generated corpus:
+- `target_repo`: repo with the most sessions (tie-break lexicographically smallest path)
+- `second_repo`: repo with the 2nd most sessions (tie-break lexicographically smallest path)
+- `S1_search`: 5 identifiers from `target_repo` user/assistant messages (`len >= 6`,
+  containing `_` or mixedCase, corpus session df in 1%..5%, sorted by `(df_asc, term_lex)`)
+- `S1_highfreq`: top-5 highest-df terms (`len >= 4`, alpha/underscore) appearing in `target_repo`
+- `S2` prompt: first user message `[:400]` of the largest session in `target_repo`
+- `S4a` tail-append to an existing 8..24 MiB session preserving inode; `S4b` (~1 MiB) & `S4c` (~20 MiB)
+- Same-basis accounting (`CLI + shared daemon` for IPC) and `S5` 16-way (4x4) MCP footprint
 
 Zero private data or pre-existing snapshots required.
 """
@@ -17,6 +19,7 @@ Zero private data or pre-existing snapshots required.
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import math
@@ -28,11 +31,23 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+BENCH_DIR = Path(__file__).resolve().parent
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+from synth import fidelity_eval  # noqa: E402
+from synth.corpus import CorpusInfo, generate_corpus  # noqa: E402
+from synth.profile import load_calibration_profile  # noqa: E402
+from synth.repos import RepoInfo  # noqa: E402
+from synth.session import SessionState, append_turns, write_session  # noqa: E402
+from synth.text import DeveloperPool  # noqa: E402
 
 
 TIME_REAL_RE = re.compile(
@@ -365,552 +380,215 @@ def clear_deja_ephemeral(idx_dir: Path) -> None:
         p.unlink(missing_ok=True)
 
 
-def build_realistic_session_events(
-    *,
-    rng: random.Random,
-    sid: str,
-    repo_dir: Path,
-    repo_idx: int,
-    sess_idx: int,
-    day: int,
-    cycles: int,
-    seed_decisions: bool,
-) -> list[str]:
-    """Build realistic Codex JSONL records with tool calls, compiler/SQLite errors, patches,
-    successful retries, and distinct module/file/symbol vocabulary per session."""
-    err_templates = [
-        ("E0308", "mismatched types: expected `Result<TurnSeq, RsvuError>`, found `u64`"),
-        ("E0502", "cannot borrow `*pool` as mutable because it is also borrowed as immutable"),
-        ("SQLITE_BUSY", "database is locked (code 5) during WAL checkpoint"),
-        ("SQLITE_NOMEM", "out of memory (code 7) exceeding 32 MiB hard heap limit"),
-        ("FTS5_OOB", "token byte offset spans across UTF-8 continuation byte boundary"),
-        ("IPC_TIMEOUT", "unix socket read timed out after 150 ms under queue pressure"),
-        ("CARGO_LOCK", "blocking waiting for file lock on package cache"),
-        ("ASSERT_FAIL", "assertion failed: left == right in cross-worktree scope isolation"),
-        ("E0499", "cannot borrow `writer_queue` as mutable more than once at a time"),
-        ("WAL_CORRUPT", "short read on trailing partial JSONL line without newline"),
-        ("E0597", "borrowed slice does not live long enough across transaction commit"),
-        ("PERM_DENIED", "symlink traversal rejected by fail-closed backup manifest guard"),
-    ]
-    submodules = [
-        "wal_pool", "fts_tokenizer", "scope_guard", "sliding_window", "topic_merge",
-        "ipc_frame", "poll_bridge", "redactor_ac", "cursor_sync", "opencode_sync",
-        "jsonl_resume", "nomem_retry", "cutover_toml", "hook_cache", "evidence_read",
-        "compaction", "backup_manifest", "upgrade_lock", "fsevents_coalescer", "writer_queue",
-    ]
-    lines: list[str] = [
-        json.dumps(
-            {
-                "timestamp": f"2026-11-{day:02d}T09:00:00Z",
-                "type": "session_meta",
-                "payload": {
-                    "id": sid,
-                    "session_id": sid,
-                    "cwd": str(repo_dir),
-                    "originator": "Codex Desktop",
-                    "cli_version": "0.177.4",
-                },
-            },
-            ensure_ascii=False,
-        )
-    ]
-
-    mod_a = submodules[(repo_idx * 7 + sess_idx) % len(submodules)]
-    mod_b = submodules[(repo_idx * 13 + sess_idx + 3) % len(submodules)]
-    rel_file_a = f"crates/pkg_{repo_idx:02d}_{mod_a}/src/unit_{sess_idx % 200:03d}.rs"
-    rel_file_b = f"crates/pkg_{repo_idx:02d}_{mod_b}/tests/spec_{sess_idx % 200:03d}.rs"
-    sym_key = f"sym:{mod_a}_r{repo_idx:02d}_s{sess_idx:04d}"
-    cfg_key = f"cfg:{mod_b}_cap_r{repo_idx:02d}_s{sess_idx:04d}"
-
-    # Initial prompt + explicit decision if early session
-    if seed_decisions:
-        lines.append(
-            json.dumps(
-                {
-                    "timestamp": f"2026-11-{day:02d}T09:00:05Z",
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "id": f"m-{sess_idx}-init0",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": f"先暂时尝试将 {cfg_key} 的局部批处理上限设为 16 MiB，排查 {rel_file_a} 的锁竞争。",
-                            }
-                        ],
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-        lines.append(
-            json.dumps(
-                {
-                    "timestamp": f"2026-11-{day:02d}T09:00:10Z",
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "id": f"m-{sess_idx}-init1",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": (
-                                    f"压测复核后正式取代旧方案：明确确认 {cfg_key} 统一设为 32 MiB（软上限 22 MiB），"
-                                    f"并在 {rel_file_a} 启用 {sym_key}（禁止回退到 16 MiB）。"
-                                ),
-                            }
-                        ],
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-    else:
-        lines.append(
-            json.dumps(
-                {
-                    "timestamp": f"2026-11-{day:02d}T09:00:05Z",
-                    "type": "response_item",
-                    "payload": {
-                        "type": "message",
-                        "id": f"m-{sess_idx}-init0",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": (
-                                    f"Investigate regression in {rel_file_a} and {rel_file_b} affecting {sym_key}; "
-                                    f"check failure logs, patch the root cause, and re-run targeted tests."
-                                ),
-                            }
-                        ],
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-
-    for c_i in range(cycles):
-        err_code, err_desc = err_templates[(sess_idx + c_i) % len(err_templates)]
-        file_idx = (sess_idx * 7 + c_i * 11) % 200
-        target_f = f"crates/pkg_{repo_idx:02d}_{mod_a}/src/unit_{file_idx:03d}.rs"
-        test_name = f"test_{mod_a}_{file_idx:03d}_{c_i}"
-        call_fail_id = f"call-{sess_idx}-{c_i}-f"
-        call_patch_id = f"call-{sess_idx}-{c_i}-p"
-        call_ok_id = f"call-{sess_idx}-{c_i}-ok"
-        sec = (c_i * 7) % 60
-        minute = (c_i // 8) % 60
-        ts = f"2026-11-{day:02d}T09:{minute:02d}:{sec:02d}Z"
-
-        # 1. Failing command call
-        cmd_str = f"cargo test -p pkg_{repo_idx:02d}_{mod_a} {test_name} -- --nocapture"
-        lines.append(
-            json.dumps(
-                {
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call",
-                        "id": call_fail_id,
-                        "name": "exec_command",
-                        "call_id": call_fail_id,
-                        "arguments": json.dumps({"cmd": cmd_str, "workdir": str(repo_dir)}),
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-        # 2. Failure output: calibrated heavy-tailed distribution (~68 KiB/cycle mean -> ~15 msgs/MiB, ~30-35 actions/MiB)
-        if c_i % 3 == 0:
-            n_frames, n_notes = 360, 460
-        elif c_i % 3 == 2:
-            n_frames, n_notes = 110, 120
-        else:
-            n_frames, n_notes = 0, 0
-
-        if n_frames > 0:
-            trace_frames = "\n".join(
-                f"  {frame:3d}: 0x{rng.randrange(0x100000000, 0x1ffffffff):09x} - "
-                f"pkg_{repo_idx:02d}_{mod_a}::{mod_b}::stage_{frame:03d}::h{rng.randrange(0x100000, 0xffffff):06x} "
-                f"({target_f}:{30 + frame * 7 + (c_i % 19)}:{5 + (frame % 24)})"
-                for frame in range(1, n_frames + 1)
-            )
-            diag_notes = "\n".join(
-                f"note[D{d_i:03d}]: span={target_f}:{10 + d_i * 4}:{c_i % 40} "
-                f"crate=pkg_{repo_idx:02d}_{mod_a} shard={rng.randrange(1000, 9999)} "
-                f"queue_depth={16 + (d_i * 3 + c_i) % 128} elapsed_us={420 + rng.randrange(10, 9900)} "
-                f"state=retryable_diagnostic_frame_{d_i:03d}"
-                for d_i in range(1, n_notes + 1)
-            )
-            err_out = (
-                f"Process exited with code 101\n"
-                f"Output:\n"
-                f"   Compiling pkg_{repo_idx:02d}_{mod_a} v0.1.{c_i % 90} ({repo_dir}/crates/pkg_{repo_idx:02d}_{mod_a})\n"
-                f"error[{err_code}]: {err_desc}\n"
-                f" --> {target_f}:{42 + (c_i % 120)}:13\n"
-                f"  |\n"
-                f"  | let res = {mod_a}::process_batch(&pool, turn_{c_i}, \"{sym_key}\")?;\n"
-                f"  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
-                f"  |\n"
-                f"  = help: inspect module `{mod_b}` invariants in `{rel_file_b}` around cycle {c_i}\n"
-                f"  = note: diagnostic seed {rng.randrange(100000, 999999)} in session {sid}\n\n"
-                f"thread 'tests::{test_name}' panicked at {target_f}:{42 + (c_i % 120)}:13:\n"
-                f"assertion `left == right` failed: expected state hash {rng.randrange(1000, 9999)}, got {rng.randrange(1000, 9999)}\n"
-                f"stack backtrace:\n{trace_frames}\n"
-                f"{diag_notes}\n"
-                f"test {test_name} ... FAILED\n\n"
-                f"failures:\n    tests::{test_name}\n\n"
-                f"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.{12 + (c_i % 85):02d}s\n"
-            )
-        else:
-            err_out = (
-                f"Process exited with code 101\n"
-                f"Output:\n"
-                f"error[{err_code}]: {err_desc}\n"
-                f" --> {target_f}:{42 + (c_i % 120)}:13\n"
-                f"  | let res = {mod_a}::process_batch(&pool, turn_{c_i}, \"{sym_key}\")?;\n"
-                f"  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
-                f"test {test_name} ... FAILED (seed={rng.randrange(100000, 999999)})\n"
-                f"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; finished in 0.08s\n"
-            )
-        lines.append(
-            json.dumps(
-                {
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call_output",
-                        "id": f"out-{call_fail_id}",
-                        "call_id": call_fail_id,
-                        "output": err_out,
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-        # 3. User decision/correction rule (~33% of cycles) + Assistant diagnosis (~50% of cycles)
-        if c_i == 0 or c_i % 3 == 0:
-            rule_phrasing = (
-                f"Never bypass {cfg_key}_c{c_i} in {target_f}; always enforce sym:{mod_a}_s{sess_idx}_{c_i} "
-                f"with isolated guard after {err_code} (revision r{c_i})."
-                if (c_i // 3) % 2 == 0
-                else f"注意：在 {target_f} 中遇到 {err_code} 时不要跳过 {cfg_key}_c{c_i}，确认切换到 sym:{mod_a}_s{sess_idx}_{c_i} 分支策略（第 {c_i} 轮复核）。"
-            )
-            lines.append(
-                json.dumps(
-                    {
-                        "timestamp": ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "message",
-                            "id": f"msg-{sess_idx}-{c_i}-u",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": rule_phrasing}],
-                        },
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        if c_i % 2 == 0:
-            is_s1_target = (repo_idx == 0) and (sess_idx == 0 or (sess_idx // 30) % 2 == 0)
-            is_s3_noise = (repo_idx != 0) and (sess_idx % 60 == 0) and (c_i == 0)
-            extra_notes = ""
-            if c_i % 4 == 0:
-                extra_notes = "\n" + "\n".join(
-                    f"- Check invariant #{k} in `crates/pkg_{repo_idx:02d}_{mod_b}/src/unit_{(file_idx + k) % 200:03d}.rs`: "
-                    f"preserve `process_batch` cursor boundary, bounded retry window, and error propagation after `{err_code}` FAILED case."
-                    for k in range(1, 10)
-                )
-            if is_s1_target or is_s3_noise:
-                diag_summary = (
-                    f"Located error `{err_code}` in `{target_f}` around `{sym_key}` (wal_pool / fts_tokenizer / SQLITE_NOMEM): "
-                    f"cargo test `{test_name}` FAILED because previous process_batch attempt missed bounded retry and explicit `{cfg_key}` 32 MiB guard. "
-                    f"Applying targeted patch to `{target_f}` and `{rel_file_b}`.{extra_notes}"
-                )
-            else:
-                diag_summary = (
-                    f"Located error `{err_code}` in `{target_f}` around `{sym_key}` (crates `{mod_a}` / `{mod_b}` cycle {c_i}): "
-                    f"cargo test `{test_name}` FAILED; adjusted guard `{cfg_key}` step={16 + (c_i % 64)} in process_batch and re-verified `{rel_file_b}`.{extra_notes}"
-                )
-            lines.append(
-                json.dumps(
-                    {
-                        "timestamp": ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "message",
-                            "id": f"msg-{sess_idx}-{c_i}-a",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": diag_summary}],
-                        },
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        # 4. Multi-hunk apply_patch diff (~50% of cycles so actions/MiB tracks ~30-45/MiB)
-        if c_i % 2 == 0:
-            context_block_a = "\n".join(
-                f"     let _slot_{k:02d} = queue.slot({k + c_i % 10}, \"{mod_a}_{k}\")?;"
-                for k in range(18)
-            )
-            context_block_b = "\n".join(
-                f"+    let _guard_{k:02d} = verify_scope_boundary(&scope, {c_i}, {k})?;"
-                for k in range(14)
-            )
-            patch_text = (
-                f"*** Begin Patch\n"
-                f"*** Update File: {target_f}\n"
-                f"@@ -40,26 +40,38 @@ pub fn process_batch_{file_idx:03d}(limit: usize) -> Result<(), Error> {{\n"
-                f"{context_block_a}\n"
-                f"-    let prev_cap = legacy_limit_{mod_a}({128 + (c_i % 64)});\n"
-                f"-    let prev_mode = legacy_dispatch(&state, {c_i});\n"
-                f"+    // Fix {err_code}: enforce {cfg_key} & {sym_key} guard (cycle {c_i})\n"
-                f"+    let cur_cap = validated_limit_{mod_a}(limit, {c_i});\n"
-                f"+    let _retry = apply_backoff_policy(cur_cap, {c_i}, {rng.randrange(10, 999)});\n"
-                f"{context_block_b}\n"
-                f"     Ok(())\n"
-                f"*** Update File: {rel_file_b}\n"
-                f"@@ -120,12 +120,22 @@ mod {mod_b}_checks {{\n"
-                f"     #[test]\n"
-                f"     fn {test_name}() {{\n"
-                f"-        assert!(check_legacy_{mod_b}({c_i}));\n"
-                f"+        let ctx = build_test_ctx(\"{sym_key}\", {c_i});\n"
-                f"+        assert_eq!(verify_{mod_a}(&ctx), Ok({c_i}));\n"
-                f"     }}\n"
-                f"*** End Patch\n"
-            )
-            lines.append(
-                json.dumps(
-                    {
-                        "timestamp": ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call",
-                            "id": call_patch_id,
-                            "name": "apply_patch",
-                            "call_id": call_patch_id,
-                            "arguments": json.dumps({"patch": patch_text}),
-                        },
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            lines.append(
-                json.dumps(
-                    {
-                        "timestamp": ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call_output",
-                            "id": f"out-{call_patch_id}",
-                            "call_id": call_patch_id,
-                            "output": (
-                                f"Success. Updated the following files:\n"
-                                f"M {target_f}\n"
-                                f"M {rel_file_b}\n"
-                                + "\n".join(
-                                    f"verified hunk {h_i:02d} applied cleanly at offset {200 + h_i * 64 + c_i}"
-                                    for h_i in range(1, 11)
-                                )
-                                + "\n"
-                            ),
-                        },
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        # 5. Passing verification command + output (calibrated ~55 KiB heavy vs ~800 B concise)
-        pass_case_cnt = 720 if (c_i % 3 == 0) else 6
-        ok_cases = "\n".join(
-            f"test {mod_a}::tests::case_{k:03d}_{c_i} ... ok (0.{1 + (k + c_i) % 9}ms)"
-            for k in range(pass_case_cnt)
-        )
-        lines.append(
-            json.dumps(
-                {
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call",
-                        "id": call_ok_id,
-                        "name": "exec_command",
-                        "call_id": call_ok_id,
-                        "arguments": json.dumps({"cmd": cmd_str, "workdir": str(repo_dir)}),
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-        lines.append(
-            json.dumps(
-                {
-                    "timestamp": ts,
-                    "type": "response_item",
-                    "payload": {
-                        "type": "function_call_output",
-                        "id": f"out-{call_ok_id}",
-                        "call_id": call_ok_id,
-                        "output": (
-                            f"Process exited with code 0\nOutput:\n"
-                            f"   Compiling pkg_{repo_idx:02d}_{mod_a} v0.1.{c_i % 90} ({repo_dir}/crates/pkg_{repo_idx:02d}_{mod_a})\n"
-                            f"    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.{10 + (c_i % 80):02d}s\n"
-                            f"     Running unittests src/lib.rs (target/debug/deps/pkg_{repo_idx:02d}_{mod_a})\n"
-                            f"{ok_cases}\n"
-                            f"test {test_name} ... ok\n"
-                            f"test result: ok. {pass_case_cnt + 1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.0{1 + (c_i % 8)}s\n"
-                        ),
-                    },
-                },
-                ensure_ascii=False,
-            )
-        )
-
-    return lines
+TOKEN_SEL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
 
 
-def generate_realistic_corpus(
-    ws_root: Path,
-    codex_home: Path,
-    s4b_new_file: Path,
-    s4c_new_file: Path,
-    *,
-    num_repos: int,
-    num_sessions: int,
-    long_sessions: int,
-    very_long_sessions: int,
-    regular_cycles: int,
-    long_cycles: int,
-    very_long_cycles: int,
-    seed: int,
-) -> dict[str, Any]:
-    """Generate statistically calibrated synthetic Coding Agent corpus across `num_repos` real git repos."""
-    rng = random.Random(seed)
-    repo_dirs: list[Path] = []
-    for r_i in range(num_repos):
-        rd = (ws_root / f"repo_{r_i:02d}").resolve()
-        rd.mkdir(parents=True, exist_ok=True)
-        for git_cmd in (
-            ["git", "init"],
-            ["git", "config", "user.email", "bench@rsvu.local"],
-            ["git", "config", "user.name", "SynthBench"],
-        ):
-            subprocess.run(git_cmd, cwd=rd, check=True, capture_output=True)
-        (rd / "README.md").write_text(f"# synthetic repo {r_i}\n", encoding="utf-8")
-        subprocess.run(["git", "add", "README.md"], cwd=rd, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=rd, check=True, capture_output=True)
-        repo_dirs.append(rd)
-
-    sessions_dir = codex_home / "sessions"
-    sessions_dir.mkdir(parents=True, exist_ok=True)
-
-    total_bytes = 0
-    file_sizes: list[int] = []
-    active_long_path: Path | None = None
-    active_long_bytes = 0
-
-    for s_i in range(num_sessions):
-        repo_idx = s_i % num_repos
-        repo_dir = repo_dirs[repo_idx]
-        day = 1 + (s_i % 28)
-        sess_sub = sessions_dir / "2026" / "11" / f"{day:02d}"
-        sess_sub.mkdir(parents=True, exist_ok=True)
-
-        if s_i == 0:
-            # Dedicated ~16 MiB active long session in repo_00 for S4a tail append
-            fname = "rollout-synth-active-long.jsonl"
-            cycles = very_long_cycles
-            repo_idx = 0
-            repo_dir = repo_dirs[0]
-        elif s_i < very_long_sessions:
-            fname = f"rollout-synth-vlong-{s_i:05d}.jsonl"
-            cycles = very_long_cycles
-        elif s_i < long_sessions:
-            fname = f"rollout-synth-long-{s_i:05d}.jsonl"
-            cycles = long_cycles
-        else:
-            fname = f"rollout-synth-reg-{s_i:05d}.jsonl"
-            cycles = regular_cycles
-
-        sess_path = sess_sub / fname
-        sid = f"synth-sess-{s_i:05d}"
-        seed_dec = (s_i < num_repos * 4) or (s_i % 4 == 0)
-
-        lines = build_realistic_session_events(
-            rng=rng,
-            sid=sid,
-            repo_dir=repo_dir,
-            repo_idx=repo_idx,
-            sess_idx=s_i,
-            day=day,
-            cycles=cycles,
-            seed_decisions=seed_dec,
-        )
-        raw_bytes = ("\n".join(lines) + "\n").encode("utf-8")
-        sess_path.write_bytes(raw_bytes)
-        sz = len(raw_bytes)
-        total_bytes += sz
-        file_sizes.append(sz)
-        if s_i == 0:
-            active_long_path = sess_path
-            active_long_bytes = sz
-
-    assert active_long_path is not None
-    file_sizes_sorted = sorted(file_sizes)
-
-    def _q(q: float) -> int:
-        return file_sizes_sorted[min(len(file_sizes_sorted) - 1, int((len(file_sizes_sorted) - 1) * q))]
-
-    # Compute source_id exactly as `rsvu ingest-codex-dir` does (`codex-dir-<sha256[:16]>`)
+def compute_source_id(sessions_dir: Path, sess_path: Path) -> str:
+    """Compute `codex-dir-<sha256[:16]>` matching `rsvu ingest-codex-dir`."""
     canon_sessions = sessions_dir.resolve()
-    rel = active_long_path.resolve().relative_to(canon_sessions)
+    rel = sess_path.resolve().relative_to(canon_sessions)
     h = hashlib.sha256()
     h.update(str(canon_sessions).encode("utf-8"))
     h.update(b"\0")
     h.update(str(rel).replace("\\", "/").encode("utf-8"))
-    active_long_source_id = f"codex-dir-{h.hexdigest()[:16]}"
+    return f"codex-dir-{h.hexdigest()[:16]}"
 
-    # Generate standalone ~1.1 MiB new session for S4b and ~20 MiB new long session for S4c
-    s4b_lines = build_realistic_session_events(
-        rng=rng,
-        sid="synth-s4b-new-0001",
-        repo_dir=repo_dirs[0],
-        repo_idx=0,
-        sess_idx=9999,
-        day=28,
-        cycles=max(10, regular_cycles * 2),
-        seed_decisions=True,
-    )
-    s4b_bytes = ("\n".join(s4b_lines) + "\n").encode("utf-8")
-    s4b_new_file.write_bytes(s4b_bytes)
 
-    s4c_cycles = max(45, very_long_cycles + max(15, very_long_cycles // 4))
-    s4c_lines = build_realistic_session_events(
-        rng=rng,
-        sid="synth-s4c-new-20m",
-        repo_dir=repo_dirs[0],
-        repo_idx=0,
-        sess_idx=9998,
-        day=28,
-        cycles=s4c_cycles,
-        seed_decisions=True,
+def _extract_msg_text(payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for item in payload.get("content") or []:
+        if isinstance(item, dict):
+            t = item.get("text")
+            if isinstance(t, str) and t:
+                parts.append(t)
+    return "\n".join(parts)
+
+
+def select_corpus_targets_and_queries(corpus_info: CorpusInfo) -> dict[str, Any]:
+    """Deterministically select benchmark repos, S4a target, and S1/S2 queries from the corpus.
+
+    Selection rules:
+    1. `target_repo`: repo with the highest session count (tie-break lexicographically smallest path).
+    2. `second_repo`: repo with the 2nd highest session count (tie-break lexicographically smallest path).
+    3. `active_long` (S4a): session in `target_repo` (fallback: all repos) whose size is in `[8 MiB, 24 MiB]`
+       closest to `16 MiB` (fallback: largest session `<= 48 MiB`).
+    4. `S1_search`: 5 identifiers appearing in `target_repo` user/assistant messages with `len >= 6`,
+       containing `_` or mixedCase (excluding synthetic `sp_` span IDs), corpus session document frequency
+       in `[1%, 5%]` across all sessions (gradually widening only if `< 5` exist), sorted by `(df_asc, term_lex)`.
+    5. `S1_highfreq`: top-5 highest-df terms (`len >= 4`, alpha/underscore) from corpus messages that also
+       appear in `target_repo` user/assistant messages, sorted by `(-df_desc, term_lex)`.
+    6. `S2` prompt: first user message `[:400]` from the largest session in `target_repo` with a user message.
+    """
+    repo_by_idx = {r.idx: r for r in corpus_info.repos}
+    sessions_by_repo: dict[int, list[tuple[int, Path, SessionState, int]]] = collections.defaultdict(list)
+    for idx, (path, state) in enumerate(zip(corpus_info.files, corpus_info.session_states, strict=True)):
+        sessions_by_repo[state.repo_idx].append((idx, path, state, path.stat().st_size))
+
+    ranked = sorted(
+        corpus_info.repos,
+        key=lambda r: (-len(sessions_by_repo.get(r.idx, ())), str(r.path)),
     )
-    s4c_bytes = ("\n".join(s4c_lines) + "\n").encode("utf-8")
-    s4c_new_file.write_bytes(s4c_bytes)
+    if len(ranked) < 2:
+        raise RuntimeError(f"Expected >= 2 repos in generated corpus, got {len(ranked)}")
+    target_repo = ranked[0]
+    second_repo = ranked[1]
+
+    target_sessions = sessions_by_repo[target_repo.idx]
+    lo_b, mid_b, hi_b, max_b = 8 * 1024 * 1024, 16 * 1024 * 1024, 24 * 1024 * 1024, 48 * 1024 * 1024
+    in_band = [item for item in target_sessions if lo_b <= item[3] <= hi_b]
+    if not in_band:
+        all_items = [item for items in sessions_by_repo.values() for item in items]
+        in_band = [item for item in all_items if lo_b <= item[3] <= hi_b]
+    if in_band:
+        _, active_long_path, active_long_state, active_long_bytes = min(
+            in_band, key=lambda it: (abs(it[3] - mid_b), str(it[1]))
+        )
+    else:
+        pool = [it for it in target_sessions if it[3] <= max_b] or target_sessions
+        _, active_long_path, active_long_state, active_long_bytes = max(
+            pool, key=lambda it: (it[3], str(it[1]))
+        )
+    active_long_repo = repo_by_idx[active_long_state.repo_idx]
+
+    df_counts: collections.Counter[str] = collections.Counter()
+    canonical_forms: dict[str, str] = {}
+    target_ua_terms: set[str] = set()
+    first_user_by_idx: dict[int, str] = {}
+
+    for idx, (path, state) in enumerate(zip(corpus_info.files, corpus_info.session_states, strict=True)):
+        seen_in_file: set[str] = set()
+        is_target = state.repo_idx == target_repo.idx
+        with path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                obj = json.loads(raw_line)
+                if obj.get("type") != "response_item":
+                    continue
+                pl = obj.get("payload")
+                if not isinstance(pl, dict):
+                    continue
+                pt = pl.get("type")
+                texts: list[str] = []
+                role = pl.get("role")
+                if pt == "message" and role in ("user", "assistant", "developer"):
+                    txt = _extract_msg_text(pl)
+                    if txt:
+                        texts.append(txt)
+                        if role == "user" and is_target and idx not in first_user_by_idx:
+                            first_user_by_idx[idx] = txt
+                elif pt == "function_call_output":
+                    out = pl.get("output")
+                    if isinstance(out, str) and out:
+                        texts.append(out)
+                is_target_ua = is_target and pt == "message" and role in ("user", "assistant")
+                for txt in texts:
+                    for m in TOKEN_SEL_RE.finditer(txt):
+                        tok = m.group(0)
+                        low = tok.lower()
+                        canonical_forms.setdefault(low, tok)
+                        seen_in_file.add(low)
+                        if is_target_ua and m.start() < 2000:
+                            target_ua_terms.add(low)
+        for low in seen_in_file:
+            df_counts[low] += 1
+
+    n_files = len(corpus_info.files)
+
+    def _is_ident(tok: str) -> bool:
+        if len(tok) < 6 or tok.lower().startswith("sp_"):
+            return False
+        return "_" in tok or (any(c.islower() for c in tok) and any(c.isupper() for c in tok))
+
+    ident_pool = [
+        (df_counts[low], canonical_forms[low])
+        for low in target_ua_terms
+        if _is_ident(canonical_forms[low]) and df_counts[low] > 0
+    ]
+    bands = [
+        (max(1, math.ceil(0.01 * n_files)), max(2, math.floor(0.05 * n_files))),
+        (1, max(3, math.ceil(0.15 * n_files))),
+        (1, n_files),
+    ]
+    s1_search: list[str] = []
+    for lo_df, hi_df in bands:
+        cands = sorted(
+            (item for item in ident_pool if lo_df <= item[0] <= max(lo_df, hi_df)),
+            key=lambda it: (it[0], it[1]),
+        )
+        if len(cands) >= 5 or hi_df == n_files:
+            s1_search = [term for _, term in cands[:5]]
+            break
+    if not s1_search:
+        raise RuntimeError("Failed to select deterministic S1_search queries from target_repo")
+
+    hf_cands = sorted(
+        (
+            (-df_counts[low], canonical_forms[low])
+            for low in target_ua_terms
+            if len(canonical_forms[low]) >= 4 and not low.startswith("sp_")
+        ),
+        key=lambda it: (it[0], it[1]),
+    )
+    s1_highfreq = [term for _, term in hf_cands[:5]]
+    if not s1_highfreq:
+        raise RuntimeError("Failed to select deterministic S1_highfreq queries from target_repo")
+
+    largest_target_sessions = sorted(target_sessions, key=lambda it: (-it[3], str(it[1])))
+    prompt_text = ""
+    for idx, _, _, _ in largest_target_sessions:
+        if idx in first_user_by_idx and first_user_by_idx[idx].strip():
+            prompt_text = first_user_by_idx[idx].strip()[:400]
+            break
+    if not prompt_text:
+        raise RuntimeError("Failed to locate a user prompt inside target_repo")
 
     return {
-        "repo_dirs": repo_dirs,
-        "total_corpus_bytes": total_bytes,
-        "file_size_p50_kib": round(_q(0.50) / 1024.0, 1),
-        "file_size_p90_mib": round(_q(0.90) / (1024.0 * 1024.0), 2),
-        "file_size_p95_mib": round(_q(0.95) / (1024.0 * 1024.0), 2),
+        "target_repo": target_repo,
+        "target_repo_sessions": len(target_sessions),
+        "second_repo": second_repo,
+        "second_repo_sessions": len(sessions_by_repo[second_repo.idx]),
         "active_long_path": active_long_path,
+        "active_long_state": active_long_state,
+        "active_long_repo": active_long_repo,
         "active_long_bytes": active_long_bytes,
-        "active_long_source_id": active_long_source_id,
-        "s4b_bytes": len(s4b_bytes),
-        "s4c_bytes": len(s4c_bytes),
+        "active_long_source_id": compute_source_id(corpus_info.sessions_dir, active_long_path),
+        "s1_search": s1_search,
+        "s1_highfreq": s1_highfreq,
+        "prompt_text": prompt_text,
     }
+
+
+def create_standalone_session(
+    stage_dir: Path,
+    *,
+    repo: RepoInfo,
+    prof: dict[str, Any],
+    dev_pool: DeveloperPool,
+    seed: int,
+    target_bytes: int,
+    turns: int,
+    duration_sec: float,
+    force_decision_lifecycle: bool = False,
+) -> Path:
+    """Create a standalone calibrated session file in `stage_dir` using `synth.session.write_session`."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    path, _ = write_session(
+        stage_dir,
+        repo=repo,
+        prof=prof,
+        dev_pool=dev_pool,
+        rng=random.Random(seed),
+        target_bytes=target_bytes,
+        turns=turns,
+        duration_sec=duration_sec,
+        is_team=False,
+        force_decision_lifecycle=force_decision_lifecycle,
+    )
+    return path
+
+
+
+
+
 
 
 def query_rsvu_counts(db_path: Path) -> dict[str, Any]:
@@ -971,42 +649,84 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         dir="/tmp", prefix="rsvu-synth-real-", ignore_cleanup_errors=True
     ) as td:
         tmp = Path(td).resolve()
-        ws_root = tmp / "ws"
         codex_home = tmp / "codex_home"
-        s4b_new_src = tmp / "rollout-synth-s4b-new.jsonl"
-        s4c_new_src = tmp / "rollout-synth-s4c-new-20m.jsonl"
+        profile_path = Path(args.profile).expanduser().resolve()
+        prof = load_calibration_profile(profile_path)
+        skeleton_path = profile_path.parent / "schema_skeleton.json"
+        skeleton = json.loads(skeleton_path.read_text(encoding="utf-8"))
 
         print(
-            f"[1/8] Generating {args.sessions} calibrated Coding Agent sessions "
-            f"({args.long_sessions} long, {args.very_long_sessions} very-long, {args.repos} git repos)...",
+            f"[1/8] Generating calibrated synth_v2 corpus (target={args.total_mib:.1f} MiB, seed={args.seed})...",
             flush=True,
         )
         t_gen0 = time.perf_counter()
-        gen_info = generate_realistic_corpus(
-            ws_root,
+        corpus_info = generate_corpus(
             codex_home,
-            s4b_new_src,
-            s4c_new_src,
-            num_repos=args.repos,
-            num_sessions=args.sessions,
-            long_sessions=args.long_sessions,
-            very_long_sessions=args.very_long_sessions,
-            regular_cycles=args.regular_cycles,
-            long_cycles=args.long_cycles,
-            very_long_cycles=args.very_long_cycles,
+            total_mib=args.total_mib,
             seed=args.seed,
+            profile_path=profile_path,
         )
-        repo_dirs: list[Path] = gen_info["repo_dirs"]
-        repo_0 = repo_dirs[0]
-        repo_1 = repo_dirs[1]
-        active_long_path: Path = gen_info["active_long_path"]
-        active_long_sid: str = gen_info["active_long_source_id"]
+        raw_fidelity = fidelity_eval.evaluate(
+            corpus_info.sessions_dir,
+            prof,
+            skeleton,
+            expect_mib=args.total_mib,
+        )
+        hg = raw_fidelity.get("hard_gates") or {}
+        sc_cnt = raw_fidelity.get("soft_counts") or {}
+        fidelity_summary = {
+            "g1_pass": bool((hg.get("G1_format_and_coverage") or {}).get("passed")),
+            "g4_pass": bool((hg.get("G4_scale_within_10pct") or {}).get("passed")),
+            "soft_mean": raw_fidelity.get("soft_score_mean"),
+            **sc_cnt,
+        }
+        sel = select_corpus_targets_and_queries(corpus_info)
+        target_repo: RepoInfo = sel["target_repo"]
+        second_repo: RepoInfo = sel["second_repo"]
+        repo_0 = target_repo.path
+        repo_1 = second_repo.path
+        repo_dirs: list[Path] = [r.path for r in corpus_info.repos]
+        active_long_path: Path = sel["active_long_path"]
+        active_long_state: SessionState = sel["active_long_state"]
+        active_long_repo: RepoInfo = sel["active_long_repo"]
+        active_long_bytes: int = sel["active_long_bytes"]
+        active_long_sid: str = sel["active_long_source_id"]
+
+        dev_pool = DeveloperPool(prof["tools"]["message_text_bytes_by_role"]["developer"])
+        s4b_new_src = create_standalone_session(
+            tmp / "s4b_stage",
+            repo=target_repo,
+            prof=prof,
+            dev_pool=dev_pool,
+            seed=args.seed + 101,
+            target_bytes=1_048_576,
+            turns=4,
+            duration_sec=300.0,
+            force_decision_lifecycle=True,
+        )
+        s4c_new_src = create_standalone_session(
+            tmp / "s4c_stage",
+            repo=target_repo,
+            prof=prof,
+            dev_pool=dev_pool,
+            seed=args.seed + 202,
+            target_bytes=20 * 1024 * 1024,
+            turns=24,
+            duration_sec=3600.0,
+            force_decision_lifecycle=True,
+        )
+        s4b_bytes = s4b_new_src.stat().st_size
+        s4c_bytes = s4c_new_src.stat().st_size
+        p50_kib = round(corpus_info.file_size_quantiles_bytes["p50"] / 1024.0, 1)
+        p90_mib = round(corpus_info.file_size_quantiles_bytes["p90"] / (1024.0 * 1024.0), 2)
+        p95_mib = round(corpus_info.file_size_quantiles_bytes["p95"] / (1024.0 * 1024.0), 2)
         print(
-            f"      Generated {round(gen_info['total_corpus_bytes'] / (1024*1024), 2)} MiB corpus "
-            f"(p50={gen_info['file_size_p50_kib']} KiB, p90={gen_info['file_size_p90_mib']} MiB, "
-            f"active_long={round(gen_info['active_long_bytes']/(1024*1024), 2)} MiB, "
-            f"s4b={round(gen_info['s4b_bytes']/(1024*1024), 2)} MiB, "
-            f"s4c={round(gen_info['s4c_bytes']/(1024*1024), 2)} MiB) in {round(time.perf_counter()-t_gen0, 2)}s",
+            f"      Generated {len(corpus_info.files)} sessions / {len(corpus_info.repos)} repos / "
+            f"{round(corpus_info.total_bytes / (1024*1024), 2)} MiB "
+            f"(p50={p50_kib} KiB, p90={p90_mib} MiB, active_long={round(active_long_bytes/(1024*1024), 2)} MiB, "
+            f"s4b={round(s4b_bytes/(1024*1024), 2)} MiB, s4c={round(s4c_bytes/(1024*1024), 2)} MiB; "
+            f"fidelity soft={fidelity_summary.get('soft_mean')}, pass={fidelity_summary.get('pass')}/20) "
+            f"in {round(time.perf_counter()-t_gen0, 2)}s",
             flush=True,
         )
 
@@ -1083,8 +803,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError(f"rsvu cold build failed (iter={cb_i}) rc={rc_rb}: {err_rb}")
             rsvu_ingest_rep = json.loads(out_rb)
             rsvu_counts = query_rsvu_counts(rsvu_db)
-            if int(rsvu_ingest_rep.get("files_ingested", 0)) != args.sessions:
-                raise RuntimeError(f"Expected {args.sessions} ingested files, got {rsvu_ingest_rep}")
+            if int(rsvu_ingest_rep.get("files_ingested", 0)) != len(corpus_info.files):
+                raise RuntimeError(f"Expected {len(corpus_info.files)} ingested files, got {rsvu_ingest_rep}")
             r_cb_samples.append(rsvu_build_m)
 
             deja_idx.parent.mkdir(parents=True, exist_ok=True)
@@ -1123,21 +843,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         print(f"[3/8] Running S1/S1_highfreq/S2/S3 interleaved queries (N={args.runs})...", flush=True)
         rt_dir = tmp / "rt_main"
         daemon, sock_path = start_daemon(rsvu_bin, rsvu_db, rt_dir, clean_env)
-        queries = [
-            "wal_pool",
-            "SQLITE_NOMEM",
-            "fts_tokenizer",
-            "bounded retry",
-            "32 MiB",
-        ]
-        highfreq_queries = [
-            "error",
-            "cargo",
-            "process_batch",
-            "FAILED",
-            "crates",
-        ]
-        prompt_text = "检查 cfg:fts_tokenizer_cap_r00 与 sym:wal_pool_r00_s0000 配置约束"
+        queries: list[str] = sel["s1_search"]
+        highfreq_queries: list[str] = sel["s1_highfreq"]
+        prompt_text: str = sel["prompt_text"]
         audit_tmp = tmp / "audit_query.json"
         daemon_fp_tmp = tmp / "daemon_fp.json"
         r_s1, d_s1 = [], []
@@ -1145,6 +853,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         r_hf_timeouts, r_hf_errors, d_hf_errors = 0, 0, 0
         r_s2c, d_s2c = [], []
         r_s2w, d_s2w = [], []
+        r_s2c_items: list[int] = []
+        r_s2w_items: list[int] = []
         r_s3, d_s3 = [], []
 
         try:
@@ -1175,8 +885,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 if rc_r != 0 or rc_d != 0:
                     raise RuntimeError(f"S1 failed rc_r={rc_r} ({err_r}) rc_d={rc_d} ({err_d})")
-                if not json.loads(out_r).get("hits") or not json.loads(out_d).get("hits"):
-                    raise RuntimeError(f"S1 returned empty hits at iter={i} query={q}")
+                r_hits = json.loads(out_r).get("hits") or []
+                d_hits = json.loads(out_d).get("hits") or []
+                if not r_hits or not d_hits:
+                    raise RuntimeError(
+                        f"S1 returned empty hits at iter={i} query={q}: rsvu_hits={len(r_hits)} deja_hits={len(d_hits)}"
+                    )
                 if i > 0:
                     r_s1.append(m_r)
                     d_s1.append(m_d)
@@ -1253,11 +967,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 if rc_r != 0 or rc_d != 0:
                     raise RuntimeError(f"S2 cold failed rc_r={rc_r} ({err_r}) rc_d={rc_d} ({err_d})")
                 aud_c = json.loads(audit_tmp.read_text(encoding="utf-8"))
-                if aud_c.get("degraded_reason") is not None or int(aud_c.get("items_returned", 0)) < 1:
-                    raise RuntimeError(f"S2 cold rsvu audit failure: {aud_c}")
+                if aud_c.get("degraded_reason") is not None:
+                    raise RuntimeError(f"S2 cold rsvu audit degraded: {aud_c}")
                 if i > 0:
                     r_s2c.append(m_rc)
                     d_s2c.append(m_dc)
+                    r_s2c_items.append(int(aud_c.get("items_returned", 0)))
 
                 # S2_hook_warm (IPC: measure CLI + shared daemon)
                 audit_tmp.unlink(missing_ok=True)
@@ -1288,44 +1003,23 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 if rc_r != 0 or rc_d != 0:
                     raise RuntimeError(f"S2 warm failed rc_r={rc_r} rc_d={rc_d}")
                 aud_w = json.loads(audit_tmp.read_text(encoding="utf-8"))
-                if aud_w.get("degraded_reason") is not None or int(aud_w.get("items_returned", 0)) < 1:
-                    raise RuntimeError(f"S2 warm rsvu audit failure: {aud_w}")
+                if aud_w.get("degraded_reason") is not None:
+                    raise RuntimeError(f"S2 warm rsvu audit degraded: {aud_w}")
                 if i > 0:
                     r_s2w.append(m_rw)
                     d_s2w.append(m_dw)
+                    r_s2w_items.append(int(aud_w.get("items_returned", 0)))
 
-                # S3_cross_project
-                hint_file = tmp / f"s3_repo1_{i}.jsonl"
-                hint_file.write_text(
-                    "\n".join(
-                        [
-                            json.dumps(
-                                {
-                                    "timestamp": "2026-11-28T11:00:00Z",
-                                    "type": "session_meta",
-                                    "payload": {"id": f"s3-r1-{i}", "cwd": str(repo_1)},
-                                }
-                            ),
-                            json.dumps(
-                                {
-                                    "timestamp": "2026-11-28T11:00:01Z",
-                                    "type": "response_item",
-                                    "payload": {
-                                        "type": "message",
-                                        "role": "user",
-                                        "content": [
-                                            {
-                                                "type": "input_text",
-                                                "text": f"Cross-project update turn {i} in repo_01",
-                                            }
-                                        ],
-                                    },
-                                }
-                            ),
-                        ]
-                    )
-                    + "\n",
-                    encoding="utf-8",
+                # S3_cross_project (realistic ~20 KB session written on second_repo)
+                hint_file = create_standalone_session(
+                    tmp / f"s3_stage_{i}",
+                    repo=second_repo,
+                    prof=prof,
+                    dev_pool=dev_pool,
+                    seed=args.seed + 500 + i,
+                    target_bytes=20_000,
+                    turns=1,
+                    duration_sec=30.0,
                 )
                 ack = ipc_roundtrip(
                     sock_path,
@@ -1524,10 +1218,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 except subprocess.TimeoutExpired:
                     p.kill()
 
-        # 5. S4b: Add a brand-new ~1.1 MiB session on CoW clones (before S4a mutates active_long_path)
-        print(f"[5/8] Running S4b_new_session (~{round(gen_info['s4b_bytes']/(1024*1024),2)} MiB file, N={args.runs_s4})...", flush=True)
+        # 5. S4b: Add a brand-new ~1.0 MiB session on CoW clones (before S4a mutates active_long_path)
+        print(f"[5/8] Running S4b_new_session (~{round(s4b_bytes/(1024*1024),2)} MiB file, N={args.runs_s4})...", flush=True)
         r_s4b, d_s4b = [], []
         s4b_deja_dst = codex_home / "sessions/2026/11/28/rollout-synth-s4b-added.jsonl"
+        s4b_deja_dst.parent.mkdir(parents=True, exist_ok=True)
         for i in range(args.runs_s4 + 1):
             with tempfile.TemporaryDirectory(
                 dir="/tmp", prefix="rsvu-synth-s4b-", ignore_cleanup_errors=True
@@ -1575,9 +1270,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     d_s4b.append(m_d4b)
 
         # 6. S4c: Add a brand-new ~20 MiB long session from scratch on CoW clones
-        print(f"[6/8] Running S4c_new_long_session (~{round(gen_info['s4c_bytes']/(1024*1024),2)} MiB file, N={args.runs_s4})...", flush=True)
+        print(f"[6/8] Running S4c_new_long_session (~{round(s4c_bytes/(1024*1024),2)} MiB file, N={args.runs_s4})...", flush=True)
         r_s4c, d_s4c = [], []
         s4c_deja_dst = codex_home / "sessions/2026/11/28/rollout-synth-s4c-added-20m.jsonl"
+        s4c_deja_dst.parent.mkdir(parents=True, exist_ok=True)
         for i in range(args.runs_s4 + 1):
             with tempfile.TemporaryDirectory(
                 dir="/tmp", prefix="rsvu-synth-s4c-", ignore_cleanup_errors=True
@@ -1624,28 +1320,27 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     r_s4c.append(m_r4c)
                     d_s4c.append(m_d4c)
 
-        # 7. S4a: Tail-append 1 fix cycle to existing ~16 MiB active long session
+        # 7. S4a: Tail-append 1 turn to existing 8..24 MiB active long session
         # Preserves the exact inode & path so rsvu executes true ByteOffset resume + prefix-freeze sliding window.
         print(
-            f"[7/8] Running S4a_long_session_tail_append (appending turns to ~{round(gen_info['active_long_bytes']/(1024*1024),1)} MiB session, N={args.runs_s4})...",
+            f"[7/8] Running S4a_long_session_tail_append (appending turns to ~{round(active_long_bytes/(1024*1024),1)} MiB session, N={args.runs_s4})...",
             flush=True,
         )
         r_s4a, d_s4a = [], []
         prev_offset = active_long_path.stat().st_size
+        orig_ino = active_long_path.stat().st_ino
         rng_tail = random.Random(args.seed + 999)
         for i in range(args.runs_s4 + 1):
-            tail_events = build_realistic_session_events(
+            active_long_state = append_turns(
+                active_long_path,
+                active_long_state,
+                n_turns=1,
+                prof=prof,
+                repo=active_long_repo,
                 rng=rng_tail,
-                sid="synth-sess-00000",
-                repo_dir=repo_0,
-                repo_idx=0,
-                sess_idx=i + 10000,
-                day=28,
-                cycles=1,
-                seed_decisions=False,
-            )[1:]  # skip duplicate session_meta
-            with active_long_path.open("a", encoding="utf-8") as fh:
-                fh.write("\n".join(tail_events) + "\n")
+            )
+            if active_long_path.stat().st_ino != orig_ino:
+                raise RuntimeError(f"S4a inode changed unexpectedly for {active_long_path}")
 
             rc_r, out_r4a, err_r, m_r4a = run_timed(
                 [
@@ -1656,7 +1351,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "--file",
                     str(active_long_path),
                     "--cwd",
-                    str(repo_0),
+                    str(active_long_repo.path),
                     "--source-id",
                     active_long_sid,
                     "--mode",
@@ -1689,7 +1384,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=True).stdout.strip()
     ) // (1024**3)
 
-    raw_mib = gen_info["total_corpus_bytes"] / (1024 * 1024)
+    raw_mib = corpus_info.total_bytes / (1024 * 1024)
+    s2c_nz = round(sum(1 for x in r_s2c_items if x > 0) / max(1, len(r_s2c_items)), 3)
+    s2w_nz = round(sum(1 for x in r_s2w_items if x > 0) / max(1, len(r_s2w_items)), 3)
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "host_env": {
@@ -1700,25 +1397,31 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "dejavu_version": "0.25.5",
         },
         "corpus": {
-            "kind": "100% synthetic statistically calibrated Coding Agent Codex JSONL corpus",
-            "calibration_basis": "Aggregate statistical ratios observed on real Coding Agent logs (~15.5 msgs/MiB, ~29.4 calls/MiB, heavy-tailed session & tool-output sizes; zero real content copied)",
+            "generator": "synth_v2",
+            "kind": "100% synthetic statistically calibrated Codex rollout JSONL corpus (schema_skeleton + ratio-only calibration_profile)",
             "seed": args.seed,
-            "repos": args.repos,
-            "unique_file_paths": args.repos * 200,
-            "sessions": args.sessions,
-            "long_sessions": args.long_sessions,
-            "very_long_sessions": args.very_long_sessions,
+            "total_mib_target": args.total_mib,
+            "repos": len(corpus_info.repos),
+            "sessions": len(corpus_info.files),
             "raw_corpus_mib": round(raw_mib, 2),
-            "file_size_p50_kib": gen_info["file_size_p50_kib"],
-            "file_size_p90_mib": gen_info["file_size_p90_mib"],
-            "file_size_p95_mib": gen_info["file_size_p95_mib"],
+            "file_size_p50_kib": p50_kib,
+            "file_size_p90_mib": p90_mib,
+            "file_size_p95_mib": p95_mib,
             "msgs_per_mib": round(rsvu_counts["messages"] / raw_mib, 2) if raw_mib > 0 else 0.0,
             "actions_per_mib": round(rsvu_counts["actions"] / raw_mib, 2) if raw_mib > 0 else 0.0,
-            "active_long_session_mib": round(gen_info["active_long_bytes"] / (1024 * 1024), 2),
-            "s4b_new_session_mib": round(gen_info["s4b_bytes"] / (1024 * 1024), 2),
-            "s4c_new_long_session_mib": round(gen_info["s4c_bytes"] / (1024 * 1024), 2),
+            "active_long_session_mib": round(active_long_bytes / (1024 * 1024), 2),
+            "s4b_new_session_mib": round(s4b_bytes / (1024 * 1024), 2),
+            "s4c_new_long_session_mib": round(s4c_bytes / (1024 * 1024), 2),
             "rsvu_files_ingested": int(rsvu_ingest_rep.get("files_ingested", 0)),
             "rsvu_files_skipped": int(rsvu_ingest_rep.get("files_skipped_unresolvable_scope", 0)),
+        },
+        "fidelity": fidelity_summary,
+        "selected_queries": {
+            "selection_rule": "deterministic target_repo (most sessions, lex tie-break); S1_search 5 target identifiers in 1%-5% corpus session df; S1_highfreq top-5 df >=4 chars; S2 largest target_repo user prompt[:400]",
+            "target_repo_sessions": sel["target_repo_sessions"],
+            "s1_search": queries,
+            "s1_highfreq": highfreq_queries,
+            "s2_prompt_len_chars": len(prompt_text),
         },
         "cold_build": {
             "rsvu": {
@@ -1757,8 +1460,22 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "ok_runs": len(d_s1_hf) - d_hf_errors,
                 },
             },
-            "S2_hook_cold": {"rsvu_cli_db": summarize_metrics(r_s2c), "deja_v0255": summarize_metrics(d_s2c)},
-            "S2_hook_warm": {"rsvu_ipc": summarize_metrics(r_s2w), "deja_v0255": summarize_metrics(d_s2w)},
+            "S2_hook_cold": {
+                "rsvu_cli_db": {
+                    **summarize_metrics(r_s2c),
+                    "items_returned_p50": percentile([float(x) for x in r_s2c_items], 50.0),
+                    "items_returned_nonzero_ratio": s2c_nz,
+                },
+                "deja_v0255": summarize_metrics(d_s2c),
+            },
+            "S2_hook_warm": {
+                "rsvu_ipc": {
+                    **summarize_metrics(r_s2w),
+                    "items_returned_p50": percentile([float(x) for x in r_s2w_items], 50.0),
+                    "items_returned_nonzero_ratio": s2w_nz,
+                },
+                "deja_v0255": summarize_metrics(d_s2w),
+            },
             "S3_cross_project": {
                 "rsvu_ipc_zero_reload": summarize_metrics(r_s3),
                 "deja_v0255_manifest_touch": summarize_metrics(d_s3),
@@ -1808,6 +1525,8 @@ def _fmt_rsvu_peak_mib(m: dict[str, Any]) -> str:
 def render_report_md(summary: dict[str, Any]) -> str:
     env = summary["host_env"]
     c = summary["corpus"]
+    fid = summary.get("fidelity") or {}
+    sq = summary.get("selected_queries") or {}
     cb = summary["cold_build"]
     sc = summary["scenarios"]
     m16 = summary["mcp_16way_idle_4x4"]
@@ -1817,8 +1536,9 @@ def render_report_md(summary: dict[str, Any]) -> str:
         "",
         f"- **测试时间**：`{summary['generated_at']}`",
         f"- **硬件与系统**：`{env['chip']}, {env['ram_gib']} GiB, {env['os']} ({env['arch']})`",
-        f"- **语料规模**：`{c['sessions']}` 份按真实聚合统计比例校准的合成 Codex JSONL（含 `{c['long_sessions']}` 份长会话 / `{c['very_long_sessions']}` 份超长会话，总计 `{c['raw_corpus_mib']} MiB`、`{cb['rsvu']['messages']:,}` 消息（`{c['msgs_per_mib']} msg/MiB`）、`{cb['rsvu']['actions']:,}` 工具调用（`{c['actions_per_mib']} action/MiB`），文件大小 `P50={c['file_size_p50_kib']} KiB / P90={c['file_size_p90_mib']} MiB / P95={c['file_size_p95_mib']} MiB`，覆盖 `{c['repos']}` 个 git 仓库与 `{c['unique_file_paths']:,}` 个源码路径，`seed={c['seed']}`），双方 **100% 完整入库**（`rsvu` 入库 `{c['rsvu_files_ingested']}` / 跳过 `{c['rsvu_files_skipped']}`）",
-        "- **测量口径**：查询、钩子与增量更新 8 项场景严格每组 **`N=20`** 次独立测量；所有经 Daemon 处理的 IPC 场景均按 **`CLI + 共享 Daemon` 合并物理内存与合并 CPU** 报告（与独立运行 `deja` 同口径对比）。首次 1 GiB 全量冷建库作为初始化观测单独列出。",
+        f"- **语料规模 (`{c.get('generator', 'synth_v2')}`)**：`{c['sessions']}` 份按真实聚合统计比例校准的合成 Codex JSONL（总计 `{c['raw_corpus_mib']} MiB`、可提取消息 `{cb['rsvu']['messages']:,}` 条（`{c['msgs_per_mib']} msg/MiB`）、工具调用 `{cb['rsvu']['actions']:,}` 次（`{c['actions_per_mib']} action/MiB`），文件大小 `P50={c['file_size_p50_kib']} KiB / P90={c['file_size_p90_mib']} MiB / P95={c['file_size_p95_mib']} MiB`，覆盖 `{c['repos']}` 个 git 仓库，`seed={c['seed']}`），保真度门禁 `G1={fid.get('g1_pass')} / G4={fid.get('g4_pass')} / soft={fid.get('pass', 0)}/20 pass (mean={fid.get('soft_mean')})`，双方 **100% 完整入库**（`rsvu` 入库 `{c['rsvu_files_ingested']}` / 跳过 `{c['rsvu_files_skipped']}`）",
+        f"- **数据驱动查询词（由目标仓自动筛选）**：`S1_search` = `{', '.join(sq.get('s1_search') or [])}`；`S1_highfreq` = `{', '.join(sq.get('s1_highfreq') or [])}`；`S2` prompt 取目标仓最大会话首条用户指令前 `{sq.get('s2_prompt_len_chars', 0)}` 字符",
+        "- **测量口径**：查询、钩子与增量更新 8 项场景严格每组 **`N=20`** 次独立测量；所有经 Daemon 处理的 IPC 场景均按 **`CLI + 共享 Daemon` 合并物理内存与合并 CPU** 报告（与独立运行 `deja` 同口径对比）。首次 ~1 GiB 全量冷建库作为初始化观测单独列出。",
         "- **复现命令**：`python3 scripts/bench/run_synthetic_scale_bench.py`（可用 `--runs-cold-build K` 重复冷建库）",
         "",
         f"## 1. 首次 ~1 GiB 全量冷建库初始化成本（`N={cb_runs}` 观测，独立清库重跑可用 `--runs-cold-build`）",
@@ -1833,8 +1553,8 @@ def render_report_md(summary: dict[str, Any]) -> str:
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key, label in [
-        ("S1_search", "S1_search 限定/低频技术词搜索 (IPC)"),
-        ("S1_highfreq", "S1_highfreq 高频通用词搜索 (IPC: `error`/`cargo` 等)"),
+        ("S1_search", "S1_search 目标仓低频技术词搜索 (IPC)"),
+        ("S1_highfreq", "S1_highfreq 高频通用词搜索 (IPC)"),
         ("S2_hook_cold", "S2_hook_cold 冷钩子 (独立进程)"),
         ("S2_hook_warm", "S2_hook_warm 热钩子 (IPC)"),
         ("S3_cross_project", "S3_cross_project 跨项目隔离/失效 (IPC)"),
@@ -1846,7 +1566,12 @@ def render_report_md(summary: dict[str, Any]) -> str:
         r_k = next(k for k in row if k.startswith("rsvu"))
         d_k = next(k for k in row if k.startswith("deja"))
         r_m, d_m = row[r_k], row[d_k]
-        extra_r = f"（timeouts={r_m['timeouts']}, errors={r_m['errors']}）" if "timeouts" in r_m and (r_m["timeouts"] or r_m["errors"]) else ""
+        notes: list[str] = []
+        if "timeouts" in r_m and (r_m["timeouts"] or r_m["errors"]):
+            notes.append(f"timeouts={r_m['timeouts']}, errors={r_m['errors']}")
+        if "items_returned_p50" in r_m:
+            notes.append(f"items P50={r_m['items_returned_p50']}")
+        extra_r = f"（{', '.join(notes)}）" if notes else ""
         lines.append(
             f"| {label} (`N={r_m['runs']}`) | {r_m['wall_ms_p50']} / {r_m['wall_ms_p95']} ms{extra_r} | {_fmt_rsvu_peak_mib(r_m)} | "
             f"{r_m['cpu_ms_total_p50']} ms | {d_m['wall_ms_p50']} / {d_m['wall_ms_p95']} ms | {d_m['peak_mib_max']} MiB |"
@@ -1866,13 +1591,12 @@ def render_report_md(summary: dict[str, Any]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run 100% reproducible calibrated large-scale benchmark.")
-    ap.add_argument("--sessions", type=int, default=1000)
-    ap.add_argument("--long-sessions", type=int, default=80)
-    ap.add_argument("--very-long-sessions", type=int, default=10)
-    ap.add_argument("--regular-cycles", type=int, default=8)
-    ap.add_argument("--long-cycles", type=int, default=60)
-    ap.add_argument("--very-long-cycles", type=int, default=240)
-    ap.add_argument("--repos", type=int, default=30)
+    ap.add_argument("--total-mib", type=float, default=1024.0, help="Target corpus size in MiB")
+    ap.add_argument(
+        "--profile",
+        default=str(BENCH_DIR / "synth/calibration_profile.json"),
+        help="Path to ratio-only calibration_profile.json",
+    )
     ap.add_argument("--runs", type=int, default=20)
     ap.add_argument("--runs-s4", type=int, default=20)
     ap.add_argument(
@@ -1882,18 +1606,12 @@ def main() -> int:
         help="Full cold-build runs against cleanly reset DB/index (default 1 since a 1 GiB build takes ~6 min)",
     )
     ap.add_argument("--mcp16-ticks", type=int, default=6)
-    ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--dry-run-smoke", action="store_true", help="Run a tiny 50-session smoke check only")
+    ap.add_argument("--seed", type=int, default=20261216)
+    ap.add_argument("--dry-run-smoke", action="store_true", help="Run a tiny 40 MiB smoke check only")
     args = ap.parse_args()
 
     if args.dry_run_smoke:
-        args.sessions = 50
-        args.long_sessions = 4
-        args.very_long_sessions = 1
-        args.regular_cycles = 3
-        args.long_cycles = 12
-        args.very_long_cycles = 36
-        args.repos = 5
+        args.total_mib = 40.0
         args.runs = 2
         args.runs_s4 = 2
         args.runs_cold_build = 1
@@ -1907,7 +1625,10 @@ def main() -> int:
     if args.dry_run_smoke:
         print("[8/8] Smoke run passed:", json.dumps({
             "corpus": summary["corpus"],
+            "fidelity": summary["fidelity"],
+            "selected_queries": summary["selected_queries"],
             "pr20_five_indexes_mib": summary["cold_build"]["rsvu"]["pr20_five_indexes_mib"],
+            "s1_search": summary["scenarios"]["S1_search"],
             "s1_highfreq": summary["scenarios"]["S1_highfreq"],
             "s4a": summary["scenarios"]["S4a_long_session_tail_append"],
             "s4c": summary["scenarios"]["S4c_new_long_session_20mib"],
