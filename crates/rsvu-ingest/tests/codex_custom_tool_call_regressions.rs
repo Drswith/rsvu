@@ -268,3 +268,74 @@ fn oversized_tool_output_scans_exclusion_before_64k_bound_and_v9_upgrade_backfil
     })?;
     Ok(())
 }
+
+#[test]
+fn secrets_crossing_64k_truncation_boundaries_are_redacted_before_truncation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("redact_before_bound.db");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git"))?;
+    let scope = resolve_scope(&repo)?;
+    let pool = open_pool(&db)?;
+    let redactor = Redactor::new_default()?;
+    let exclusion = ExclusionPolicy::with_standard_defaults();
+    let src = SourceId::parse("secret-bound.jsonl")?;
+    let jsonl = tmp.path().join("secret-bound.jsonl");
+
+    // Place credentials across BOTH the ~32 KiB head-cut and the (len - 32 KiB) tail-cut boundaries.
+    let head_pad = "A".repeat(32_745);
+    let mid_pad = "M".repeat(64_000);
+    let tail_pad = "Z".repeat(32_745);
+    let secret_head_tok = "HEAD_SECRET_TOKEN_918273";
+    let secret_tail_tok = "TAIL_SECRET_TOKEN_445566";
+    let combined = format!(
+        "{head_pad} password=\"{secret_head_tok}\" {mid_pad} password=\"{secret_tail_tok}\" {tail_pad}"
+    );
+
+    let lines = [
+        serde_json::json!({
+            "timestamp": "2026-12-16T12:00:00Z",
+            "type": "session_meta",
+            "payload": { "session_id": "s-sec", "cwd": repo.to_string_lossy() }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-16T12:00:01Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_sec_bound",
+                "output": combined
+            }
+        }),
+    ];
+    fs::write(
+        &jsonl,
+        lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )?;
+
+    ingest_codex_jsonl_file(&pool, &jsonl, &src, &scope, &exclusion, &redactor, 300)?;
+    pool.with_reader(|conn| {
+        let (body, summary): (String, String) = conn
+            .query_row(
+                "SELECT redacted_content, summary FROM messages WHERE role = 'tool'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sql_err)?;
+        assert!(body.len() <= 64 * 1024);
+        assert!(!body.contains(secret_head_tok));
+        assert!(!body.contains(secret_tail_tok));
+        assert!(!body.contains("918273"));
+        assert!(!body.contains("445566"));
+        assert!(!summary.contains(secret_head_tok));
+        assert!(!summary.contains(secret_tail_tok));
+        Ok(())
+    })?;
+    Ok(())
+}

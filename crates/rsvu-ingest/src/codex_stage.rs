@@ -351,9 +351,9 @@ pub(crate) fn apply_parsed_event(
             }
             let turn = TurnSeq::new(state.turn_seq);
             let mid = MessageId::parse(&id)?;
-            let bounded_output = bound_tool_output_utf8(&output, MAX_STORED_TOOL_OUTPUT_BYTES);
-            let (redacted_cow, _) = ctx.redactor.redact(&bounded_output);
-            let redacted_content = redacted_cow.into_owned();
+            let (redacted_full, _) = ctx.redactor.redact(&output);
+            let redacted_content =
+                bound_tool_output_utf8(&redacted_full, MAX_STORED_TOOL_OUTPUT_BYTES);
             let summary = build_compact_summary(&redacted_content, 240);
             let content_hash = hash_message_fields("tool", turn.as_u32(), &redacted_content);
 
