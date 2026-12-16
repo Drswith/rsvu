@@ -62,7 +62,6 @@ class SynthV2Tests(unittest.TestCase):
 
     def test_determinism_and_schema_conformance_20mib(self) -> None:
         skel = json.loads((SYNTH_DIR / "schema_skeleton.json").read_text(encoding="utf-8"))
-        import shutil
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "corpus"
@@ -78,7 +77,8 @@ class SynthV2Tests(unittest.TestCase):
                 f"schema violation: unknown={chk['unknown_signatures']} keys={chk['key_violation_samples']}",
             )
 
-            shutil.rmtree(out_dir)
+            # Generating with a different seed into the same directory must reset workspaces too
+            generate_corpus(out_dir, total_mib=20.0, seed=1)
             info2 = generate_corpus(out_dir, total_mib=20.0, seed=777)
             self.assertEqual(len(info1.files), len(info2.files))
             digests2 = {

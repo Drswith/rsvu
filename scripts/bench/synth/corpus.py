@@ -50,10 +50,10 @@ def generate_corpus(
     out = Path(out_root).resolve()
     sessions_dir = out / "sessions"
     workspaces_dir = out / "workspaces"
-    if sessions_dir.exists() and any(sessions_dir.iterdir()):
-        shutil.rmtree(sessions_dir)
-    sessions_dir.mkdir(parents=True, exist_ok=True)
-    workspaces_dir.mkdir(parents=True, exist_ok=True)
+    for d in (sessions_dir, workspaces_dir):
+        if d.exists() and any(d.iterdir()):
+            shutil.rmtree(d)
+        d.mkdir(parents=True, exist_ok=True)
 
     root_rng = random.Random(seed)
     repo_rng = random.Random(root_rng.getrandbits(64))
