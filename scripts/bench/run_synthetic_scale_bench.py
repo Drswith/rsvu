@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""100% open-source, high-fidelity reproducible large-scale benchmark (`rsvu` vs `déjà vu v0.25.5`).
+"""100% open-source, statistically calibrated large-scale benchmark (`rsvu` vs `déjà vu v0.25.5`).
 
 Generates a realistic multi-repo Coding Agent Codex JSONL corpus inside `/tmp`
-(2,500 sessions, ~1 GiB raw logs across 30 temporary git repositories and 6,000
-unique source paths) featuring:
-- Realistic `exec_command` failures (compiler/test/SQLite/lock errors) -> `apply_patch` diffs -> retry passes
+(1,000 sessions = 910 regular + 80 long + 10 very-long, ~982 MiB raw logs across
+30 temporary git repositories and 6,000 unique source paths) featuring:
+- Heavy-tailed session sizes & tool outputs calibrated to real aggregate ratios
 - Diverse per-module symbols, error codes, configs, and explicit/abandoned/restored decisions
-- Mixed file sizes: 2,450 regular sessions (~280-350 KiB) + 50 long sessions (~6-16 MiB)
-- Both `S4a` (tail-appending 10 turns to an existing ~16 MiB active long session, preserving inode)
-  and `S4b` (adding a new ~1.2 MiB session)
+- `S1_search` + `S1_highfreq` (20x each) and `S2_hook_cold`/`S2_hook_warm`/`S3_cross_project` (20x each)
+- `S4a` (tail-append to ~15.7 MiB long session), `S4b` (new ~1.2 MiB session), `S4c` (new ~22 MiB long session)
+- Same-basis accounting: IPC scenarios measure combined `CLI + shared daemon` peak footprint and CPU
 - `S5` 16-way (4x4) concurrent multi-host MCP steady-state footprint (`footprint -j`)
 
 Zero private data or pre-existing snapshots required.
@@ -60,9 +60,34 @@ def summarize_metrics(samples: list[dict[str, float]]) -> dict[str, Any]:
     walls = [s["wall_ms"] for s in samples]
     users = [s["user_ms"] for s in samples]
     syss = [s["sys_ms"] for s in samples]
+    is_ipc = bool(samples) and "combined_mib" in samples[0]
+    if is_ipc:
+        combined_peaks = [s["combined_mib"] for s in samples]
+        client_peaks = [s["client_peak_mib"] for s in samples]
+        daemon_peaks = [s["daemon_mib"] for s in samples]
+        client_cpus = [s["client_cpu_ms"] for s in samples]
+        daemon_cpus = [s["daemon_cpu_ms"] for s in samples]
+        combined_cpus = [s["combined_cpu_ms"] for s in samples]
+        return {
+            "runs": len(samples),
+            "measurement_scope": "client_plus_shared_daemon",
+            "wall_ms_p50": percentile(walls, 50.0),
+            "wall_ms_p95": percentile(walls, 95.0),
+            "wall_ms_max": round(max(walls), 3),
+            "cpu_ms_total_p50": percentile(combined_cpus, 50.0),
+            "client_cpu_ms_p50": percentile(client_cpus, 50.0),
+            "daemon_cpu_ms_p50": percentile(daemon_cpus, 50.0),
+            "peak_mib_p50": percentile(combined_peaks, 50.0),
+            "peak_mib_max": round(max(combined_peaks), 3),
+            "combined_mib_max": round(max(combined_peaks), 3),
+            "client_peak_mib_max": round(max(client_peaks), 3),
+            "daemon_mib_max": round(max(daemon_peaks), 3),
+        }
+
     peaks = [s["peak_mib"] for s in samples]
     return {
         "runs": len(samples),
+        "measurement_scope": "standalone_process",
         "wall_ms_p50": percentile(walls, 50.0),
         "wall_ms_p95": percentile(walls, 95.0),
         "wall_ms_max": round(max(walls), 3) if walls else 0.0,
@@ -182,6 +207,60 @@ def run_timed(
             "peak_mib": round(peak_mib, 3),
         },
     )
+
+
+def read_proc_cpu_ms(pid: int) -> float:
+    res = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "time="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw = res.stdout.strip()
+    if res.returncode != 0 or not raw:
+        return 0.0
+    days = 0
+    if "-" in raw:
+        d_part, raw = raw.split("-", 1)
+        days = int(d_part)
+    parts = [float(x) for x in raw.split(":")]
+    if len(parts) == 2:
+        secs = parts[0] * 60.0 + parts[1]
+    elif len(parts) == 3:
+        secs = parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+    else:
+        secs = parts[0]
+    return (days * 86400.0 + secs) * 1000.0
+
+
+def run_timed_with_daemon(
+    cmd: list[str],
+    *,
+    daemon_pid: int,
+    fp_json: Path,
+    env: dict[str, str],
+    cwd: Path | None = None,
+    stdin_text: str | None = None,
+    timeout: float = 900.0,
+) -> tuple[int, str, str, dict[str, float]]:
+    """Run an IPC client command and record both client and shared daemon memory/CPU."""
+    d_cpu_before = read_proc_cpu_ms(daemon_pid)
+    rc, out, err, m = run_timed(cmd, env=env, cwd=cwd, stdin_text=stdin_text, timeout=timeout)
+    d_cpu_after = read_proc_cpu_ms(daemon_pid)
+    d_fp = sample_footprint([daemon_pid], fp_json).get(daemon_pid, 0.0)
+    client_cpu = round(m["user_ms"] + m["sys_ms"], 3)
+    daemon_cpu = round(max(0.0, d_cpu_after - d_cpu_before), 3)
+    m.update(
+        {
+            "client_peak_mib": m["peak_mib"],
+            "daemon_mib": d_fp,
+            "combined_mib": round(m["peak_mib"] + d_fp, 3),
+            "client_cpu_ms": client_cpu,
+            "daemon_cpu_ms": daemon_cpu,
+            "combined_cpu_ms": round(client_cpu + daemon_cpu, 3),
+        }
+    )
+    return rc, out, err, m
 
 
 def sample_footprint(pids: list[int], out_json: Path) -> dict[int, float]:
@@ -931,7 +1010,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
 
-        # Initialize rsvu DB
+        # Initialize empty legacy dir marker + clean reset helpers for cold build
         empty_lcfg = tmp / "empty_lcfg"
         empty_lidx = tmp / "empty_lidx"
         empty_lcfg.mkdir()
@@ -939,80 +1018,103 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         (empty_lcfg / "config.toml").write_text("exclude_projects = []\n", encoding="utf-8")
 
         rsvu_db = tmp / "rsvu_real.db"
-        subprocess.run(
-            [str(rsvu_bin), "init-db", "--db", str(rsvu_db)],
-            env=clean_env,
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            [
-                str(rsvu_bin),
-                "migrate-legacy-policy",
-                "--db",
-                str(rsvu_db),
-                "--legacy-config-dir",
-                str(empty_lcfg),
-                "--legacy-index-dir",
-                str(empty_lidx),
-            ],
-            env=clean_env,
-            check=True,
-            capture_output=True,
-        )
-
-        # 2. Cold Build comparison
-        print("[2/8] Cold build: rsvu ingest-codex-dir vs deja index --rebuild...", flush=True)
-        rc_rb, out_rb, err_rb, rsvu_build_m = run_timed(
-            [
-                str(rsvu_bin),
-                "ingest-codex-dir",
-                "--db",
-                str(rsvu_db),
-                "--dir",
-                str(codex_home / "sessions"),
-                "--mode",
-                "offline",
-                "--segment-turns",
-                "32",
-                "--require-migrated-policy",
-            ],
-            env=clean_env,
-            timeout=900.0,
-        )
-        if rc_rb != 0:
-            raise RuntimeError(f"rsvu cold build failed rc={rc_rb}: {err_rb}")
-        rsvu_ingest_rep = json.loads(out_rb)
-        rsvu_counts = query_rsvu_counts(rsvu_db)
-        if int(rsvu_ingest_rep.get("files_ingested", 0)) != args.sessions:
-            raise RuntimeError(f"Expected {args.sessions} ingested files, got {rsvu_ingest_rep}")
-
         deja_sbx = tmp / "deja_sbx"
         deja_idx = deja_sbx / "idx/index.db"
-        deja_idx.parent.mkdir(parents=True, exist_ok=True)
-        deja_env_build = build_deja_env(
-            deja_sbx, deja_idx, codex_home=codex_home, stores="codex", no_auto_index=False
-        )
-        rc_db, _, err_db, deja_build_m = run_timed(
-            [deja_bin, "index", "--rebuild", "--quiet"],
-            env=deja_env_build,
-            timeout=900.0,
-        )
-        if rc_db not in (0, 3):
-            raise RuntimeError(f"deja cold build failed rc={rc_db}: {err_db}")
-        deja_env = build_deja_env(
-            deja_sbx, deja_idx, codex_home=codex_home, stores="codex", no_auto_index=True
-        )
-        deja_idx_bytes = dir_size_bytes(deja_idx)
-        deja_exp_bytes = (
-            (deja_idx / "experience.gob").stat().st_size
-            if (deja_idx / "experience.gob").is_file()
-            else 0
-        )
+
+        # 2. Cold Build comparison (repeat N=--runs-cold-build against cleanly reset DB/index)
         print(
-            f"      rsvu build={round(rsvu_build_m['wall_ms']/1000, 2)}s ({rsvu_counts['messages']:,} msgs, "
+            f"[2/8] Cold build (N={args.runs_cold_build}): rsvu ingest-codex-dir vs deja index --rebuild...",
+            flush=True,
+        )
+        r_cb_samples: list[dict[str, float]] = []
+        d_cb_samples: list[dict[str, float]] = []
+        rsvu_ingest_rep: dict[str, Any] = {}
+        rsvu_counts: dict[str, Any] = {}
+        deja_env_build: dict[str, str] = {}
+        deja_env: dict[str, str] = {}
+        deja_idx_bytes = 0
+        deja_exp_bytes = 0
+
+        for cb_i in range(args.runs_cold_build):
+            for p in (rsvu_db, Path(f"{rsvu_db}-wal"), Path(f"{rsvu_db}-shm")):
+                p.unlink(missing_ok=True)
+            if deja_idx.exists():
+                shutil.rmtree(deja_idx)
+
+            subprocess.run(
+                [str(rsvu_bin), "init-db", "--db", str(rsvu_db)],
+                env=clean_env,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    str(rsvu_bin),
+                    "migrate-legacy-policy",
+                    "--db",
+                    str(rsvu_db),
+                    "--legacy-config-dir",
+                    str(empty_lcfg),
+                    "--legacy-index-dir",
+                    str(empty_lidx),
+                ],
+                env=clean_env,
+                check=True,
+                capture_output=True,
+            )
+            rc_rb, out_rb, err_rb, rsvu_build_m = run_timed(
+                [
+                    str(rsvu_bin),
+                    "ingest-codex-dir",
+                    "--db",
+                    str(rsvu_db),
+                    "--dir",
+                    str(codex_home / "sessions"),
+                    "--mode",
+                    "offline",
+                    "--segment-turns",
+                    "32",
+                    "--require-migrated-policy",
+                ],
+                env=clean_env,
+                timeout=900.0,
+            )
+            if rc_rb != 0:
+                raise RuntimeError(f"rsvu cold build failed (iter={cb_i}) rc={rc_rb}: {err_rb}")
+            rsvu_ingest_rep = json.loads(out_rb)
+            rsvu_counts = query_rsvu_counts(rsvu_db)
+            if int(rsvu_ingest_rep.get("files_ingested", 0)) != args.sessions:
+                raise RuntimeError(f"Expected {args.sessions} ingested files, got {rsvu_ingest_rep}")
+            r_cb_samples.append(rsvu_build_m)
+
+            deja_idx.parent.mkdir(parents=True, exist_ok=True)
+            deja_env_build = build_deja_env(
+                deja_sbx, deja_idx, codex_home=codex_home, stores="codex", no_auto_index=False
+            )
+            rc_db, _, err_db, deja_build_m = run_timed(
+                [deja_bin, "index", "--rebuild", "--quiet"],
+                env=deja_env_build,
+                timeout=900.0,
+            )
+            if rc_db not in (0, 3):
+                raise RuntimeError(f"deja cold build failed (iter={cb_i}) rc={rc_db}: {err_db}")
+            deja_env = build_deja_env(
+                deja_sbx, deja_idx, codex_home=codex_home, stores="codex", no_auto_index=True
+            )
+            deja_idx_bytes = dir_size_bytes(deja_idx)
+            deja_exp_bytes = (
+                (deja_idx / "experience.gob").stat().st_size
+                if (deja_idx / "experience.gob").is_file()
+                else 0
+            )
+            d_cb_samples.append(deja_build_m)
+
+        rsvu_cb_sum = summarize_metrics(r_cb_samples)
+        deja_cb_sum = summarize_metrics(d_cb_samples)
+        print(
+            f"      rsvu build P50={round(rsvu_cb_sum['wall_ms_p50']/1000, 2)}s ({rsvu_counts['messages']:,} msgs, "
             f"{rsvu_counts['actions']:,} actions, DB={round(rsvu_counts['total_disk_bytes']/(1024*1024), 1)} MiB) | "
-            f"deja build={round(deja_build_m['wall_ms']/1000, 2)}s (idx={round(deja_idx_bytes/(1024*1024), 1)} MiB, "
+            f"deja build P50={round(deja_cb_sum['wall_ms_p50']/1000, 2)}s (idx={round(deja_idx_bytes/(1024*1024), 1)} MiB, "
             f"experience.gob={round(deja_exp_bytes/(1024*1024), 2)} MiB)",
             flush=True,
         )
@@ -1037,6 +1139,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         ]
         prompt_text = "检查 cfg:fts_tokenizer_cap_r00 与 sym:wal_pool_r00_s0000 配置约束"
         audit_tmp = tmp / "audit_query.json"
+        daemon_fp_tmp = tmp / "daemon_fp.json"
         r_s1, d_s1 = [], []
         r_s1_hf, d_s1_hf = [], []
         r_hf_timeouts, r_hf_errors, d_hf_errors = 0, 0, 0
@@ -1047,8 +1150,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         try:
             for i in range(args.runs + 1):
                 q = queries[i % len(queries)]
-                # S1_search
-                rc_r, out_r, err_r, m_r = run_timed(
+                # S1_search (IPC: measure CLI + shared daemon)
+                rc_r, out_r, err_r, m_r = run_timed_with_daemon(
                     [
                         str(rsvu_bin),
                         "search",
@@ -1063,6 +1166,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         "--query",
                         q,
                     ],
+                    daemon_pid=daemon.pid,
+                    fp_json=daemon_fp_tmp,
                     env=clean_env,
                 )
                 rc_d, out_d, err_d, m_d = run_timed(
@@ -1076,9 +1181,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     r_s1.append(m_r)
                     d_s1.append(m_d)
 
-                # S1_highfreq (honest high-frequency keyword search — never abort on timeout)
+                # S1_highfreq (IPC: measure CLI + shared daemon; never abort on timeout)
                 q_hf = highfreq_queries[i % len(highfreq_queries)]
-                rc_rhf, _, err_rhf, m_rhf = run_timed(
+                rc_rhf, _, err_rhf, m_rhf = run_timed_with_daemon(
                     [
                         str(rsvu_bin),
                         "search",
@@ -1093,6 +1198,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         "--query",
                         q_hf,
                     ],
+                    daemon_pid=daemon.pid,
+                    fp_json=daemon_fp_tmp,
                     env=clean_env,
                 )
                 rc_dhf, _, _, m_dhf = run_timed(
@@ -1152,9 +1259,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     r_s2c.append(m_rc)
                     d_s2c.append(m_dc)
 
-                # S2_hook_warm
+                # S2_hook_warm (IPC: measure CLI + shared daemon)
                 audit_tmp.unlink(missing_ok=True)
-                rc_r, _, err_r, m_rw = run_timed(
+                rc_r, _, err_r, m_rw = run_timed_with_daemon(
                     [
                         str(rsvu_bin),
                         "hook-prompt",
@@ -1171,6 +1278,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         "--audit-json",
                         str(audit_tmp),
                     ],
+                    daemon_pid=daemon.pid,
+                    fp_json=daemon_fp_tmp,
                     env=clean_env,
                 )
                 rc_d, _, err_d, m_dw = run_timed(
@@ -1234,7 +1343,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     raise RuntimeError(f"S3 ingest_hint failed: {ack}")
 
                 audit_tmp.unlink(missing_ok=True)
-                rc_r3, _, _, m_r3 = run_timed(
+                rc_r3, _, _, m_r3 = run_timed_with_daemon(
                     [
                         str(rsvu_bin),
                         "hook-prompt",
@@ -1251,6 +1360,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         "--audit-json",
                         str(audit_tmp),
                     ],
+                    daemon_pid=daemon.pid,
+                    fp_json=daemon_fp_tmp,
                     env=clean_env,
                 )
                 aud_3 = json.loads(audit_tmp.read_text(encoding="utf-8"))
@@ -1611,7 +1722,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         },
         "cold_build": {
             "rsvu": {
-                **rsvu_build_m,
+                **rsvu_cb_sum,
+                "wall_ms": rsvu_cb_sum["wall_ms_p50"],
+                "peak_mib": rsvu_cb_sum["peak_mib_max"],
                 "db_total_mib": round(rsvu_counts["total_disk_bytes"] / (1024 * 1024), 2),
                 "total_indexes_mib": rsvu_counts["total_indexes_mib"],
                 "pr20_five_indexes_mib": rsvu_counts["pr20_five_indexes_mib"],
@@ -1622,7 +1735,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "decisions": rsvu_counts["decisions"],
             },
             "deja_v0255": {
-                **deja_build_m,
+                **deja_cb_sum,
+                "wall_ms": deja_cb_sum["wall_ms_p50"],
+                "peak_mib": deja_cb_sum["peak_mib_max"],
                 "index_total_mib": round(deja_idx_bytes / (1024 * 1024), 2),
                 "experience_gob_mib": round(deja_exp_bytes / (1024 * 1024), 2),
             },
@@ -1681,35 +1796,51 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _fmt_rsvu_peak_mib(m: dict[str, Any]) -> str:
+    if m.get("measurement_scope") == "client_plus_shared_daemon":
+        return (
+            f"{m['combined_mib_max']} MiB"
+            f"（CLI `{m['client_peak_mib_max']}` + 共享 Daemon `{m['daemon_mib_max']}`）"
+        )
+    return f"{m['peak_mib_max']} MiB"
+
+
 def render_report_md(summary: dict[str, Any]) -> str:
     env = summary["host_env"]
     c = summary["corpus"]
     cb = summary["cold_build"]
     sc = summary["scenarios"]
     m16 = summary["mcp_16way_idle_4x4"]
+    cb_runs = cb["rsvu"]["runs"]
     lines = [
         "# 公开可复现统计校准大规模对比基准：`rsvu` vs `déjà vu v0.25.5`",
         "",
         f"- **测试时间**：`{summary['generated_at']}`",
         f"- **硬件与系统**：`{env['chip']}, {env['ram_gib']} GiB, {env['os']} ({env['arch']})`",
         f"- **语料规模**：`{c['sessions']}` 份按真实聚合统计比例校准的合成 Codex JSONL（含 `{c['long_sessions']}` 份长会话 / `{c['very_long_sessions']}` 份超长会话，总计 `{c['raw_corpus_mib']} MiB`、`{cb['rsvu']['messages']:,}` 消息（`{c['msgs_per_mib']} msg/MiB`）、`{cb['rsvu']['actions']:,}` 工具调用（`{c['actions_per_mib']} action/MiB`），文件大小 `P50={c['file_size_p50_kib']} KiB / P90={c['file_size_p90_mib']} MiB / P95={c['file_size_p95_mib']} MiB`，覆盖 `{c['repos']}` 个 git 仓库与 `{c['unique_file_paths']:,}` 个源码路径，`seed={c['seed']}`），双方 **100% 完整入库**（`rsvu` 入库 `{c['rsvu_files_ingested']}` / 跳过 `{c['rsvu_files_skipped']}`）",
-        "- **复现命令**：`python3 scripts/bench/run_synthetic_scale_bench.py`",
+        "- **测量口径**：查询、钩子与增量更新 8 项场景严格每组 **`N=20`** 次独立测量；所有经 Daemon 处理的 IPC 场景均按 **`CLI + 共享 Daemon` 合并物理内存与合并 CPU** 报告（与独立运行 `deja` 同口径对比）。首次 1 GiB 全量冷建库作为初始化观测单独列出。",
+        "- **复现命令**：`python3 scripts/bench/run_synthetic_scale_bench.py`（可用 `--runs-cold-build K` 重复冷建库）",
         "",
-        "## 1. 全量建库、检索与增量性能对比（高精度 `perf_counter` + `/usr/bin/time -l`）",
+        f"## 1. 首次 ~1 GiB 全量冷建库初始化成本（`N={cb_runs}` 观测，独立清库重跑可用 `--runs-cold-build`）",
         "",
-        "| 场景 | `rsvu` P50 / P95 | `rsvu` 峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 |",
+        "| 场景 | `rsvu` P50 / P95 | `rsvu` 峰值内存 & 磁盘产物 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 & 磁盘产物 |",
         "| --- | ---: | ---: | ---: | ---: |",
-        f"| 首次全量建库 (`{c['sessions']}` 会话 / `{c['raw_corpus_mib']} MiB`) | {round(cb['rsvu']['wall_ms']/1000.0, 2)} s | {cb['rsvu']['peak_mib']} MiB（DB `{cb['rsvu']['db_total_mib']} MiB`，总索引 `{cb['rsvu']['total_indexes_mib']} MiB`，PR #20 5 索引 `{cb['rsvu']['pr20_five_indexes_mib']} MiB` / `{cb['rsvu']['pr20_five_indexes_pct']}%`） | {round(cb['deja_v0255']['wall_ms']/1000.0, 2)} s | {cb['deja_v0255']['peak_mib']} MiB（索引 `{cb['deja_v0255']['index_total_mib']} MiB` / `experience.gob` `{cb['deja_v0255']['experience_gob_mib']} MiB`） |",
+        f"| 首次全量建库 (`{c['sessions']}` 会话 / `{c['raw_corpus_mib']} MiB`, `N={cb_runs}`) | {round(cb['rsvu']['wall_ms_p50']/1000.0, 2)} / {round(cb['rsvu']['wall_ms_p95']/1000.0, 2)} s | {cb['rsvu']['peak_mib_max']} MiB（DB `{cb['rsvu']['db_total_mib']} MiB`，总索引 `{cb['rsvu']['total_indexes_mib']} MiB`，PR #20 5 索引 `{cb['rsvu']['pr20_five_indexes_mib']} MiB` / `{cb['rsvu']['pr20_five_indexes_pct']}%`） | {round(cb['deja_v0255']['wall_ms_p50']/1000.0, 2)} / {round(cb['deja_v0255']['wall_ms_p95']/1000.0, 2)} s | {cb['deja_v0255']['peak_mib_max']} MiB（索引 `{cb['deja_v0255']['index_total_mib']} MiB` / `experience.gob` `{cb['deja_v0255']['experience_gob_mib']} MiB`） |",
+        "",
+        "## 2. 查询、钩子与增量更新对比（全部 8 项场景严格每组 `N=20`，IPC 含共享 Daemon 同口径）",
+        "",
+        "| 场景 | `rsvu` P50 / P95 | `rsvu` 合并峰值内存 | `rsvu` CPU P50 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key, label in [
-        ("S1_search", "S1_search 限定/低频技术词搜索"),
-        ("S1_highfreq", "S1_highfreq 高频通用词搜索 (`error`/`cargo` 等)"),
-        ("S2_hook_cold", "S2_hook_cold 冷钩子"),
-        ("S2_hook_warm", "S2_hook_warm 热钩子"),
-        ("S3_cross_project", "S3_cross_project 跨项目隔离/失效"),
-        ("S4a_long_session_tail_append", f"S4a_tail_append {c['active_long_session_mib']} MiB 长会话尾部追加"),
-        ("S4b_new_session_1mib", f"S4b_new_session 新增 {c['s4b_new_session_mib']} MiB 会话"),
-        ("S4c_new_long_session_20mib", f"S4c_new_long_session 新增 {c['s4c_new_long_session_mib']} MiB 长会话（首导）"),
+        ("S1_search", "S1_search 限定/低频技术词搜索 (IPC)"),
+        ("S1_highfreq", "S1_highfreq 高频通用词搜索 (IPC: `error`/`cargo` 等)"),
+        ("S2_hook_cold", "S2_hook_cold 冷钩子 (独立进程)"),
+        ("S2_hook_warm", "S2_hook_warm 热钩子 (IPC)"),
+        ("S3_cross_project", "S3_cross_project 跨项目隔离/失效 (IPC)"),
+        ("S4a_long_session_tail_append", f"S4a_tail_append {c['active_long_session_mib']} MiB 长会话尾部追加 (独立进程)"),
+        ("S4b_new_session_1mib", f"S4b_new_session 新增 {c['s4b_new_session_mib']} MiB 会话 (独立进程)"),
+        ("S4c_new_long_session_20mib", f"S4c_new_long_session 新增 {c['s4c_new_long_session_mib']} MiB 长会话（首导，独立进程）"),
     ]:
         row = sc[key]
         r_k = next(k for k in row if k.startswith("rsvu"))
@@ -1717,13 +1848,13 @@ def render_report_md(summary: dict[str, Any]) -> str:
         r_m, d_m = row[r_k], row[d_k]
         extra_r = f"（timeouts={r_m['timeouts']}, errors={r_m['errors']}）" if "timeouts" in r_m and (r_m["timeouts"] or r_m["errors"]) else ""
         lines.append(
-            f"| {label} (`N={r_m['runs']}`) | {r_m['wall_ms_p50']} / {r_m['wall_ms_p95']} ms{extra_r} | {r_m['peak_mib_max']} MiB | "
-            f"{d_m['wall_ms_p50']} / {d_m['wall_ms_p95']} ms | {d_m['peak_mib_max']} MiB |"
+            f"| {label} (`N={r_m['runs']}`) | {r_m['wall_ms_p50']} / {r_m['wall_ms_p95']} ms{extra_r} | {_fmt_rsvu_peak_mib(r_m)} | "
+            f"{r_m['cpu_ms_total_p50']} ms | {d_m['wall_ms_p50']} / {d_m['wall_ms_p95']} ms | {d_m['peak_mib_max']} MiB |"
         )
 
     lines.extend([
         "",
-        f"## 2. 16 路四宿主并发 MCP 稳态内存（4×4，{m16['steady_window_sec']}s `footprint -j`）",
+        f"## 3. 16 路四宿主并发 MCP 稳态内存（4×4，{m16['steady_window_sec']}s `footprint -j`）",
         "",
         "| 指标 | `rsvu` (`1 daemon + 16 mcp-stdio`) | `deja v0.25.5` (`16 deja mcp`) |",
         "| --- | ---: | ---: |",
@@ -1744,6 +1875,12 @@ def main() -> int:
     ap.add_argument("--repos", type=int, default=30)
     ap.add_argument("--runs", type=int, default=20)
     ap.add_argument("--runs-s4", type=int, default=20)
+    ap.add_argument(
+        "--runs-cold-build",
+        type=int,
+        default=1,
+        help="Full cold-build runs against cleanly reset DB/index (default 1 since a 1 GiB build takes ~6 min)",
+    )
     ap.add_argument("--mcp16-ticks", type=int, default=6)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run-smoke", action="store_true", help="Run a tiny 50-session smoke check only")
@@ -1759,6 +1896,7 @@ def main() -> int:
         args.repos = 5
         args.runs = 2
         args.runs_s4 = 2
+        args.runs_cold_build = 1
         args.mcp16_ticks = 1
 
     repo_root = Path(__file__).resolve().parents[2]
