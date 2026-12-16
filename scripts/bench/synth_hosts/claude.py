@@ -59,7 +59,8 @@ def _make_turn_pair(
     prof: dict[str, Any],
     turn_idx: int,
     t_sec: int,
-) -> tuple[list[str], int]:
+    pending_call_id: str | None = None,
+) -> tuple[list[str], int, str]:
     cb = prof["content_blocks"]
     rec_by = prof["record_composition"]["by_type"]
     sig_share = float(prof["signals"].get("user_decision_signal_share", 0.02))
@@ -79,7 +80,7 @@ def _make_turn_pair(
         rng, "user", msg_q, repo, topic, focus_files,
         with_decision_signal=with_sig, with_decision_lifecycle=with_life,
     )
-    if rng.random() < u_str_share or turn_idx == 0:
+    if pending_call_id is None or rng.random() < u_str_share or turn_idx == 0:
         u_obj = {
             "type": "user",
             "uuid": f"cc-u-{sess_id}-{turn_idx}",
@@ -89,7 +90,6 @@ def _make_turn_pair(
             "message": {"role": "user", "content": u_text},
         }
     else:
-        call_prev = f"toolu_{sess_id}_{turn_idx}_prev"
         out_target = int(max(120, min(120_000, quant(u_bytes, rng.random(), low=80, power=1.8))))
         is_err = rng.random() < err_share
         out_body = ("Exit code: 1\n" if is_err else "") + make_trace(rng, out_target, repo, focus_files)
@@ -103,7 +103,7 @@ def _make_turn_pair(
             "message": {
                 "role": "user",
                 "content": [
-                    {"type": "tool_result", "tool_use_id": call_prev, "is_error": is_err, "content": out_body},
+                    {"type": "tool_result", "tool_use_id": pending_call_id, "is_error": is_err, "content": out_body},
                     {"type": "text", "text": u_text},
                 ],
             },
@@ -129,6 +129,7 @@ def _make_turn_pair(
     else:
         tool_input = {"query": f"{repo.mod} {sym}"}
 
+    call_id = f"toolu_{sess_id}_{turn_idx}"
     blocks: list[dict[str, Any]] = []
     if rng.random() < 0.55:
         think_len = int(max(120, min(6000, quant(a_bytes, rng.random(), low=100, power=1.3) * 0.45)))
@@ -136,7 +137,7 @@ def _make_turn_pair(
     blocks.append({"type": "text", "text": a_text})
     blocks.append({
         "type": "tool_use",
-        "id": f"toolu_{sess_id}_{turn_idx}",
+        "id": call_id,
         "name": tool_name,
         "input": tool_input,
     })
@@ -165,7 +166,7 @@ def _make_turn_pair(
         }) + "\n")
 
     written = sum(len(ln.encode("utf-8")) for ln in lines)
-    return lines, written
+    return lines, written, call_id
 
 
 def generate_claude_corpus(
@@ -218,10 +219,12 @@ def generate_claude_corpus(
         topic = rng.choice(TOPICS)
         written = 0
         turn_idx = 0
+        pending_call_id: str | None = None
         buf: list[str] = []
         while written < sess_target:
-            turn_lines, tb = _make_turn_pair(
+            turn_lines, tb, pending_call_id = _make_turn_pair(
                 rng, sess_id, repo, focus_files, topic, prof, turn_idx, s_idx * 400 + turn_idx * 15,
+                pending_call_id=pending_call_id,
             )
             buf.extend(turn_lines)
             written += tb
@@ -276,10 +279,12 @@ def append_claude_turns(
     topic = rng.choice(TOPICS)
     focus_files = tuple(repo.files[:4])
     added = 0
+    pending_call_id = f"toolu_{session_id}_{start_turn - 1}" if start_turn > 0 else None
     with jsonl_path.open("a", encoding="utf-8") as fh:
         for k in range(n_turns):
-            turn_lines, tb = _make_turn_pair(
+            turn_lines, tb, pending_call_id = _make_turn_pair(
                 rng, session_id, repo, focus_files, topic, prof, start_turn + k, 900_000 + k * 20,
+                pending_call_id=pending_call_id,
             )
             fh.writelines(turn_lines)
             added += tb

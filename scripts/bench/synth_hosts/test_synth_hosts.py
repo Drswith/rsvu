@@ -80,6 +80,9 @@ class SynthHostsTests(unittest.TestCase):
             }
             chk = eval_claude_fidelity(out)
             self.assertTrue(chk["g1_pass"], chk)
+            self.assertGreater(chk["tool_results_total"], 0)
+            self.assertEqual(chk["tool_results_matched"], chk["tool_results_total"])
+            self.assertEqual(chk["tool_result_link_rate"], 1.0)
             generate_claude_corpus(out, target_mib=2.5, seed=202)
             c2 = generate_claude_corpus(out, target_mib=2.5, seed=101)
             d2 = {

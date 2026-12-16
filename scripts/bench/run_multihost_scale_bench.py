@@ -53,6 +53,72 @@ from synth_hosts.fidelity_eval import (  # noqa: E402
 from synth_hosts.opencode import append_opencode_parts, generate_opencode_corpus  # noqa: E402
 
 
+def _rsvu_storage_bytes(db_path: Path) -> int:
+    """Return total on-disk bytes across SQLite DB, WAL, and SHM files."""
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = db_path if not suffix else db_path.with_name(db_path.name + suffix)
+        if p.is_file():
+            total += p.stat().st_size
+    return total
+
+
+def _rsvu_write_state(db_path: Path) -> tuple[int, int, int]:
+    """Snapshot `(wal_bytes, total_db_wal_shm_bytes, main_db_mtime_ns)` before an ingest."""
+    wal_p = db_path.with_name(db_path.name + "-wal")
+    wal_b = wal_p.stat().st_size if wal_p.is_file() else 0
+    db_mt = db_path.stat().st_mtime_ns if db_path.is_file() else 0
+    return wal_b, _rsvu_storage_bytes(db_path), db_mt
+
+
+def _measure_rsvu_write_bytes(
+    db_path: Path,
+    before_wal: int,
+    before_total: int,
+    before_db_mtime: int,
+) -> int:
+    """Measure SQLite bytes written by one incremental ingest (accounting for WAL checkpoints)."""
+    wal_after, total_after, db_mtime_after = _rsvu_write_state(db_path)
+    if wal_after >= before_wal and db_mtime_after == before_db_mtime:
+        return int(wal_after - before_wal)
+    return int(max(before_wal, max(0, total_after - before_total)) + wal_after)
+
+
+def _snapshot_dir_files(root: Path) -> dict[str, tuple[int, int, int]]:
+    """Snapshot `{rel_path: (size, mtime_ns, st_ino)}` for files inside `root`."""
+    snap: dict[str, tuple[int, int, int]] = {}
+    if not root.is_dir():
+        return snap
+    for cur, _, files in os.walk(root):
+        for name in files:
+            p = Path(cur) / name
+            if p.is_symlink():
+                continue
+            st = p.stat()
+            snap[str(p.relative_to(root))] = (st.st_size, st.st_mtime_ns, st.st_ino)
+    return snap
+
+
+def _measure_deja_write_bytes(root: Path, before_snap: dict[str, tuple[int, int, int]]) -> int:
+    """Sum byte sizes of files newly created or rewritten inside `deja` index dir."""
+    written = 0
+    after_snap = _snapshot_dir_files(root)
+    for rel, stat_tuple in after_snap.items():
+        if before_snap.get(rel) != stat_tuple:
+            written += stat_tuple[0]
+    return int(written)
+
+
+def _extract_audit_totals(aud: dict[str, Any]) -> tuple[dict[str, int], dict[str, int], int, int]:
+    """Return `(reloads_map, scanned_map, total_reloads, total_scanned)` from `--audit-json`."""
+    inner = aud.get("audit") or {}
+    reloads_raw = inner.get("cache_reloads_by_project") or {}
+    scanned_raw = inner.get("experience_rows_scanned") or {}
+    reloads_map = {str(k): int(v) for k, v in reloads_raw.items()}
+    scanned_map = {str(k): int(v) for k, v in scanned_raw.items()}
+    return reloads_map, scanned_map, sum(reloads_map.values()), sum(scanned_map.values())
+
+
 def build_host_deja_env(
     sandbox: Path,
     idx_dir: Path,
@@ -356,6 +422,7 @@ def benchmark_host(
         rsvu_invocations = 1
 
     rsvu_counts = query_rsvu_counts(rsvu_db)
+    rsvu_s0_disk_bytes = max(int(rsvu_counts["total_disk_bytes"]), _rsvu_storage_bytes(rsvu_db))
     deja_sbx = host_dir / "deja_sandbox"
     deja_idx = deja_sbx / "idx"
     deja_idx.mkdir(parents=True, exist_ok=True)
@@ -364,10 +431,13 @@ def benchmark_host(
     if rc_db not in (0, 3):
         raise RuntimeError(f"deja {host_key} cold build failed rc={rc_db}: {err_db}")
     deja_env = build_host_deja_env(deja_sbx, deja_idx, deja_store, deja_src_root, no_auto_index=True)
-    deja_idx_mib = round(dir_size_bytes(deja_idx) / (1024.0 * 1024.0), 3)
+    deja_idx_bytes = dir_size_bytes(deja_idx)
+    deja_idx_mib = round(deja_idx_bytes / (1024.0 * 1024.0), 3)
 
     # 2. Query & Hook Latency (S1_search, S2_hook_cold, S2_hook_warm)
     print(f"  [{host_key}] S1/S2 queries (N={runs})...", flush=True)
+    rsvu_s12_disk_before = _rsvu_storage_bytes(rsvu_db)
+    deja_s12_disk_before = dir_size_bytes(deja_idx)
     rt_dir = host_dir / "rt"
     daemon, sock_path = start_daemon(rsvu_bin, rsvu_db, rt_dir, clean_env)
     audit_tmp = host_dir / "audit.json"
@@ -375,6 +445,16 @@ def benchmark_host(
     r_s1, d_s1, r_s2c, d_s2c, r_s2w, d_s2w = [], [], [], [], [], []
     r_s2c_items: list[int] = []
     r_s2w_items: list[int] = []
+    r_s2c_reloads: list[int] = []
+    r_s2c_scanned: list[int] = []
+    last_cold_reloads_map: dict[str, int] = {}
+    last_cold_scanned_map: dict[str, int] = {}
+    warmup_w_reloads = 0
+    warmup_w_scanned = 0
+    warmup_rel_map: dict[str, int] = {}
+    warmup_scan_map: dict[str, int] = {}
+    r_s2w_reloads: list[int] = []
+    r_s2w_scanned: list[int] = []
     try:
         for i in range(runs + 1):
             q = queries[i % len(queries)]
@@ -414,10 +494,17 @@ def benchmark_host(
             aud_c = json.loads(audit_tmp.read_text(encoding="utf-8"))
             if aud_c.get("degraded_reason") is not None:
                 raise RuntimeError(f"{host_key} S2 cold rsvu audit degraded: {aud_c}")
+            rel_c_map, scan_c_map, tot_rel_c, tot_scan_c = _extract_audit_totals(aud_c)
+            if tot_rel_c < 1:
+                raise RuntimeError(f"{host_key} S2 cold expected >=1 cache reload, got {aud_c}")
             if i > 0:
                 r_s2c.append(m_rc)
                 d_s2c.append(m_dc)
                 r_s2c_items.append(int(aud_c.get("items_returned", 0)))
+                r_s2c_reloads.append(tot_rel_c)
+                r_s2c_scanned.append(tot_scan_c)
+                last_cold_reloads_map = rel_c_map
+                last_cold_scanned_map = scan_c_map
 
             audit_tmp.unlink(missing_ok=True)
             rc_r, _, err_r, m_rw = run_timed_with_daemon(
@@ -434,17 +521,36 @@ def benchmark_host(
             aud_w = json.loads(audit_tmp.read_text(encoding="utf-8"))
             if aud_w.get("degraded_reason") is not None:
                 raise RuntimeError(f"{host_key} S2 warm rsvu audit degraded: {aud_w}")
-            if i > 0:
+            rel_w_map, scan_w_map, tot_rel_w, tot_scan_w = _extract_audit_totals(aud_w)
+            if i == 0:
+                warmup_w_reloads = tot_rel_w
+                warmup_w_scanned = tot_scan_w
+                warmup_rel_map = rel_w_map
+                warmup_scan_map = scan_w_map
+            else:
+                if aud_w.get("cache_hit") is not True:
+                    raise RuntimeError(f"{host_key} S2 warm expected cache_hit=true on iter {i}: {aud_w}")
+                if tot_rel_w != 0 or tot_scan_w != 0:
+                    raise RuntimeError(
+                        f"{host_key} S2 warm unexpected cache reload/scan on iter {i}: "
+                        f"reloads={tot_rel_w}, scanned={tot_scan_w}, audit={aud_w}"
+                    )
                 r_s2w.append(m_rw)
                 d_s2w.append(m_dw)
                 r_s2w_items.append(int(aud_w.get("items_returned", 0)))
+                r_s2w_reloads.append(tot_rel_w)
+                r_s2w_scanned.append(tot_scan_w)
     finally:
         stop_daemon(daemon, sock_path)
+    rsvu_s12_disk_delta = max(0, _rsvu_storage_bytes(rsvu_db) - rsvu_s12_disk_before)
+    deja_s12_disk_delta = max(0, dir_size_bytes(deja_idx) - deja_s12_disk_before)
 
     # 3. Incremental Sync (S4_incremental in-place on S0 sources, preserving exact paths, inodes & source_ids)
     print(f"  [{host_key}] S4 incremental sync (N={runs})...", flush=True)
     r_s4, d_s4 = [], []
     r_s4_upserted: list[int] = []
+    r_s4_disk_bytes: list[int] = []
+    d_s4_disk_bytes: list[int] = []
     if host_key == "claude":
         orig_ino = info.active_session.file_path.stat().st_ino
         prev_offset = info.active_session.file_path.stat().st_size
@@ -456,6 +562,7 @@ def benchmark_host(
         cur_part = info.active_session.parts + 100
 
     for it in range(runs + 1):
+        r_wal_b, r_tot_b, r_db_mt_b = _rsvu_write_state(rsvu_db)
         if host_key == "claude":
             append_claude_turns(
                 info.active_session.file_path, repo_0, info.active_session.session_id, 4, cur_turn, seed + 8000 + it,
@@ -534,14 +641,19 @@ def benchmark_host(
                 or int(rep4.get("messages_deleted", 0)) != 0
             ):
                 raise RuntimeError(f"opencode S4 failed strict incremental check: {rep4}")
+        r_w_bytes = _measure_rsvu_write_bytes(rsvu_db, r_wal_b, r_tot_b, r_db_mt_b)
 
+        d_snap_b = _snapshot_dir_files(deja_idx)
         rc_d, _, err_d, m_d4 = run_timed([deja_bin, "index", "--quiet"], env=deja_build_env)
         if rc_d not in (0, 3):
             raise RuntimeError(f"{host_key} S4 deja failed rc_d={rc_d} ({err_d})")
+        d_w_bytes = _measure_deja_write_bytes(deja_idx, d_snap_b)
         if it > 0:
             r_s4.append(m_r4)
             d_s4.append(m_d4)
             r_s4_upserted.append(upserted)
+            r_s4_disk_bytes.append(r_w_bytes)
+            d_s4_disk_bytes.append(d_w_bytes)
 
     return {
         "host": rsvu_host,
@@ -555,21 +667,70 @@ def benchmark_host(
         "fidelity": fidelity,
         "selected_queries": {"queries": queries, "prompt_len_chars": len(prompt_text)},
         "s0_cold_build": {
-            "rsvu": {**summarize_metrics([rsvu_cb_m]), "db_mib": round(rsvu_counts["total_disk_bytes"] / (1024 * 1024), 3), **rsvu_counts},
-            "deja_v0255": {**summarize_metrics([deja_cb_m]), "index_mib": deja_idx_mib},
+            "rsvu": {
+                **summarize_metrics([rsvu_cb_m]),
+                "db_mib": round(rsvu_s0_disk_bytes / (1024 * 1024), 3),
+                "disk_write_bytes": rsvu_s0_disk_bytes,
+                "disk_write_mib": round(rsvu_s0_disk_bytes / (1024 * 1024), 3),
+                **rsvu_counts,
+            },
+            "deja_v0255": {
+                **summarize_metrics([deja_cb_m]),
+                "index_mib": deja_idx_mib,
+                "disk_write_bytes": deja_idx_bytes,
+                "disk_write_mib": deja_idx_mib,
+            },
         },
-        "s1_search": {"rsvu_ipc": summarize_metrics(r_s1), "deja_v0255": summarize_metrics(d_s1)},
+        "s1_search": {
+            "rsvu_ipc": {**summarize_metrics(r_s1), "disk_write_bytes_delta": rsvu_s12_disk_delta},
+            "deja_v0255": {**summarize_metrics(d_s1), "disk_write_bytes_delta": deja_s12_disk_delta},
+        },
         "s2_hook_cold": {
-            "rsvu_standalone": {**summarize_metrics(r_s2c), "items_p50": percentile(r_s2c_items, 50.0)},
-            "deja_v0255": summarize_metrics(d_s2c),
+            "rsvu_standalone": {
+                **summarize_metrics(r_s2c),
+                "items_p50": percentile(r_s2c_items, 50.0),
+                "cache_reloads_p50": percentile(r_s2c_reloads, 50.0),
+                "cache_reloads_max": max(r_s2c_reloads) if r_s2c_reloads else 0,
+                "experience_rows_scanned_p50": percentile(r_s2c_scanned, 50.0),
+                "experience_rows_scanned_max": max(r_s2c_scanned) if r_s2c_scanned else 0,
+                "cache_reloads_by_project": last_cold_reloads_map,
+                "experience_rows_scanned": last_cold_scanned_map,
+                "disk_write_bytes_delta": rsvu_s12_disk_delta,
+            },
+            "deja_v0255": {**summarize_metrics(d_s2c), "disk_write_bytes_delta": deja_s12_disk_delta},
         },
         "s2_hook_warm": {
-            "rsvu_ipc": {**summarize_metrics(r_s2w), "items_p50": percentile(r_s2w_items, 50.0)},
-            "deja_v0255": summarize_metrics(d_s2w),
+            "rsvu_ipc": {
+                **summarize_metrics(r_s2w),
+                "items_p50": percentile(r_s2w_items, 50.0),
+                "warmup_cache_reloads": warmup_w_reloads,
+                "warmup_experience_rows_scanned": warmup_w_scanned,
+                "per_run_cache_reloads_p50": percentile(r_s2w_reloads, 50.0),
+                "per_run_cache_reloads_max": max(r_s2w_reloads) if r_s2w_reloads else 0,
+                "per_run_experience_rows_scanned_p50": percentile(r_s2w_scanned, 50.0),
+                "per_run_experience_rows_scanned_max": max(r_s2w_scanned) if r_s2w_scanned else 0,
+                "cache_reloads_by_project": warmup_rel_map,
+                "experience_rows_scanned": warmup_scan_map,
+                "disk_write_bytes_delta": rsvu_s12_disk_delta,
+            },
+            "deja_v0255": {**summarize_metrics(d_s2w), "disk_write_bytes_delta": deja_s12_disk_delta},
         },
         "s4_incremental": {
-            "rsvu_cli_online": {**summarize_metrics(r_s4), "messages_upserted_p50": percentile(r_s4_upserted, 50.0)},
-            "deja_v0255": summarize_metrics(d_s4),
+            "rsvu_cli_online": {
+                **summarize_metrics(r_s4),
+                "messages_upserted_p50": percentile(r_s4_upserted, 50.0),
+                "disk_write_bytes_p50": percentile(r_s4_disk_bytes, 50.0),
+                "disk_write_bytes_p95": percentile(r_s4_disk_bytes, 95.0),
+                "disk_write_mib_p50": round(percentile(r_s4_disk_bytes, 50.0) / (1024 * 1024), 4),
+                "disk_write_bytes_total": sum(r_s4_disk_bytes),
+            },
+            "deja_v0255": {
+                **summarize_metrics(d_s4),
+                "disk_write_bytes_p50": percentile(d_s4_disk_bytes, 50.0),
+                "disk_write_bytes_p95": percentile(d_s4_disk_bytes, 95.0),
+                "disk_write_mib_p50": round(percentile(d_s4_disk_bytes, 50.0) / (1024 * 1024), 4),
+                "disk_write_bytes_total": sum(d_s4_disk_bytes),
+            },
         },
     }
 
@@ -580,29 +741,60 @@ def write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
         "",
         f"- **生成时间 (UTC)**: {summary['generated_at_utc']}",
         f"- **平台**: `{summary['platform']}` | **Seed**: `{summary['seed']}` | **重复次数 N**: `{summary['runs']}`",
-        "- **测量口径**: `--release --locked`；IPC 延迟/内存严格按 `CLI + shared daemon` 同口径累加，未省略任何守护进程常驻占用。",
+        "- **测量口径**: `--release --locked`；IPC 延迟/内存严格按 `CLI + shared daemon` 同口径累加，未省略任何守护进程常驻占用；已采集 CPU 时间、磁盘写入字节与 `cache_reloads_by_project` / `experience_rows_scanned` 审计计数。",
         "",
         "> **诚实边界说明 (V1 Scope Boundaries)**:",
         "> 1. **Claude Code 批导入 (`DRS-214`)**：V1 暂未提供 `ingest-claude-dir`，冷建库按每会话文件调用 `rsvu ingest-claude` 实测汇总，因此在多文件冷全量构建耗时上包含多次进程启动开销；增量 Hook 同步（`S4_incremental`）为单文件增量，仅调用 1 次。",
         "> 2. **OpenCode v2 Schema (`DRS-212`)**：`rsvu` V1 `ingest-opencode` 实现的是 OpenCode v1 SQLite Schema（`project`/`session`/`message`/`part`），本地新版 OpenCode v2（`session_v2`/`session_message`/`session_part`）对齐已在 `DRS-212` 跟踪；本评测从本地 OpenCode 实库提取统计分布比例并在 v1 共享 Schema 上执行双工具同库对比。",
         "",
-        "| 宿主 | 语料规模 | 场景 | `rsvu` P50 (ms) | `rsvu` P95 (ms) | `rsvu` Peak (MiB) | `deja` P50 (ms) | `deja` P95 (ms) | `deja` Peak (MiB) |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 宿主 | 语料规模 | 场景 | `rsvu` P50 / P95 (ms) | `rsvu` CPU P50 (ms) | `rsvu` Peak (MiB) | `rsvu` 写盘 | `deja` P50 / P95 (ms) | `deja` CPU P50 (ms) | `deja` Peak (MiB) | `deja` 写盘 |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for hk, res in summary["hosts"].items():
         sc = f"{res['corpus']['raw_payload_mib']:.1f} MiB ({res['corpus']['sessions']} sess)"
         rows = [
-            ("`S0_cold_build`", res["s0_cold_build"]["rsvu"], res["s0_cold_build"]["deja_v0255"]),
-            ("`S1_search` (IPC)", res["s1_search"]["rsvu_ipc"], res["s1_search"]["deja_v0255"]),
-            ("`S2_hook_cold`", res["s2_hook_cold"]["rsvu_standalone"], res["s2_hook_cold"]["deja_v0255"]),
-            ("`S2_hook_warm` (IPC)", res["s2_hook_warm"]["rsvu_ipc"], res["s2_hook_warm"]["deja_v0255"]),
-            ("`S4_incremental`", res["s4_incremental"]["rsvu_cli_online"], res["s4_incremental"]["deja_v0255"]),
+            ("`S0_cold_build`", res["s0_cold_build"]["rsvu"], res["s0_cold_build"]["deja_v0255"], "s0"),
+            ("`S1_search` (IPC)", res["s1_search"]["rsvu_ipc"], res["s1_search"]["deja_v0255"], "ro"),
+            ("`S2_hook_cold`", res["s2_hook_cold"]["rsvu_standalone"], res["s2_hook_cold"]["deja_v0255"], "ro"),
+            ("`S2_hook_warm` (IPC)", res["s2_hook_warm"]["rsvu_ipc"], res["s2_hook_warm"]["deja_v0255"], "ro"),
+            ("`S4_incremental`", res["s4_incremental"]["rsvu_cli_online"], res["s4_incremental"]["deja_v0255"], "s4"),
         ]
-        for label, rm, dm in rows:
+        for label, rm, dm, kind in rows:
+            if kind == "s0":
+                rw_str = f"{rm['disk_write_mib']:.2f} MiB"
+                dw_str = f"{dm['disk_write_mib']:.2f} MiB"
+            elif kind == "s4":
+                rw_str = f"{rm['disk_write_bytes_p50'] / 1024.0:.1f} KiB/次"
+                dw_str = f"{dm['disk_write_mib_p50']:.2f} MiB/次"
+            else:
+                rw_str = f"{rm['disk_write_bytes_delta']} B"
+                dw_str = f"{dm['disk_write_bytes_delta']} B"
             lines.append(
-                f"| `{hk}` | {sc} | {label} | {rm['wall_ms_p50']:.2f} | {rm['wall_ms_p95']:.2f} | {rm['peak_mib_max']:.2f} | "
-                f"{dm['wall_ms_p50']:.2f} | {dm['wall_ms_p95']:.2f} | {dm['peak_mib_max']:.2f} |"
+                f"| `{hk}` | {sc} | {label} | {rm['wall_ms_p50']:.2f} / {rm['wall_ms_p95']:.2f} | {rm['cpu_ms_total_p50']:.2f} | {rm['peak_mib_max']:.2f} | {rw_str} | "
+                f"{dm['wall_ms_p50']:.2f} / {dm['wall_ms_p95']:.2f} | {dm['cpu_ms_total_p50']:.2f} | {dm['peak_mib_max']:.2f} | {dw_str} |"
             )
+
+    lines.extend([
+        "",
+        "### 查询与提取审计计数（`rsvu`）",
+        "",
+        "| 宿主 | `S2_hook_cold` (`reloads` / `rows_scanned` P50) | `S2_hook_warm` 预热 (`reloads` / `rows_scanned`) | `S2_hook_warm` 单次增量 (`reloads` / `rows_scanned` Max) | 结构保真补充 |",
+        "| --- | ---: | ---: | ---: | --- |",
+    ])
+    for hk, res in summary["hosts"].items():
+        s2c = res["s2_hook_cold"]["rsvu_standalone"]
+        s2w = res["s2_hook_warm"]["rsvu_ipc"]
+        fid = res["fidelity"]
+        extra = (
+            f"tool_result_link_rate={fid['tool_result_link_rate']:.4f}"
+            if "tool_result_link_rate" in fid
+            else f"soft_mean={fid['soft_mean']:.4f}"
+        )
+        lines.append(
+            f"| `{hk}` | {int(s2c['cache_reloads_p50'])} / {int(s2c['experience_rows_scanned_p50'])} | "
+            f"{int(s2w['warmup_cache_reloads'])} / {int(s2w['warmup_experience_rows_scanned'])} | "
+            f"{int(s2w['per_run_cache_reloads_max'])} / {int(s2w['per_run_experience_rows_scanned_max'])} | `{extra}` |"
+        )
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

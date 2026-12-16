@@ -71,33 +71,33 @@
 
 ### 3. 公开可复现多宿主（Claude Code / Cursor / OpenCode）统计校准对比
 
-> **口径、校准依据与一键复现**：由 [`run_multihost_scale_bench.py`](scripts/bench/run_multihost_scale_bench.py) 经 [`synth_hosts/`](scripts/bench/synth_hosts/) 严格依据三宿主脱敏只读比例配置与去计数骨架（`claude_calibration_profile.json`、`cursor_calibration_profile.json`、`opencode_calibration_profile.json`）在 `/tmp` 生成：Claude Code `256.05 MiB`（`118` 会话 / `32` 仓，`43,149` 消息 / `11,309` 动作）、Cursor `128.08 MiB`（`124` Composers / `26` 仓，`240,959` 消息 / `152,141` 动作，`WAL` 模式）、OpenCode `64.00 MiB`（`266` 会话 / `16` 仓，`53,804` 消息 / `32,790` 动作，`WAL` 模式），`seed=20260417`、`N=20`。全部 3 宿主通过 G1 Schema 校验（`g1_pass=True`），IPC 场景严格按 `CLI + 共享 Daemon` 同口径计入，完整数据归档于 [`multihost_realistic_report.md`](baselines/multihost_scale/multihost_realistic_report.md) 与 [`multihost_realistic_summary.json`](baselines/multihost_scale/multihost_realistic_summary.json)。
+> **口径、校准依据与一键复现**：由 [`run_multihost_scale_bench.py`](scripts/bench/run_multihost_scale_bench.py) 经 [`synth_hosts/`](scripts/bench/synth_hosts/) 严格依据三宿主脱敏只读比例配置与去计数骨架（`claude_calibration_profile.json`、`cursor_calibration_profile.json`、`opencode_calibration_profile.json`）在 `/tmp` 生成：Claude Code `256.01 MiB`（`172` 会话 / `32` 仓，`43,528` 消息 / `11,435` 动作，`tool_result` 绑定率 `100%`）、Cursor `128.08 MiB`（`124` Composers / `26` 仓，`240,959` 消息 / `152,141` 动作，`WAL` 模式）、OpenCode `64.00 MiB`（`266` 会话 / `16` 仓，`53,804` 消息 / `32,790` 动作，`WAL` 模式），`seed=20260417`、`N=20`。全部 3 宿主通过 G1 Schema 校验（`g1_pass=True`），IPC 场景严格按 `CLI + 共享 Daemon` 同口径计入，并同步采集 CPU P50、磁盘写入字节以及 `cache_reloads_by_project` / `experience_rows_scanned` 审计计数（`S2_hook_warm` 命中后单次增量均严格为 `0 / 0`），完整数据归档于 [`multihost_realistic_report.md`](baselines/multihost_scale/multihost_realistic_report.md) 与 [`multihost_realistic_summary.json`](baselines/multihost_scale/multihost_realistic_summary.json)。
 >
 > **诚实边界说明 (V1 Scope Boundaries)**：
-> * **Claude Code 批导入（`DRS-214`）**：V1 暂未提供目录级 `ingest-claude-dir`，`S0` 冷建库按单文件循环调用 118 次 `rsvu ingest-claude` 实测汇总；`S4_incremental` 为单文件增量，仅调用 1 次。
+> * **Claude Code 批导入（`DRS-214`）**：V1 暂未提供目录级 `ingest-claude-dir`，`S0` 冷建库按单文件循环调用 172 次 `rsvu ingest-claude` 实测汇总；`S4_incremental` 为单文件增量，仅调用 1 次。
 > * **OpenCode v2 Schema（`DRS-212`）**：`rsvu` V1 `ingest-opencode` 适配 OpenCode v1 表结构（`project`/`session`/`message`/`part`），OpenCode v2（`session_v2`/`session_message`/`session_part`）已在 `DRS-212` 跟踪；本评测从本地实库提取统计分布并在 v1 共享 Schema 上执行双工具同库对比（实测中同步定位并已于 `DRS-224` / PR #25 修复 OpenCode 批入库未带 `session_id` 的 `O(N^2)` 全表扫描缺陷）。
 >
 > ```bash
 > python3 scripts/bench/run_multihost_scale_bench.py
 > ```
 
-| 宿主与规模 | 场景 | `rsvu` P50 / P95 | `rsvu` 同口径峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 | 备注（含优势与劣势场景） |
+| 宿主与规模 | 场景 | `rsvu` P50 / P95 | `rsvu` 同口径峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 | 备注（含优势、劣势、写盘与审计） |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Claude Code** (`256.05 MiB` / `118` sess) | `S0_cold_build` (`N=1`) | 136.11 s | **24.05 MiB**（DB `390.44 MiB`） | **19.80 s** | 981.49 MiB（索引 `339.75 MiB`） | `rsvu` 峰值低 **40.8×**；118 次 CLI 调用慢于旧版 |
-| **Claude Code** (`256.05 MiB`) | `S1_search` (`N=20`, IPC) | 65.98 / 74.25 ms | **15.92 MiB**（CLI `1.99` + Daemon `13.95`） | **38.58 / 43.01 ms** | 22.92 MiB | 旧版检索 P50 快 `1.7×`；`rsvu` 内存低 `1.4×` |
-| **Claude Code** (`256.05 MiB`) | `S2_hook_cold` (`N=20`) | **12.24 / 13.46 ms** | **2.95 MiB** | 925.50 / 977.55 ms | 1,031.42 MiB | **`rsvu` P50 快 75.6×，内存低 349.6×**（`items P50=5.0`） |
-| **Claude Code** (`256.05 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **10.59 / 11.63 ms** | **15.91 MiB** | 465.39 / 470.67 ms | 152.58 MiB | **`rsvu` P50 快 43.9×，内存低 9.6×**（`items P50=5.0`） |
-| **Claude Code** (`256.05 MiB`) | `S4_incremental` (`N=20`) | **131.71 / 158.71 ms** | **12.08 MiB** | 2,795.01 / 2,973.53 ms | 1,206.30 MiB | **`rsvu` 快 21.2×，内存低 99.9×**（`ByteOffset` 真增量 `upserted P50=12.0`） |
-| **Cursor** (`128.08 MiB` / `124` sess) | `S0_cold_build` (`N=1`) | 75.23 s | **57.62 MiB**（DB `481.08 MiB`） | **5.95 s** | 312.80 MiB（索引 `59.22 MiB`） | `rsvu` 峰值低 **5.4×**（24.1 万条全量入库） |
-| **Cursor** (`128.08 MiB`) | `S1_search` (`N=20`, IPC) | **86.78 / 101.97 ms** | **13.03 MiB** | 144.78 / 148.11 ms | 29.67 MiB | **`rsvu` P50 快 1.7×，内存低 2.3×** |
-| **Cursor** (`128.08 MiB`) | `S2_hook_cold` (`N=20`) | **13.24 / 13.92 ms** | **3.23 MiB** | 88.77 / 91.52 ms | 60.36 MiB | **`rsvu` P50 快 6.7×，内存低 18.7×**（`items P50=2.0`） |
-| **Cursor** (`128.08 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **10.95 / 14.15 ms** | **12.98 MiB** | 72.44 / 74.25 ms | 39.30 MiB | **`rsvu` P50 快 6.6×，内存低 3.0×**（`items P50=2.0`） |
-| **Cursor** (`128.08 MiB`) | `S4_incremental` (`N=20`) | 5,027.76 / 5,141.96 ms | **81.44 MiB** | **1,639.11 / 1,777.35 ms** | 130.08 MiB | `rsvu` 内存低 `1.6×`（`upserted P50=4.0`），外部 KV 指纹对账慢 `3.1×` |
-| **OpenCode** (`64.00 MiB` / `266` sess) | `S0_cold_build` (`N=1`) | 49.79 s | **31.08 MiB**（DB `235.35 MiB`） | **7.24 s** | 282.31 MiB（索引 `85.41 MiB`） | `rsvu` 峰值低 **9.1×**（含 `DRS-224` 索引查表优化） |
-| **OpenCode** (`64.00 MiB`) | `S1_search` (`N=20`, IPC) | **53.70 / 62.61 ms** | **13.06 MiB** | 105.82 / 110.23 ms | 31.28 MiB | **`rsvu` P50 快 2.0×，内存低 2.4×** |
-| **OpenCode** (`64.00 MiB`) | `S2_hook_cold` (`N=20`) | **13.65 / 14.81 ms** | **3.16 MiB** | 236.60 / 262.57 ms | 103.31 MiB | **`rsvu` P50 快 17.3×，内存低 32.7×**（`items P50=5.0`） |
-| **OpenCode** (`64.00 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **11.16 / 12.40 ms** | **13.10 MiB** | 60.37 / 66.03 ms | 21.05 MiB | **`rsvu` P50 快 5.4×，内存低 1.6×**（`items P50=5.0`） |
-| **OpenCode** (`64.00 MiB`) | `S4_incremental` (`N=20`) | 6,961.10 / 7,429.07 ms | **29.62 MiB** | **2,901.56 / 3,303.13 ms** | 337.81 MiB | `rsvu` 内存低 **11.4×**（`upserted P50=5.0`），`part` 全表指纹对账慢 `2.4×` |
+| **Claude Code** (`256.01 MiB` / `172` sess) | `S0_cold_build` (`N=1`) | 144.74 s | **23.45 MiB**（DB `390.02 MiB`） | **20.23 s** | 1,147.52 MiB（索引 `363.42 MiB`） | `rsvu` 峰值低 **48.9×**；172 次 CLI 调用慢于旧版 |
+| **Claude Code** (`256.01 MiB`) | `S1_search` (`N=20`, IPC) | 62.66 / **68.76 ms** | **16.09 MiB**（CLI `2.00` + Daemon `14.16`） | **40.35** / 783.60 ms | 94.16 MiB | 旧版 P50 快 `1.6×`；`rsvu` P95 快 **11.4×**、内存低 **5.9×** |
+| **Claude Code** (`256.01 MiB`) | `S2_hook_cold` (`N=20`) | **12.85 / 13.89 ms** | **2.94 MiB** | 1,731.47 / 1,788.53 ms | 1,048.02 MiB | **`rsvu` P50 快 134.8×，内存低 356.7×**（`items P50=5.0`，审计 `1 / 13`） |
+| **Claude Code** (`256.01 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **11.11 / 12.26 ms** | **16.08 MiB** | 1,180.72 / 1,201.50 ms | 156.86 MiB | **`rsvu` P50 快 106.3×，内存低 9.8×**（预热 `1/13`、热命中 `0 / 0`） |
+| **Claude Code** (`256.01 MiB`) | `S4_incremental` (`N=20`) | **149.86 / 196.89 ms** | **12.97 MiB** | 8,354.05 / 9,956.04 ms | 1,729.89 MiB | **`rsvu` 快 55.7×，内存低 133.4×**，20 次总写盘低 **211.8×**（`30.8 MiB` vs `6.37 GiB`） |
+| **Cursor** (`128.08 MiB` / `124` sess) | `S0_cold_build` (`N=1`) | 75.27 s | **54.03 MiB**（DB `480.11 MiB`） | **5.98 s** | 312.22 MiB（索引 `59.22 MiB`） | `rsvu` 峰值低 **5.8×**（24.1 万条全量入库） |
+| **Cursor** (`128.08 MiB`) | `S1_search` (`N=20`, IPC) | **85.55 / 97.79 ms** | **12.92 MiB** | 143.58 / 146.51 ms | 29.13 MiB | **`rsvu` P50 快 1.7×，内存低 2.3×** |
+| **Cursor** (`128.08 MiB`) | `S2_hook_cold` (`N=20`) | **13.02 / 17.68 ms** | **3.20 MiB** | 88.23 / 90.69 ms | 60.23 MiB | **`rsvu` P50 快 6.8×，内存低 18.8×**（`items P50=2.0`，审计 `1 / 8`） |
+| **Cursor** (`128.08 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **11.33 / 14.23 ms** | **12.91 MiB** | 72.26 / 74.27 ms | 38.25 MiB | **`rsvu` P50 快 6.4×，内存低 3.0×**（预热 `1/8`、热命中 `0 / 0`） |
+| **Cursor** (`128.08 MiB`) | `S4_incremental` (`N=20`) | 4,982.55 / 5,056.70 ms | **81.91 MiB** | **1,622.28 / 1,799.51 ms** | 119.47 MiB | `rsvu` 内存低 `1.5×`、单次写盘低 `3.4×`（`12.8` vs `43.9 MiB`），外部 KV 对账慢 `3.1×` |
+| **OpenCode** (`64.00 MiB` / `266` sess) | `S0_cold_build` (`N=1`) | 49.31 s | **30.88 MiB**（DB `236.08 MiB`） | **7.05 s** | 288.03 MiB（索引 `85.46 MiB`） | `rsvu` 峰值低 **9.3×**（含 `DRS-224` 索引查表优化） |
+| **OpenCode** (`64.00 MiB`) | `S1_search` (`N=20`, IPC) | **53.45 / 67.97 ms** | **13.08 MiB** | 105.61 / 110.70 ms | 30.94 MiB | **`rsvu` P50 快 2.0×，内存低 2.4×** |
+| **OpenCode** (`64.00 MiB`) | `S2_hook_cold` (`N=20`) | **13.74 / 15.58 ms** | **3.19 MiB** | 234.27 / 263.30 ms | 112.70 MiB | **`rsvu` P50 快 17.0×，内存低 35.4×**（`items P50=5.0`，审计 `1 / 25`） |
+| **OpenCode** (`64.00 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **11.28 / 13.95 ms** | **13.06 MiB** | 60.70 / 66.30 ms | 20.83 MiB | **`rsvu` P50 快 5.4×，内存低 1.6×**（预热 `1/25`、热命中 `0 / 0`） |
+| **OpenCode** (`64.00 MiB`) | `S4_incremental` (`N=20`) | 6,919.45 / 6,998.55 ms | **29.64 MiB** | **2,864.50 / 3,374.00 ms** | 329.56 MiB | `rsvu` 内存低 **11.1×**、单次写盘低 `2.2×`（`33.4` vs `74.1 MiB`），全表对账慢 `2.4×` |
 
 ---
 

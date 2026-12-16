@@ -31,8 +31,11 @@ def eval_claude_fidelity(out_root: Path, sample_files: int = 80) -> dict[str, An
     obs_roles: Counter[str] = Counter()
     obs_bytes: Counter[str] = Counter()
     tot_bytes = 0
+    tool_results_total = 0
+    tool_results_matched = 0
 
     for fp in files[:sample_files]:
+        seen_call_ids: set[str] = set()
         for raw in fp.read_bytes().splitlines():
             if not raw.strip():
                 continue
@@ -51,10 +54,25 @@ def eval_claude_fidelity(out_root: Path, sample_files: int = 80) -> dict[str, An
             for req in spec.get("required_keys", []):
                 if req not in obj:
                     missing_keys.append(f"{rt}:{req}")
+            content = (obj.get("message") or {}).get("content") if isinstance(obj.get("message"), dict) else None
+            if isinstance(content, list):
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    bt = blk.get("type")
+                    if rt == "assistant" and bt == "tool_use" and isinstance(blk.get("id"), str):
+                        seen_call_ids.add(blk["id"])
+                    elif rt == "user" and bt == "tool_result":
+                        tool_results_total += 1
+                        if str(blk.get("tool_use_id") or "") in seen_call_ids:
+                            tool_results_matched += 1
             k = rt if rt in ("user", "assistant", "system", "file-history-snapshot", "summary") else "other"
             obs_roles[k] += 1
             obs_bytes[k] += len(raw)
             tot_bytes += len(raw)
+
+    if tool_results_total == 0 or tool_results_matched < tool_results_total:
+        missing_keys.append(f"unlinked_tool_result:{tool_results_matched}/{tool_results_total}")
 
     g1_pass = bool(files) and not unknown_types and not missing_keys
     ref_by = prof["record_composition"]["by_type"]
@@ -71,6 +89,9 @@ def eval_claude_fidelity(out_root: Path, sample_files: int = 80) -> dict[str, An
         "files_checked": min(len(files), sample_files),
         "unknown_types": sorted(unknown_types),
         "missing_keys_count": len(missing_keys),
+        "tool_results_total": tool_results_total,
+        "tool_results_matched": tool_results_matched,
+        "tool_result_link_rate": round(tool_results_matched / max(1, tool_results_total), 4),
         "soft_mean": soft,
     }
 
