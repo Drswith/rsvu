@@ -330,3 +330,109 @@ fn pre_migration_gate_blocks_until_migrate_then_enforces_four_hosts_and_forget()
     assert_eq!(after_forget["hits"].as_array().map_or(99, Vec::len), 0);
     Ok(())
 }
+
+#[test]
+fn migrate_purges_preexisting_excluded_project_artifacts_and_honors_custom_policy_file()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    let pre_proj = base.join("pre-excluded-proj");
+    let custom_glob_dir = base.join("custom-secret-glob").join("work");
+    init_git(&pre_proj)?;
+    init_git(&custom_glob_dir)?;
+    let pre_s = pre_proj.to_string_lossy().into_owned();
+    let db = base.join("rsvu.db");
+    let db_s = db.to_string_lossy().into_owned();
+    run_ok(&["init-db", "--db", &db_s])?;
+
+    let pre_jsonl = base.join("pre.jsonl");
+    write_jsonl(
+        &pre_jsonl,
+        &[
+            json!({"timestamp":"2026-04-02T10:00:00Z","type":"session_meta","payload":{"id":"cdx-pre","cwd":pre_proj}}),
+            json!({"timestamp":"2026-04-02T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"canonical rule preexcluded9911 always isolate"}]}}),
+            json!({"timestamp":"2026-04-02T10:00:04Z","type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"shell","arguments":json!({"command":"cat README.md"}).to_string()}}),
+            json!({"timestamp":"2026-04-02T10:00:05Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"ok"}}),
+        ],
+    )?;
+    run_ok(&[
+        "ingest-codex",
+        "--db",
+        &db_s,
+        "--file",
+        &pre_jsonl.to_string_lossy(),
+        "--cwd",
+        &pre_s,
+        "--source-id",
+        "src-pre",
+    ])?;
+
+    let leg_cfg = base.join("legacy-cfg");
+    let leg_idx = base.join("legacy-idx");
+    fs::create_dir_all(leg_cfg.join("custom"))?;
+    fs::create_dir_all(&leg_idx)?;
+    fs::write(
+        leg_cfg.join("config.toml"),
+        format!(
+            "[index]\npolicy_file = \"custom/my-policy.json\"\nexclude_projects = [{:?}]\n",
+            pre_s
+        ),
+    )?;
+    fs::write(
+        leg_cfg.join("custom/my-policy.json"),
+        r#"{"ignore":["*/custom-secret-glob/*"]}"#,
+    )?;
+
+    let mig = run_ok(&[
+        "migrate-legacy-policy",
+        "--db",
+        &db_s,
+        "--legacy-config-dir",
+        &leg_cfg.to_string_lossy(),
+        "--legacy-index-dir",
+        &leg_idx.to_string_lossy(),
+    ])?;
+    assert_eq!(mig["policy_migrated"], true);
+    assert!(mig["purged_existing_messages"].as_u64().unwrap_or(0) >= 1);
+
+    let conn = Connection::open(&db)?;
+    for tbl in [
+        "messages",
+        "actions",
+        "experience_candidates",
+        "decisions",
+        "decision_evidence",
+        "sessions",
+    ] {
+        let cnt: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))?;
+        assert_eq!(cnt, 0, "expected {tbl} purged to 0 rows, got {cnt}");
+    }
+
+    let custom_jsonl = base.join("custom.jsonl");
+    write_jsonl(
+        &custom_jsonl,
+        &[
+            json!({"timestamp":"2026-04-02T10:01:00Z","type":"session_meta","payload":{"id":"cdx-glob","cwd":custom_glob_dir}}),
+            json!({"timestamp":"2026-04-02T10:01:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"customglobblocked4422 must not ingest"}]}}),
+        ],
+    )?;
+    run_ok(&[
+        "ingest-codex",
+        "--db",
+        &db_s,
+        "--file",
+        &custom_jsonl.to_string_lossy(),
+        "--cwd",
+        &custom_glob_dir.to_string_lossy(),
+        "--source-id",
+        "src-glob",
+        "--require-migrated-policy",
+    ])?;
+    let hit = run_search(
+        &db_s,
+        &custom_glob_dir.to_string_lossy(),
+        "customglobblocked4422",
+    )?;
+    assert_eq!(hit["hits"].as_array().map_or(99, Vec::len), 0);
+    Ok(())
+}

@@ -12,17 +12,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rsvu_core::{RsvuError, sha256_parts};
 use rsvu_experience::{
     LegacyAssetImportReport, import_legacy_notes_jsonl, import_legacy_repo_memory_jsonl,
-    purge_excluded_and_forgotten_in_db,
+    migrate_legacy_privacy_and_purge,
 };
 use rsvu_ingest::{
     Redactor, collect_legacy_privacy_bundle, inventory_legacy_clone,
     load_effective_exclusion_policy,
 };
 use rsvu_ipc::RuntimePaths;
-use rsvu_storage::{
-    ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule,
-    apply_legacy_privacy_migration,
-};
+use rsvu_storage::{ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule};
 
 use crate::query_cmds::{
     has_flag, is_boolean_flag, open_pool_with_budget, parse_memory_profile_flag, parse_path_flag,
@@ -253,16 +250,13 @@ pub(crate) fn run_migrate_legacy_policy(
         &bundle.exclusion_rules,
         &bundle.tombstones,
     );
-    let state = apply_legacy_privacy_migration(
+    let (state, purged) = migrate_legacy_privacy_and_purge(
         &pool,
         &bundle.exclusion_rules,
         &bundle.tombstones,
         &final_sha,
         now_unix,
     )?;
-
-    let effective = load_effective_exclusion_policy(&pool, true)?;
-    let purged = purge_excluded_and_forgotten_in_db(&pool, &effective)?;
 
     write_json_stdout(&MigratePolicyReport {
         policy_migrated: state.policy_migrated,

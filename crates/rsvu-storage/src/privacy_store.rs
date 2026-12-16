@@ -150,91 +150,119 @@ pub fn apply_legacy_privacy_migration(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
+        let (excl_count, tomb_count) = stage_legacy_privacy_rules_in_tx(&tx, rules, tombstones)?;
+        let state = finalize_privacy_migration_in_tx(
+            &tx,
+            legacy_config_sha256,
+            excl_count,
+            tomb_count,
+            now_unix,
+        )?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(state)
+    })
+}
 
-        let mut excl_count = 0_usize;
-        {
-            let mut st = tx
-                .prepare(
-                    "INSERT INTO privacy_exclusion_rules
-                         (rule_id, rule_kind, pattern, origin, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(rule_id) DO UPDATE SET
-                         rule_kind = excluded.rule_kind,
-                         pattern = excluded.pattern,
-                         origin = excluded.origin,
-                         created_at = excluded.created_at",
-                )
-                .map_err(map_sql_err)?;
-            for rule in rules {
-                if rule.rule_id.trim().is_empty() || rule.pattern.trim().is_empty() {
-                    continue;
-                }
-                st.execute(params![
-                    rule.rule_id,
-                    rule.rule_kind.as_str(),
-                    rule.pattern,
-                    rule.origin,
-                    rule.created_at,
-                ])
-                .map_err(map_sql_err)?;
-                excl_count += 1;
-            }
-        }
-
-        let mut tomb_count = 0_usize;
-        for rec in tombstones {
-            if rec.host.trim().is_empty() || rec.session_id.trim().is_empty() {
-                continue;
-            }
-            record_forgotten_session_in_tx(&tx, rec)?;
-            tomb_count += 1;
-        }
-
-        tx.execute(
-            "UPDATE global_meta
-             SET privacy_policy_version = privacy_policy_version + 1
-             WHERE singleton_id = 1",
-            [],
-        )
-        .map_err(map_sql_err)?;
-        let raw_ver: i64 = tx
-            .query_row(
-                "SELECT privacy_policy_version FROM global_meta WHERE singleton_id = 1",
-                [],
-                |r| r.get(0),
+/// Inserts persisted exclusion rules and tombstones inside an open write transaction without yet
+/// unlocking `privacy_migration_state.policy_migrated`.
+pub fn stage_legacy_privacy_rules_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rules: &[PersistedExclusionRule],
+    tombstones: &[ForgottenSessionRecord],
+) -> Result<(usize, usize), RsvuError> {
+    let mut excl_count = 0_usize;
+    {
+        let mut st = tx
+            .prepare(
+                "INSERT INTO privacy_exclusion_rules
+                     (rule_id, rule_kind, pattern, origin, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(rule_id) DO UPDATE SET
+                     rule_kind = excluded.rule_kind,
+                     pattern = excluded.pattern,
+                     origin = excluded.origin,
+                     created_at = excluded.created_at",
             )
             .map_err(map_sql_err)?;
-        let locked_ver = u64::try_from(raw_ver).map_err(|_| {
-            RsvuError::SelfCheckFailed(format!("invalid privacy_policy_version {raw_ver}"))
-        })?;
+        for rule in rules {
+            if rule.rule_id.trim().is_empty() || rule.pattern.trim().is_empty() {
+                continue;
+            }
+            st.execute(params![
+                rule.rule_id,
+                rule.rule_kind.as_str(),
+                rule.pattern,
+                rule.origin,
+                rule.created_at,
+            ])
+            .map_err(map_sql_err)?;
+            excl_count += 1;
+        }
+    }
 
-        let excl_i64 = i64::try_from(excl_count).unwrap_or(i64::MAX);
-        let tomb_i64 = i64::try_from(tomb_count).unwrap_or(i64::MAX);
-        tx.execute(
-            "INSERT INTO privacy_migration_state
-                 (singleton_id, policy_migrated, locked_policy_version,
-                  legacy_config_sha256, tombstones_imported, exclusions_imported, migrated_at)
-             VALUES (1, 1, ?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(singleton_id) DO UPDATE SET
-                 policy_migrated = 1,
-                 locked_policy_version = excluded.locked_policy_version,
-                 legacy_config_sha256 = excluded.legacy_config_sha256,
-                 tombstones_imported = excluded.tombstones_imported,
-                 exclusions_imported = excluded.exclusions_imported,
-                 migrated_at = excluded.migrated_at",
-            params![raw_ver, legacy_config_sha256, tomb_i64, excl_i64, now_unix],
+    let mut tomb_count = 0_usize;
+    for rec in tombstones {
+        if rec.host.trim().is_empty() || rec.session_id.trim().is_empty() {
+            continue;
+        }
+        record_forgotten_session_in_tx(tx, rec)?;
+        tomb_count += 1;
+    }
+    Ok((excl_count, tomb_count))
+}
+
+/// Bumps `privacy_policy_version` and commits `privacy_migration_state.policy_migrated = 1`
+/// inside an already open transaction (after existing-data purge succeeds).
+pub fn finalize_privacy_migration_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    legacy_config_sha256: &str,
+    excl_count: usize,
+    tomb_count: usize,
+    now_unix: i64,
+) -> Result<PrivacyMigrationState, RsvuError> {
+    tx.execute(
+        "UPDATE global_meta
+         SET privacy_policy_version = privacy_policy_version + 1
+         WHERE singleton_id = 1",
+        [],
+    )
+    .map_err(map_sql_err)?;
+    let raw_ver: i64 = tx
+        .query_row(
+            "SELECT privacy_policy_version FROM global_meta WHERE singleton_id = 1",
+            [],
+            |r| r.get(0),
         )
         .map_err(map_sql_err)?;
+    let locked_ver = u64::try_from(raw_ver).map_err(|_| {
+        RsvuError::SelfCheckFailed(format!("invalid privacy_policy_version {raw_ver}"))
+    })?;
 
-        tx.commit().map_err(map_sql_err)?;
-        Ok(PrivacyMigrationState {
-            policy_migrated: true,
-            locked_policy_version: locked_ver,
-            legacy_config_sha256: legacy_config_sha256.to_owned(),
-            tombstones_imported: tomb_count,
-            exclusions_imported: excl_count,
-            migrated_at: now_unix,
-        })
+    let excl_i64 = i64::try_from(excl_count).unwrap_or(i64::MAX);
+    let tomb_i64 = i64::try_from(tomb_count).unwrap_or(i64::MAX);
+    tx.execute(
+        "INSERT INTO privacy_migration_state
+             (singleton_id, policy_migrated, locked_policy_version,
+              legacy_config_sha256, tombstones_imported, exclusions_imported, migrated_at)
+         VALUES (1, 1, ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(singleton_id) DO UPDATE SET
+             policy_migrated = 1,
+             locked_policy_version = excluded.locked_policy_version,
+             legacy_config_sha256 = excluded.legacy_config_sha256,
+             tombstones_imported = excluded.tombstones_imported,
+             exclusions_imported = excluded.exclusions_imported,
+             migrated_at = excluded.migrated_at",
+        params![raw_ver, legacy_config_sha256, tomb_i64, excl_i64, now_unix],
+    )
+    .map_err(map_sql_err)?;
+
+    Ok(PrivacyMigrationState {
+        policy_migrated: true,
+        locked_policy_version: locked_ver,
+        legacy_config_sha256: legacy_config_sha256.to_owned(),
+        tombstones_imported: tomb_count,
+        exclusions_imported: excl_count,
+        migrated_at: now_unix,
     })
 }
 

@@ -5,6 +5,7 @@ use rsvu_storage::{
     ExclusionRuleKind, StoragePool, load_forgotten_sessions, load_persisted_exclusion_rules,
     read_privacy_migration_state,
 };
+use rusqlite::Connection;
 
 use crate::ExclusionPolicy;
 
@@ -16,14 +17,19 @@ pub fn load_effective_exclusion_policy(
     pool: &StoragePool,
     require_migrated: bool,
 ) -> Result<ExclusionPolicy, RsvuError> {
-    let (migrated, rules, tombstones) = pool.with_reader(|conn| {
-        let state = read_privacy_migration_state(conn)?;
-        let rules = load_persisted_exclusion_rules(conn)?;
-        let tombs = load_forgotten_sessions(conn)?;
-        Ok((state.policy_migrated, rules, tombs))
-    })?;
+    pool.with_reader(|conn| load_effective_exclusion_policy_on_conn(conn, require_migrated))
+}
 
-    if require_migrated && !migrated {
+/// Loads effective exclusion policy using an active SQLite connection or open write transaction.
+pub fn load_effective_exclusion_policy_on_conn(
+    conn: &Connection,
+    require_migrated: bool,
+) -> Result<ExclusionPolicy, RsvuError> {
+    let state = read_privacy_migration_state(conn)?;
+    let rules = load_persisted_exclusion_rules(conn)?;
+    let tombstones = load_forgotten_sessions(conn)?;
+
+    if require_migrated && !state.policy_migrated {
         return Err(RsvuError::Storage {
             category: "privacy_policy_not_migrated",
             detail: "privacy policy migration must complete (`rsvu migrate-legacy-policy`) before importing production sources".to_owned(),

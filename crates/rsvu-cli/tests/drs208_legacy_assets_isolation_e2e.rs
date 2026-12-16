@@ -352,3 +352,127 @@ fn imports_redacted_notes_and_repo_memory_traceably_and_verifies_isolation_and_i
     );
     Ok(())
 }
+
+#[test]
+fn cross_repo_ids_do_not_collide_metadata_is_redacted_and_symlink_config_is_never_mutated()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    let repo_one = base.join("repo-one");
+    let repo_two = base.join("repo-two");
+    init_git(&repo_one)?;
+    init_git(&repo_two)?;
+    fs::create_dir_all(repo_one.join(".deja"))?;
+    fs::create_dir_all(repo_two.join(".deja"))?;
+
+    write_jsonl(
+        &repo_one.join(".deja/memory.jsonl"),
+        &[
+            json!({"id":"m1","kind":"decision","text":"repouniq1111 keep pool small","commit":"sk-metadataleak8877665544332211","date":"2026-04-01"}),
+        ],
+    )?;
+    write_jsonl(
+        &repo_two.join(".deja/memory.jsonl"),
+        &[
+            json!({"id":"m1","kind":"decision","text":"repouniq2222 keep batch atomic","date":"2026-04-02"}),
+        ],
+    )?;
+    let notes_file = base.join("notes.jsonl");
+    write_jsonl(
+        &notes_file,
+        &[
+            json!({"ts":"sk-notetsleak7766554433221100","project":repo_one,"title":"NoteMetaRule","text":"plain body","state":"active"}),
+        ],
+    )?;
+
+    let db = base.join("rsvu.db");
+    let db_s = db.to_string_lossy().into_owned();
+    let leg_cfg = base.join("cfg");
+    let leg_idx = base.join("idx");
+    fs::create_dir_all(&leg_cfg)?;
+    fs::create_dir_all(&leg_idx)?;
+    run_ok(&["init-db", "--db", &db_s])?;
+    run_ok(&[
+        "migrate-legacy-policy",
+        "--db",
+        &db_s,
+        "--legacy-config-dir",
+        &leg_cfg.to_string_lossy(),
+        "--legacy-index-dir",
+        &leg_idx.to_string_lossy(),
+    ])?;
+    let imp = run_ok(&[
+        "import-legacy-assets",
+        "--db",
+        &db_s,
+        "--notes-file",
+        &notes_file.to_string_lossy(),
+        "--repo",
+        &repo_one.to_string_lossy(),
+        "--repo",
+        &repo_two.to_string_lossy(),
+        "--require-migrated-policy",
+    ])?;
+    assert_eq!(imp["notes_report"]["entries_redacted"], 1);
+    assert_eq!(imp["repo_memory_report"]["entries_imported"], 2);
+    assert_eq!(imp["repo_memory_report"]["entries_redacted"], 1);
+
+    let r1 = run_search(&db_s, &repo_one.to_string_lossy(), "repouniq1111")?;
+    let r2 = run_search(&db_s, &repo_two.to_string_lossy(), "repouniq2222")?;
+    assert_eq!(r1["hits"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(r2["hits"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(
+        run_search(
+            &db_s,
+            &repo_one.to_string_lossy(),
+            "metadataleak8877665544332211"
+        )?["hits"]
+            .as_array()
+            .map_or(99, Vec::len),
+        0
+    );
+    assert_eq!(
+        run_search(
+            &db_s,
+            &repo_one.to_string_lossy(),
+            "notetsleak7766554433221100"
+        )?["hits"]
+            .as_array()
+            .map_or(99, Vec::len),
+        0
+    );
+
+    #[cfg(unix)]
+    if Command::new("which")
+        .arg("deja")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let canary = base.join("live_real_config.toml");
+        let original = "dir = \"/nonexistent/outside\"\nexclude_projects = [\"keep\"]\n";
+        fs::write(&canary, original)?;
+        std::os::unix::fs::symlink(&canary, leg_cfg.join("config.toml"))?;
+        let leg_data = base.join("data");
+        fs::create_dir_all(&leg_data)?;
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/migration/legacy_readonly_query.sh");
+        let _ = Command::new("bash")
+            .arg(&script)
+            .args([
+                "--legacy-config-dir",
+                &leg_cfg.to_string_lossy(),
+                "--legacy-data-dir",
+                &leg_data.to_string_lossy(),
+                "--legacy-index-dir",
+                &leg_idx.to_string_lossy(),
+                "--",
+                "search",
+                "--limit",
+                "1",
+                "rust",
+            ])
+            .output()?;
+        assert_eq!(fs::read_to_string(&canary)?, original);
+    }
+    Ok(())
+}

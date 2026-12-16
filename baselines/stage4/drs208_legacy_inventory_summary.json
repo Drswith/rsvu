@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-16T02:25:57.393338+00:00",
+  "generated_at": "2026-12-16T02:43:43.706137+00:00",
   "real_legacy_inventory": {
     "total_indexed_sessions": 7078,
     "orphan_sessions_total": 276,
@@ -25,9 +25,9 @@
   "inventory_benchmark": {
     "runs": 20,
     "wall_ms_p50": 40.0,
-    "wall_ms_p95": 70.0,
-    "wall_ms_max": 110.0,
-    "peak_footprint_mib_max": 10.985
+    "wall_ms_p95": 40.0,
+    "wall_ms_max": 50.0,
+    "peak_footprint_mib_max": 10.907
   },
   "migration_counts": {
     "rules_persisted": 1,

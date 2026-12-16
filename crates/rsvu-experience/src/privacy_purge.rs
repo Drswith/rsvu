@@ -1,21 +1,57 @@
-//! Shared session-row purge and migrated-policy reconciliation helpers (`DRS-208`).
+//! Atomic migration+purge, bounded multi-table privacy reconciliation, and shared purge helpers (`DRS-208`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use rsvu_core::{RepoId, RsvuError, SourceId, WorktreeId};
-use rsvu_ingest::{ExclusionDecision, ExclusionPolicy};
-use rsvu_storage::StoragePool;
+use rsvu_ingest::{ExclusionDecision, ExclusionPolicy, load_effective_exclusion_policy_on_conn};
+use rsvu_storage::{
+    ForgottenSessionRecord, PersistedExclusionRule, PrivacyMigrationState, StoragePool,
+    finalize_privacy_migration_in_tx, stage_legacy_privacy_rules_in_tx,
+};
 
 use crate::privacy::bump_privacy_and_scope_versions;
+use crate::privacy_purge_decisions::purge_candidates_and_decisions_batched_in_tx;
+use crate::privacy_purge_scan::{
+    collect_excluded_worktrees, purge_actions_batched_in_tx, purge_messages_batched_in_tx,
+    scan_progress_for_excluded_sources_and_sessions,
+};
 use crate::topic_merge::{map_tx_err, reconcile_affected_topics_in_tx};
 
+const SESSION_BATCH_LIMIT: i64 = 128;
+
+/// Atomically persists migrated exclusion rules/tombstones, purges matching pre-existing records
+/// inside the same write transaction, and only then flips `privacy_migration_state.policy_migrated = 1`.
+pub fn migrate_legacy_privacy_and_purge(
+    pool: &StoragePool,
+    rules: &[PersistedExclusionRule],
+    tombstones: &[ForgottenSessionRecord],
+    legacy_config_sha256: &str,
+    now_unix: i64,
+) -> Result<(PrivacyMigrationState, usize), RsvuError> {
+    pool.with_writer(|conn| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_tx_err)?;
+        let (excl_count, tomb_count) = stage_legacy_privacy_rules_in_tx(&tx, rules, tombstones)?;
+        let effective = load_effective_exclusion_policy_on_conn(&tx, false)?;
+        let purged = purge_excluded_and_forgotten_in_tx(&tx, &effective)?;
+        let state = finalize_privacy_migration_in_tx(
+            &tx,
+            legacy_config_sha256,
+            excl_count,
+            tomb_count,
+            now_unix,
+        )?;
+        tx.commit().map_err(map_tx_err)?;
+        Ok((state, purged))
+    })
+}
+
 /// Purges all indexed artifacts (FTS rows, messages, actions, candidates, decision evidence,
-/// empty decisions, and session rows) for any stored session matching `exclusion`.
-///
-/// Covers `exclude_harnesses`, `forgotten_sessions`, source path exclusions, and excluded action paths.
+/// empty decisions, and session rows) for any stored data matching `exclusion`.
 pub fn purge_excluded_and_forgotten_in_db(
     pool: &StoragePool,
     exclusion: &ExclusionPolicy,
@@ -24,39 +60,76 @@ pub fn purge_excluded_and_forgotten_in_db(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_tx_err)?;
-        let mut affected_scopes: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut affected_topics_by_scope: std::collections::BTreeMap<
-            (String, String),
-            BTreeSet<Option<String>>,
-        > = std::collections::BTreeMap::new();
-        let mut purged_msgs = 0_usize;
+        let purged = purge_excluded_and_forgotten_in_tx(&tx, exclusion)?;
+        tx.commit().map_err(map_tx_err)?;
+        Ok(purged)
+    })
+}
 
-        let sessions: Vec<(String, String, String, String, String, Option<String>)> = {
+pub(crate) fn purge_excluded_and_forgotten_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    exclusion: &ExclusionPolicy,
+) -> Result<usize, RsvuError> {
+    let mut affected_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut topics_by_scope: BTreeMap<(String, String), BTreeSet<Option<String>>> = BTreeMap::new();
+
+    let excluded_worktrees = collect_excluded_worktrees(exclusion);
+    let mut progress_sessions = BTreeSet::new();
+    let mut progress_sources = BTreeSet::new();
+    scan_progress_for_excluded_sources_and_sessions(
+        tx,
+        exclusion,
+        &mut progress_sessions,
+        &mut progress_sources,
+    )?;
+
+    let mut purged_msgs = 0_usize;
+    let mut last_host = String::new();
+    let mut last_src = String::new();
+    let mut last_sid = String::new();
+    loop {
+        let batch: Vec<(String, String, String, String, String, Option<String>)> = {
             let mut st = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT host, source_id, session_id, repo_id, worktree_id, subpath
-                     FROM sessions",
+                     FROM sessions
+                     WHERE host > ?1
+                        OR (host = ?1 AND source_id > ?2)
+                        OR (host = ?1 AND source_id = ?2 AND session_id > ?3)
+                     ORDER BY host ASC, source_id ASC, session_id ASC
+                     LIMIT ?4",
                 )
                 .map_err(map_tx_err)?;
             let rows = st
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                })
+                .query_map(
+                    params![&last_host, &last_src, &last_sid, SESSION_BATCH_LIMIT],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
                 .map_err(map_tx_err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
         };
-
-        for (host, source_id, session_id, repo_s, wt_s, subpath) in sessions {
-            let sub_excl = subpath
-                .as_deref()
-                .is_some_and(|p| exclusion.evaluate_path_with_base(Path::new(p), None).is_some());
+        if batch.is_empty() {
+            break;
+        }
+        for (host, source_id, session_id, repo_s, wt_s, subpath) in batch {
+            last_host.clone_from(&host);
+            last_src.clone_from(&source_id);
+            last_sid.clone_from(&session_id);
+            let scope_pair = (repo_s.clone(), wt_s.clone());
+            let sub_excl = subpath.as_deref().is_some_and(|p| {
+                exclusion
+                    .evaluate_path_with_base(Path::new(p), None)
+                    .is_some()
+            });
             let src_excl = matches!(
                 exclusion.evaluate(Path::new(&source_id), None),
                 ExclusionDecision::Excluded { .. }
@@ -64,16 +137,21 @@ pub fn purge_excluded_and_forgotten_in_db(
             let id_excl = exclusion
                 .evaluate_source_identity(&host, Some(&session_id))
                 .is_some();
-            if !(sub_excl || src_excl || id_excl) {
+            let wt_excl = excluded_worktrees.contains(&scope_pair);
+            let prog_excl = progress_sources.contains(&(host.clone(), source_id.clone()))
+                || progress_sessions.contains(&(
+                    host.clone(),
+                    source_id.clone(),
+                    session_id.clone(),
+                ));
+            if !(sub_excl || src_excl || id_excl || wt_excl || prog_excl) {
                 continue;
             }
             let repo_id = RepoId::parse(&repo_s)?;
             let wt_id = WorktreeId::parse(&wt_s)?;
-            let topics = affected_topics_by_scope
-                .entry((repo_s.clone(), wt_s.clone()))
-                .or_default();
+            let topics = topics_by_scope.entry(scope_pair.clone()).or_default();
             purged_msgs += delete_session_rows_and_collect_topics(
-                &tx,
+                tx,
                 &host,
                 &source_id,
                 &session_id,
@@ -81,105 +159,55 @@ pub fn purge_excluded_and_forgotten_in_db(
                 &wt_id,
                 topics,
             )?;
-            affected_scopes.insert((repo_s, wt_s));
+            affected_scopes.insert(scope_pair);
         }
+    }
 
-        // Purge any orphaned messages or actions tied to an excluded harness/forgotten session.
-        type MsgPurgeRow = (i64, String, String, String, String, String, String, String);
-        let orphan_msgs: Vec<MsgPurgeRow> = {
-            let mut st = tx
-                .prepare(
-                    "SELECT id, host, source_id, session_id, message_id, repo_id, worktree_id, redacted_content
-                     FROM messages",
-                )
-                .map_err(map_tx_err)?;
-            let rows = st
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ))
-                })
-                .map_err(map_tx_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
-        };
+    purged_msgs += purge_messages_batched_in_tx(
+        tx,
+        exclusion,
+        &excluded_worktrees,
+        &mut topics_by_scope,
+        &mut affected_scopes,
+    )?;
+    purge_actions_batched_in_tx(
+        tx,
+        exclusion,
+        &excluded_worktrees,
+        &mut topics_by_scope,
+        &mut affected_scopes,
+    )?;
+    purge_candidates_and_decisions_batched_in_tx(
+        tx,
+        exclusion,
+        &excluded_worktrees,
+        &mut topics_by_scope,
+        &mut affected_scopes,
+    )?;
 
-        for (rowid, host, source_id, session_id, mid, repo_s, wt_s, old_text) in orphan_msgs {
-            let id_excl = exclusion
-                .evaluate_source_identity(&host, Some(&session_id))
-                .is_some();
-            let text_excl = exclusion
-                .contains_excluded_path_reference_with_base(&old_text, None)
-                .is_some();
-            if !(id_excl || text_excl) {
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO fts_messages(fts_messages, rowid, redacted_content)
-                 VALUES ('delete', ?1, ?2)",
-                params![rowid, old_text],
-            )
-            .map_err(map_tx_err)?;
-            tx.execute("DELETE FROM messages WHERE id = ?1", params![rowid])
-                .map_err(map_tx_err)?;
-            tx.execute(
-                "DELETE FROM decision_evidence
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND message_id = ?4",
-                params![host, source_id, session_id, mid],
-            )
-            .map_err(map_tx_err)?;
-            affected_scopes.insert((repo_s, wt_s));
-            purged_msgs += 1;
-        }
+    for (host, source_id) in progress_sources {
+        clear_source_sync_state_in_tx(tx, &host, &source_id)?;
+    }
 
-        // Drop source_progress / external state for excluded hosts so incremental readers re-verify.
-        let cursors: Vec<(String, String)> = {
-            let mut st = tx
-                .prepare("SELECT host, source_id FROM source_progress")
-                .map_err(map_tx_err)?;
-            let rows = st
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(map_tx_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
-        };
-        for (host, source_id) in cursors {
-            if exclusion.evaluate_source_identity(&host, None).is_some()
-                || matches!(
-                    exclusion.evaluate(Path::new(&source_id), None),
-                    ExclusionDecision::Excluded { .. }
-                )
-            {
-                clear_source_sync_state_in_tx(&tx, &host, &source_id)?;
-            }
-        }
+    for ((r_str, w_str), topics) in &topics_by_scope {
+        let repo_id = RepoId::parse(r_str)?;
+        let wt_id = WorktreeId::parse(w_str)?;
+        let _ = reconcile_affected_topics_in_tx(tx, &repo_id, &wt_id, topics)?;
+    }
 
-        for ((r_str, w_str), topics) in &affected_topics_by_scope {
-            let repo_id = RepoId::parse(r_str)?;
-            let wt_id = WorktreeId::parse(w_str)?;
-            let _ = reconcile_affected_topics_in_tx(&tx, &repo_id, &wt_id, topics)?;
-        }
+    tx.execute(
+        "DELETE FROM decisions
+         WHERE NOT EXISTS (
+             SELECT 1 FROM decision_evidence e WHERE e.decision_id = decisions.decision_id
+         )",
+        [],
+    )
+    .map_err(map_tx_err)?;
 
-        tx.execute(
-            "DELETE FROM decisions
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM decision_evidence e WHERE e.decision_id = decisions.decision_id
-             )",
-            [],
-        )
-        .map_err(map_tx_err)?;
-
-        if purged_msgs > 0 || !affected_scopes.is_empty() {
-            bump_privacy_and_scope_versions(&tx, &affected_scopes)?;
-        }
-        tx.commit().map_err(map_tx_err)?;
-        Ok(purged_msgs)
-    })
+    if purged_msgs > 0 || !affected_scopes.is_empty() {
+        bump_privacy_and_scope_versions(tx, &affected_scopes)?;
+    }
+    Ok(purged_msgs)
 }
 
 pub(crate) fn purge_external_sessions_in_db(
@@ -208,10 +236,8 @@ pub(crate) fn purge_external_sessions_in_db(
         };
         let mut purged = 0_usize;
         let mut scopes = BTreeSet::new();
-        let mut topics_by_scope: std::collections::BTreeMap<
-            (String, String),
-            BTreeSet<Option<String>>,
-        > = std::collections::BTreeMap::new();
+        let mut topics_by_scope: BTreeMap<(String, String), BTreeSet<Option<String>>> =
+            BTreeMap::new();
         for (sid, r_s, w_s) in rows {
             if let Some(filter) = only_sessions
                 && !filter.contains(&sid)
@@ -275,6 +301,16 @@ fn clear_source_sync_state_in_tx(
     .map_err(map_tx_err)?;
     conn.execute(
         "DELETE FROM cursor_pending_composers WHERE host = ?1 AND source_id = ?2",
+        params![host, source_id],
+    )
+    .map_err(map_tx_err)?;
+    conn.execute(
+        "DELETE FROM opencode_session_scopes WHERE host = ?1 AND source_id = ?2",
+        params![host, source_id],
+    )
+    .map_err(map_tx_err)?;
+    conn.execute(
+        "DELETE FROM opencode_pending_sessions WHERE host = ?1 AND source_id = ?2",
         params![host, source_id],
     )
     .map_err(map_tx_err)?;

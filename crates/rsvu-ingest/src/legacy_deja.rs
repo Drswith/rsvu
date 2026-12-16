@@ -10,6 +10,7 @@ use rsvu_core::RsvuError;
 use rsvu_storage::{ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule};
 
 pub use crate::legacy_sessions_bin::{LegacySessionMetaSummary, parse_legacy_sessions_bin};
+use crate::legacy_toml::{parse_toml_array, strip_toml_comment, unquote_toml_str};
 
 const DEFAULT_DEJA_IGNORE: &str = "*/.claude/jobs/*";
 
@@ -199,15 +200,15 @@ pub fn collect_legacy_privacy_bundle(
         .map(parse_legacy_config_toml)
         .unwrap_or_default();
 
-    let policy_raw = legacy_config_dir
-        .map(|d| d.join("policy.json"))
-        .filter(|p| p.is_file())
-        .map(fs::read_to_string)
-        .transpose()
-        .map_err(|e| RsvuError::Storage {
-            category: "legacy_policy_read",
-            detail: e.kind().to_string(),
-        })?;
+    let policy_raw =
+        resolve_legacy_policy_path(legacy_config_dir, cfg_summary.policy_file.as_deref())
+            .filter(|p| p.is_file())
+            .map(fs::read_to_string)
+            .transpose()
+            .map_err(|e| RsvuError::Storage {
+                category: "legacy_policy_read",
+                detail: e.kind().to_string(),
+            })?;
     let ignore_globs = parse_legacy_policy_json(policy_raw.as_deref())?;
 
     let mut rules: Vec<PersistedExclusionRule> = Vec::new();
@@ -404,6 +405,25 @@ fn count_nonempty_jsonl_lines(path: impl AsRef<Path>) -> Result<usize, RsvuError
         .count())
 }
 
+fn resolve_legacy_policy_path(
+    legacy_config_dir: Option<&Path>,
+    configured: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = raw.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return Some(PathBuf::from(home).join(rest));
+        }
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            return Some(p.to_path_buf());
+        }
+        return legacy_config_dir.map(|d| d.join(p));
+    }
+    legacy_config_dir.map(|d| d.join("policy.json"))
+}
+
 fn resolve_legacy_index_bundle_dir(idx_dir: &Path) -> PathBuf {
     if idx_dir.join("sessions.bin").is_file() || idx_dir.join("tombstones").is_file() {
         return idx_dir.to_path_buf();
@@ -434,56 +454,4 @@ fn resolve_legacy_index_bundle_dir(idx_dir: &Path) -> PathBuf {
         return plain;
     }
     idx_dir.to_path_buf()
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escape = false;
-    for (idx, ch) in line.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escape = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '#' && !in_single && !in_double {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn unquote_toml_str(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
-    }
-    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Some(inner.to_owned());
-    }
-    None
-}
-
-fn parse_toml_array(raw: &str) -> Vec<String> {
-    let Some(start) = raw.find('[') else {
-        return Vec::new();
-    };
-    let Some(end) = raw.rfind(']') else {
-        return Vec::new();
-    };
-    if end <= start {
-        return Vec::new();
-    }
-    raw[start + 1..end]
-        .split(',')
-        .filter_map(unquote_toml_str)
-        .filter(|s| !s.trim().is_empty())
-        .collect()
 }

@@ -134,6 +134,23 @@ impl ExclusionPolicy {
         !s.is_empty() && self.forgotten_sessions.iter().any(|(_, ts)| ts == s)
     }
 
+    /// Returns candidate absolute paths registered under prefix or project rules.
+    #[must_use]
+    pub fn excluded_prefix_and_project_paths(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .excluded_prefixes
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect();
+        for (_, raw) in &self.excluded_projects {
+            let p = Path::new(raw.trim());
+            if p.is_absolute() && !raw.contains('*') && !raw.contains('?') {
+                out.push(p.to_path_buf());
+            }
+        }
+        out
+    }
+
     /// Evaluates host and optional session identifier against `exclude_harnesses` and `forgotten_sessions`.
     #[must_use]
     pub fn evaluate_source_identity(&self, host: &str, session_id: Option<&str>) -> Option<String> {

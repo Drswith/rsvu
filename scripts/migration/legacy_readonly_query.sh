@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Read-only legacy fallback query wrapper (`DRS-208`).
-# Clones legacy deja config/data/index directories into an ephemeral temporary directory
-# (APFS CoW via `cp -cR` on macOS, fallback `cp -R`) and runs `deja --json` strictly inside
-# an isolated HOME/XDG/DEJA_* environment so live `~/.cache/deja` is never opened or modified.
+# Clones legacy deja config/data/index directories into an ephemeral temporary directory,
+# dereferences symlinks safely so live config/data files can NEVER be written via symlinks,
+# aborts if any symlink survives inside SANDBOX, and runs `deja --json` strictly isolated.
 
 usage() {
   cat <<'EOF'
@@ -94,30 +94,56 @@ SANDBOX_DATA="${SANDBOX}/xdg_data"
 SANDBOX_CACHE="${SANDBOX}/xdg_cache"
 SANDBOX_IDX="${SANDBOX_CACHE}/deja/index.db"
 
-mkdir -p "${SANDBOX_HOME}" "${SANDBOX_CFG}/deja" "${SANDBOX_DATA}/deja" "${SANDBOX_IDX}"
+mkdir -p "${SANDBOX_HOME}" "${SANDBOX_CFG}" "${SANDBOX_DATA}" "${SANDBOX_CACHE}/deja"
 
-cow_copy_dir() {
+# Dereference symlinks for config and data so mutations inside SANDBOX can never traverse out.
+copy_deref_dir() {
   local src="$1"
   local dst="$2"
+  rm -rf "${dst}"
   if [[ -d "${src}" ]]; then
-    rm -rf "${dst}"
-    if ! cp -cR "${src}" "${dst}" 2>/dev/null; then
-      cp -R "${src}" "${dst}"
+    cp -RL "${src}" "${dst}"
+  else
+    mkdir -p "${dst}"
+  fi
+}
+
+# For large index bundles, resolve canonical source dir first and clone with APFS CoW when regular files.
+copy_index_dir_safe() {
+  local src="$1"
+  local dst="$2"
+  rm -rf "${dst}"
+  if [[ -d "${src}" ]]; then
+    local real_src
+    real_src="$(cd "${src}" && pwd -P)"
+    if [[ -n "$(find "${real_src}" -type l -print -quit 2>/dev/null)" ]]; then
+      cp -RL "${real_src}" "${dst}"
+    elif ! cp -cR "${real_src}" "${dst}" 2>/dev/null; then
+      cp -RL "${real_src}" "${dst}"
     fi
+  else
+    mkdir -p "${dst}"
   fi
 }
 
 RESOLVED_IDX_DIR="$(resolve_bundle_dir "${IDX_DIR}")"
-cow_copy_dir "${CFG_DIR}" "${SANDBOX_CFG}/deja"
-cow_copy_dir "${DATA_DIR}" "${SANDBOX_DATA}/deja"
-cow_copy_dir "${RESOLVED_IDX_DIR}" "${SANDBOX_IDX}"
+copy_deref_dir "${CFG_DIR}" "${SANDBOX_CFG}/deja"
+copy_deref_dir "${DATA_DIR}" "${SANDBOX_DATA}/deja"
+copy_index_dir_safe "${RESOLVED_IDX_DIR}" "${SANDBOX_IDX}"
+
+# Hard security invariant: fail closed if any symlink exists inside SANDBOX before mutating or invoking deja.
+if [[ -n "$(find "${SANDBOX}" -type l -print -quit 2>/dev/null)" ]]; then
+  echo '{"error":"sandbox_symlink_detected"}' >&2
+  exit 1
+fi
 
 # Neutralize any hardcoded path overrides in cloned config.toml so deja cannot redirect
 # reads or writes outside SANDBOX regardless of config precedence.
 CLONED_CFG_TOML="${SANDBOX_CFG}/deja/config.toml"
-if [[ -f "${CLONED_CFG_TOML}" ]]; then
+if [[ -f "${CLONED_CFG_TOML}" && ! -L "${CLONED_CFG_TOML}" ]]; then
   sed -E 's/^([[:space:]]*)(dir|index_dir|notes_file|policy_file)[[:space:]]*=/\1# neutralized-\2 =/' \
     "${CLONED_CFG_TOML}" > "${CLONED_CFG_TOML}.tmp"
+  rm -f "${CLONED_CFG_TOML}"
   mv "${CLONED_CFG_TOML}.tmp" "${CLONED_CFG_TOML}"
 fi
 

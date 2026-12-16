@@ -17,6 +17,7 @@ pub mod fts_bench_frozen;
 pub(crate) mod jsonl_stream;
 pub mod legacy_deja;
 pub(crate) mod legacy_sessions_bin;
+pub(crate) mod legacy_toml;
 pub mod opencode_adapter;
 pub mod opencode_jsonl;
 pub mod opencode_parser;
@@ -44,7 +45,9 @@ pub use cursor_parser::{
     parse_cursor_composer_json, parse_cursor_composer_pk,
 };
 pub use exclusion::{ExclusionDecision, ExclusionPolicy};
-pub use exclusion_match::load_effective_exclusion_policy;
+pub use exclusion_match::{
+    load_effective_exclusion_policy, load_effective_exclusion_policy_on_conn,
+};
 pub use fts_bench::{
     EvalQueryCase, SliceHitSummary, TokenizerEvalMetrics, evaluate_fts_tokenizers,
     search_frozen_scope_top5,

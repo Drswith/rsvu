@@ -189,20 +189,6 @@ pub fn import_legacy_notes_jsonl(
                 }
             };
 
-            if exclusion
-                .contains_excluded_path_reference_with_base(body_raw, base_dir.as_deref())
-                .is_some()
-                || exclusion
-                    .contains_excluded_path_reference_with_base(
-                        raw.title.trim(),
-                        base_dir.as_deref(),
-                    )
-                    .is_some()
-            {
-                rep.entries_excluded += 1;
-                continue;
-            }
-
             let kind_tag = if raw.kind.trim().is_empty() {
                 "note"
             } else {
@@ -214,31 +200,41 @@ pub fn import_legacy_notes_jsonl(
                 format!("{}: ", raw.title.trim())
             };
             let raw_joined = format!("[legacy-note][{kind_tag}] {title_part}{body_raw}");
-            let (redacted_cow, red_stats) = redactor.redact(&raw_joined);
-            let mut full_text = redacted_cow.into_owned();
-            let mut extra_redacted = 0_usize;
+            let mut full_raw = raw_joined.clone();
             if !raw.tags.is_empty() {
-                let tags_joined = raw.tags.join(", ");
-                let (tags_clean, tags_stats) = redactor.redact(&tags_joined);
-                extra_redacted += tags_stats.rules_applied;
-                full_text.push_str(&format!("\ntags: {tags_clean}"));
+                full_raw.push_str(&format!("\ntags: {}", raw.tags.join(", ")));
             }
-            if !raw.src_ts.is_empty() || !raw.ts.is_empty() {
+            if !raw.ts.is_empty() || !raw.src_ts.is_empty() {
                 let ts_label = if !raw.ts.is_empty() {
                     raw.ts.as_str()
                 } else {
                     raw.src_ts.as_str()
                 };
-                full_text.push_str(&format!("\nlegacy_ts: {ts_label}"));
+                full_raw.push_str(&format!("\nlegacy_ts: {ts_label}"));
             }
-            if red_stats.rules_applied + extra_redacted > 0 {
+
+            if exclusion
+                .contains_excluded_path_reference_with_base(&full_raw, base_dir.as_deref())
+                .is_some()
+            {
+                rep.entries_excluded += 1;
+                continue;
+            }
+
+            let (redacted_cow, red_stats) = redactor.redact(&full_raw);
+            let full_text = redacted_cow.into_owned();
+            if red_stats.rules_applied > 0 {
                 rep.entries_redacted += 1;
             }
 
             let summary = truncate_chars(&redactor.redact(&raw_joined).0, 220);
             let item_hex = short_hex(&format!(
-                "{}|{}|{}|{}",
-                raw.ts, raw.project, raw.title, body_raw
+                "{}|{}|{}|{}|{}",
+                repo_id.as_str(),
+                raw.ts,
+                raw.project,
+                raw.title,
+                body_raw
             ));
             let dec_id = format!("legacy-note-{item_hex}");
             let sid = format!("legacy-note-session-{}", short_hex(repo_id.as_str()));
@@ -377,8 +373,25 @@ pub fn import_legacy_repo_memory_jsonl(
                     rep.entries_excluded += 1;
                     continue;
                 }
+                let provenance = if kind_norm == "rejected" {
+                    "[legacy-repo-memory][rejected-approach]"
+                } else {
+                    "[legacy-repo-memory]"
+                };
+                let raw_joined = format!("{provenance}[{kind_norm}] {text_trim}");
+                let mut full_raw = raw_joined.clone();
+                if !raw.files.is_empty() {
+                    full_raw.push_str(&format!("\nfiles: {}", raw.files.join(", ")));
+                }
+                if !raw.commit.is_empty() {
+                    full_raw.push_str(&format!("\ncommit: {}", raw.commit));
+                }
+                if !raw.date.is_empty() {
+                    full_raw.push_str(&format!("\ndate: {}", raw.date));
+                }
+
                 if exclusion
-                    .contains_excluded_path_reference_with_base(text_trim, Some(root))
+                    .contains_excluded_path_reference_with_base(&full_raw, Some(root))
                     .is_some()
                     || raw.files.iter().any(|f| {
                         exclusion
@@ -390,37 +403,19 @@ pub fn import_legacy_repo_memory_jsonl(
                     continue;
                 }
 
-                let provenance = if kind_norm == "rejected" {
-                    "[legacy-repo-memory][rejected-approach]"
-                } else {
-                    "[legacy-repo-memory]"
-                };
-                let raw_joined = format!("{provenance}[{kind_norm}] {text_trim}");
-                let (redacted_cow, red_stats) = redactor.redact(&raw_joined);
-                let mut full_text = redacted_cow.into_owned();
-                let mut extra_redacted = 0_usize;
-                if !raw.files.is_empty() {
-                    let files_joined = raw.files.join(", ");
-                    let (files_clean, files_stats) = redactor.redact(&files_joined);
-                    extra_redacted += files_stats.rules_applied;
-                    full_text.push_str(&format!("\nfiles: {files_clean}"));
-                }
-                if !raw.commit.is_empty() {
-                    full_text.push_str(&format!("\ncommit: {}", raw.commit));
-                }
-                if !raw.date.is_empty() {
-                    full_text.push_str(&format!("\ndate: {}", raw.date));
-                }
-                if red_stats.rules_applied + extra_redacted > 0 {
+                let (redacted_cow, red_stats) = redactor.redact(&full_raw);
+                let full_text = redacted_cow.into_owned();
+                if red_stats.rules_applied > 0 {
                     rep.entries_redacted += 1;
                 }
 
                 let summary = truncate_chars(&redactor.redact(&raw_joined).0, 220);
-                let item_hex = if raw.id.trim().is_empty() {
-                    short_hex(&raw_joined)
+                let key_part = if raw.id.trim().is_empty() {
+                    raw_joined.as_str()
                 } else {
-                    short_hex(raw.id.trim())
+                    raw.id.trim()
                 };
+                let item_hex = short_hex(&format!("{}|{}", scope.repo_id.as_str(), key_part));
                 let dec_id = format!("legacy-repo-{item_hex}");
                 let sid = format!("legacy-repo-session-{}", short_hex(scope.repo_id.as_str()));
                 let mid = format!("repo-{item_hex}");
