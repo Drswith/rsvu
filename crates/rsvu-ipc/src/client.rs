@@ -346,6 +346,7 @@ fn response_kind_tag(resp: &IpcResponse) -> &'static str {
         IpcResponse::DrainAck => "drain_ack",
         IpcResponse::McpProxyResult { .. } => "mcp_proxy_result",
         IpcResponse::McpSessionAttached { .. } => "mcp_session_attached",
+        IpcResponse::ServerPolicyInfo { .. } => "server_policy_info",
         IpcResponse::Error(_) => "error",
     }
 }
