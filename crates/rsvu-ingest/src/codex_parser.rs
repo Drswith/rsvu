@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use rsvu_core::RsvuError;
 
+pub(crate) use crate::codex_tool_parse::{extract_action_details, extract_exit_code};
+use crate::codex_tool_parse::{parse_tool_call_event, parse_tool_output_event};
+
 /// Decoded semantic record produced by parsing one complete Codex JSONL line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParsedCodexEvent {
@@ -195,65 +198,30 @@ pub(crate) fn parse_codex_line(
                         inline_action: None,
                     })
                 }
-                Some("function_call") => {
-                    let call_id = pl
-                        .get("call_id")
-                        .or_else(|| pl.get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map_or_else(|| format!("call-off-{line_offset}"), str::to_owned);
-                    let name = pl
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_owned();
-                    let arguments = pl
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    Ok(ParsedCodexEvent::FunctionCall {
-                        session_id: resolved_session_id,
-                        cwd: resolved_cwd,
-                        call_id,
-                        name,
-                        arguments,
-                        timestamp: top_ts,
-                    })
-                }
-                Some("function_call_output") => {
-                    let raw_call_id = pl
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty());
-                    let id = pl
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map_or_else(
-                            || match raw_call_id {
-                                Some(cid) => format!("out-{cid}-off-{line_offset}"),
-                                None => format!("out-off-{line_offset}"),
-                            },
-                            str::to_owned,
-                        );
-                    let call_id = raw_call_id
-                        .map_or_else(|| format!("call-off-{line_offset}"), str::to_owned);
-                    let output = pl
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let exit_code = extract_exit_code(&output);
-                    Ok(ParsedCodexEvent::FunctionCallOutput {
-                        session_id: resolved_session_id,
-                        cwd: resolved_cwd,
-                        id,
-                        call_id,
-                        output,
-                        exit_code,
-                        timestamp: top_ts,
-                    })
+                Some("function_call") => Ok(parse_tool_call_event(
+                    pl,
+                    resolved_session_id,
+                    resolved_cwd,
+                    line_offset,
+                    top_ts,
+                    false,
+                )),
+                Some("custom_tool_call") => Ok(parse_tool_call_event(
+                    pl,
+                    resolved_session_id,
+                    resolved_cwd,
+                    line_offset,
+                    top_ts,
+                    true,
+                )),
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    Ok(parse_tool_output_event(
+                        pl,
+                        resolved_session_id,
+                        resolved_cwd,
+                        line_offset,
+                        top_ts,
+                    ))
                 }
                 _ => Ok(ParsedCodexEvent::Ignored),
             }
@@ -310,29 +278,6 @@ pub(crate) fn parse_codex_line(
             })
         }
     }
-}
-
-pub(crate) fn extract_action_details(
-    tool_name: &str,
-    raw_arguments: &str,
-) -> (String, Option<String>, Option<String>) {
-    let parsed = serde_json::from_str::<Value>(raw_arguments).ok();
-    let obj = parsed.as_ref().and_then(Value::as_object);
-    let command = obj
-        .and_then(|m| m.get("cmd").or_else(|| m.get("command")))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let rel_path = obj
-        .and_then(|m| m.get("path").or_else(|| m.get("file_path")))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-
-    let kind = if tool_name.contains("edit") || tool_name.contains("patch") || rel_path.is_some() {
-        "edit".to_owned()
-    } else {
-        "command".to_owned()
-    };
-    (kind, rel_path, command)
 }
 
 pub(crate) fn remap_cwd_path(raw_cwd: &str, remap: Option<&(PathBuf, PathBuf)>) -> PathBuf {
@@ -403,17 +348,6 @@ fn extract_content_text(val: &Value) -> String {
         }
         _ => String::new(),
     }
-}
-
-pub(crate) fn extract_exit_code(output: &str) -> Option<i32> {
-    let prefix = "Process exited with code ";
-    let line = output.lines().next()?;
-    let rest = line.strip_prefix(prefix)?;
-    let num_str: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    num_str.parse::<i32>().ok()
 }
 
 pub(crate) fn parse_timestamp_value(v: &Value) -> Option<i64> {

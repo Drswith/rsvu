@@ -8,6 +8,7 @@ pub(crate) mod codex_parser;
 pub(crate) mod codex_scope;
 pub(crate) mod codex_stage;
 pub(crate) mod codex_state;
+pub(crate) mod codex_tool_parse;
 pub mod cursor_adapter;
 pub mod cursor_parser;
 pub mod exclusion;
