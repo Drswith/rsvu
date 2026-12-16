@@ -152,7 +152,19 @@ pub(crate) fn apply_opencode_batch_on_conn(
         record_touched(&mut touched_sessions, r, w, s, seq, existing_mutated);
     }
 
+    let mut scope_exists = conn
+        .prepare_cached(
+            "SELECT 1 FROM opencode_session_scopes
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 LIMIT 1",
+        )
+        .map_err(map_tx_err)?;
     for sid in staged_sids {
+        if scope_exists
+            .exists(params![OPENCODE_HOST, source_id.as_str(), &sid])
+            .map_err(map_tx_err)?
+        {
+            continue;
+        }
         let fp = compute_session_fp_on_conn(conn, source_id, &sid, opts, exclusion)?;
         conn.execute(
             "INSERT OR IGNORE INTO opencode_session_scopes (host, source_id, session_id, scope_fingerprint)
@@ -326,34 +338,59 @@ fn collect_batch_turn_windows(
     span_turns: u32,
 ) -> Result<Vec<(String, u32, u32)>, RsvuError> {
     let mut windows = Vec::new();
-    let mut lookup = conn
+    let mut lookup_scoped = conn
         .prepare_cached(
-            "SELECT session_id, turn_seq FROM messages
-             WHERE host = ?1 AND source_id = ?2 AND message_id = ?3 LIMIT 1",
+            "SELECT turn_seq FROM messages
+             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND message_id = ?4 LIMIT 1",
         )
         .map_err(map_tx_err)?;
+    let mut lookup_fallback = conn
+        .prepare_cached(
+            "SELECT session_id, turn_seq FROM messages
+             WHERE host = ?1 AND source_id = ?2 AND message_id = ?3",
+        )
+        .map_err(map_tx_err)?;
+    let mut push_win = |sid: String, seq_raw: i64| {
+        let seq = u32::try_from(seq_raw.max(0)).unwrap_or(0);
+        windows.push((
+            sid,
+            seq.saturating_sub(span_turns),
+            seq.saturating_add(span_turns),
+        ));
+    };
     for ch in changes {
-        let part_id = match ch {
+        let (part_id, sid_opt) = match ch {
             ExternalRowChange::Upsert(row) | ExternalRowChange::Update(row) => match row.pk {
-                SqlKeyValue::Text(ref id) => id,
+                SqlKeyValue::Text(ref id) => (
+                    id.as_str(),
+                    row.fields
+                        .get(1)
+                        .and_then(|v| v.as_deref())
+                        .filter(|s| !s.trim().is_empty()),
+                ),
                 _ => continue,
             },
-            ExternalRowChange::Delete(SqlKeyValue::Text(id)) => id,
+            ExternalRowChange::Delete(SqlKeyValue::Text(id)) => (id.as_str(), None),
             ExternalRowChange::Delete(_) => continue,
         };
-        let found: Option<(String, i64)> = lookup
-            .query_row(params![OPENCODE_HOST, source_id.as_str(), part_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .map_err(map_tx_err)?;
-        if let Some((sid, seq_raw)) = found {
-            let seq = u32::try_from(seq_raw.max(0)).unwrap_or(0);
-            windows.push((
-                sid,
-                seq.saturating_sub(span_turns),
-                seq.saturating_add(span_turns),
-            ));
+        if let Some(sid) = sid_opt {
+            if let Some(seq_raw) = lookup_scoped
+                .query_row(
+                    params![OPENCODE_HOST, source_id.as_str(), sid, part_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_tx_err)?
+            {
+                push_win(sid.to_owned(), seq_raw);
+            }
+        } else {
+            let mut rows = lookup_fallback
+                .query(params![OPENCODE_HOST, source_id.as_str(), part_id])
+                .map_err(map_tx_err)?;
+            while let Some(r) = rows.next().map_err(map_tx_err)? {
+                push_win(r.get(0).map_err(map_tx_err)?, r.get(1).map_err(map_tx_err)?);
+            }
         }
     }
     Ok(windows)
@@ -426,39 +463,32 @@ fn resolve_fallback_turn_seq(
     message_id: &MessageId,
     cache: &mut BTreeMap<String, u32>,
 ) -> Result<u32, RsvuError> {
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT turn_seq FROM messages
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND message_id = ?4",
-            params![
-                OPENCODE_HOST,
-                source_id.as_str(),
-                session_id.as_str(),
-                message_id.as_str()
-            ],
-            |r| r.get(0),
-        )
+    let (h, s, sid, mid) = (
+        OPENCODE_HOST,
+        source_id.as_str(),
+        session_id.as_str(),
+        message_id.as_str(),
+    );
+    if let Some(raw) = conn
+        .prepare_cached("SELECT turn_seq FROM messages WHERE host = ?1 AND source_id = ?2 AND session_id = ?3 AND message_id = ?4")
+        .map_err(map_tx_err)?
+        .query_row(params![h, s, sid, mid], |r| r.get::<_, i64>(0))
         .optional()
-        .map_err(map_tx_err)?;
-    if let Some(raw) = existing {
+        .map_err(map_tx_err)?
+    {
         return Ok(u32::try_from(raw.max(0)).unwrap_or(0));
     }
-    let next = match cache.get(session_id.as_str()).copied() {
+    let next = match cache.get(sid).copied() {
         Some(v) => v,
-        None => {
-            let max_raw: Option<i64> = conn
-                .query_row(
-                    "SELECT MAX(turn_seq) FROM messages
-                     WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
-                    params![OPENCODE_HOST, source_id.as_str(), session_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(map_tx_err)?
-                .flatten();
-            max_raw.map_or(0, |m| u32::try_from(m.max(-1) + 1).unwrap_or(0))
-        }
+        None => conn
+            .prepare_cached("SELECT MAX(turn_seq) FROM messages WHERE host = ?1 AND source_id = ?2 AND session_id = ?3")
+            .map_err(map_tx_err)?
+            .query_row(params![h, s, sid], |r| r.get::<_, Option<i64>>(0))
+            .optional()
+            .map_err(map_tx_err)?
+            .flatten()
+            .map_or(0, |m| u32::try_from(m.max(-1) + 1).unwrap_or(0)),
     };
-    cache.insert(session_id.as_str().to_owned(), next.saturating_add(1));
+    cache.insert(sid.to_owned(), next.saturating_add(1));
     Ok(next)
 }
