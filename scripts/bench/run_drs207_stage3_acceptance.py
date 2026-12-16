@@ -79,7 +79,8 @@ def verify_all_frozen(repo_root: Path) -> dict[str, str]:
         if res.returncode != 0:
             raise RuntimeError(f"Frozen verifier failed ({rel}):\n{res.stdout}\n{res.stderr}")
         m = re.search(r"tree_root_sha256=([0-9a-f]{64})", res.stdout)
-        results[rel] = m.group(1) if m else res.stdout.strip().splitlines()[-1]
+        raw_line = m.group(1) if m else res.stdout.strip().splitlines()[-1]
+        results[rel] = raw_line.replace(str(repo_root), "<repo>")
     return results
 
 
@@ -1075,7 +1076,7 @@ def main() -> int:
     rsvu_bin = repo_root / "target/release/rsvu"
     if not rsvu_bin.exists():
         raise RuntimeError(f"Release binary missing at {rsvu_bin}; run `cargo build --release --locked` first.")
-    deja_bin = shutil.which("deja") or "/Users/alice/.local/bin/deja"
+    deja_bin = shutil.which("deja") or os.path.expanduser("~/.local/bin/deja")
     if not Path(deja_bin).exists():
         raise RuntimeError(f"Legacy baseline `deja` missing at {deja_bin}")
 

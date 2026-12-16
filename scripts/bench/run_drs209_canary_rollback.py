@@ -391,7 +391,7 @@ def main() -> int:
         shutil.copytree(codex_sandbox, dual_probe_dir)
         hooks_dual = json.loads((dual_probe_dir / "hooks.json").read_text())
         hooks_dual.setdefault("hooks", {}).setdefault("UserPromptSubmit", []).append(
-            {"hooks": [{"type": "command", "command": "/Users/alice/.config/deja/bin/deja-hook dup"}]}
+            {"hooks": [{"type": "command", "command": "/Users/example/.config/deja/bin/deja-hook dup"}]}
         )
         (dual_probe_dir / "hooks.json").write_text(json.dumps(hooks_dual, indent=2) + "\n")
         dual_res = subprocess.run(

@@ -229,7 +229,7 @@ fn four_client_concurrent_isolation_provenance_forgetting_and_cursor_rollback()
     }
     fs::create_dir_all(oc_dir.join("plugins"))?;
     let cur_orig_mcp =
-        json!({"mcpServers":{"deja":{"command":"/Users/alice/.local/bin/deja","args":["mcp"]}}})
+        json!({"mcpServers":{"deja":{"command":"/Users/example/.local/bin/deja","args":["mcp"]}}})
             .to_string();
     fs::write(cur_dir.join("mcp.json"), &cur_orig_mcp)?;
     fs::write(oc_dir.join("plugins/deja.js"), "// legacy\n")?;

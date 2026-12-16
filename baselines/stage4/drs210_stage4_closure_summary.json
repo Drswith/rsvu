@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-16T04:23:36.248434+00:00",
+  "generated_at": "2026-12-16T09:49:39.331781+00:00",
   "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
   "redlines": {
     "redline_1_confirmed_recall": {
@@ -66,40 +66,40 @@
     "opencode_plugin_removed_and_mcp_active": true
   },
   "resource_telemetry": {
-    "daemon_phys_footprint_mib": 5.173,
+    "daemon_phys_footprint_mib": 5.035,
     "concurrent_mcp_forwarder_footprints_mib": {
-      "codex": 1.74,
-      "cursor": 1.755,
-      "opencode": 1.755,
-      "claude-code": 1.755
+      "codex": 1.77,
+      "cursor": 1.785,
+      "opencode": 1.801,
+      "claude-code": 1.816
     },
-    "single_mcp_forwarder_max_mib": 1.755,
-    "combined_daemon_plus_4_forwarders_mib": 12.178,
+    "single_mcp_forwarder_max_mib": 1.816,
+    "combined_daemon_plus_4_forwarders_mib": 12.207,
     "warm_query_db_wal_disk_delta_bytes": 0,
     "hooks_n20": {
       "codex": {
         "runs": 20,
         "hits": 20,
         "wall_ms_p50": 10.0,
-        "wall_ms_p95": 12.931,
+        "wall_ms_p95": 20.0,
         "cpu_ms_total_p50": 0.0,
-        "peak_mib_max": 1.891
+        "peak_mib_max": 1.922
       },
       "cursor": {
         "runs": 20,
         "hits": 20,
         "wall_ms_p50": 10.0,
-        "wall_ms_p95": 13.118,
+        "wall_ms_p95": 10.0,
         "cpu_ms_total_p50": 0.0,
-        "peak_mib_max": 1.907
+        "peak_mib_max": 1.938
       },
       "claude-code": {
         "runs": 20,
         "hits": 20,
         "wall_ms_p50": 10.0,
-        "wall_ms_p95": 13.302,
+        "wall_ms_p95": 10.0,
         "cpu_ms_total_p50": 0.0,
-        "peak_mib_max": 1.891
+        "peak_mib_max": 1.938
       }
     }
   },
