@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "host": "claude-code",
+  "layout": "projects/<encoded-cwd>/<sessionId>.jsonl",
+  "record_types": {
+    "user": {
+      "required_keys": [
+        "type",
+        "uuid",
+        "sessionId",
+        "cwd",
+        "timestamp",
+        "message"
+      ],
+      "optional_keys": [
+        "isMeta",
+        "toolUseResult"
+      ],
+      "message_keys": [
+        "role",
+        "content"
+      ]
+    },
+    "assistant": {
+      "required_keys": [
+        "type",
+        "uuid",
+        "sessionId",
+        "cwd",
+        "timestamp",
+        "message"
+      ],
+      "content_block_types": [
+        "text",
+        "thinking",
+        "tool_use"
+      ]
+    },
+    "progress": {
+      "required_keys": [
+        "type",
+        "uuid",
+        "sessionId",
+        "timestamp"
+      ]
+    },
+    "system": {
+      "required_keys": [
+        "type",
+        "uuid",
+        "sessionId",
+        "cwd",
+        "timestamp",
+        "message"
+      ]
+    },
+    "summary": {
+      "required_keys": [
+        "type",
+        "summary"
+      ]
+    },
+    "file-history-snapshot": {
+      "required_keys": [
+        "type",
+        "messageId",
+        "snapshot"
+      ]
+    }
+  }
+}

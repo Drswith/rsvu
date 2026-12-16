@@ -69,6 +69,36 @@
 
 * **PR #20 复合索引写入与空间开销对照**：在 120 会话（`~196.6 MiB` DB）A/B 实测（`N=20`）中，新增的 5 条复合索引使总索引占用由 `3.83 MiB` 增至 `4.54 MiB`（`+0.66 MiB`，占全量 `1,029.91 MiB` `synth_v2` 语料库 `459.82 MiB` DB 的 `5.31 MiB / 1.16%`）；`S4a` P50 耗时从 `127.32 ms` 变为 `125.74 ms`，`S4b` 从 `408.05 ms` 变为 `393.79 ms`（事务内读取加速抵消了索引维护开销）。
 
+### 3. 公开可复现多宿主（Claude Code / Cursor / OpenCode）统计校准对比
+
+> **口径、校准依据与一键复现**：由 [`run_multihost_scale_bench.py`](scripts/bench/run_multihost_scale_bench.py) 经 [`synth_hosts/`](scripts/bench/synth_hosts/) 严格依据三宿主脱敏只读比例配置与去计数骨架（`claude_calibration_profile.json`、`cursor_calibration_profile.json`、`opencode_calibration_profile.json`）在 `/tmp` 生成：Claude Code `256.05 MiB`（`118` 会话 / `32` 仓，`43,149` 消息 / `11,309` 动作）、Cursor `128.08 MiB`（`124` Composers / `26` 仓，`240,959` 消息 / `152,141` 动作，`WAL` 模式）、OpenCode `64.00 MiB`（`266` 会话 / `16` 仓，`53,804` 消息 / `32,790` 动作，`WAL` 模式），`seed=20260417`、`N=20`。全部 3 宿主通过 G1 Schema 校验（`g1_pass=True`），IPC 场景严格按 `CLI + 共享 Daemon` 同口径计入，完整数据归档于 [`multihost_realistic_report.md`](baselines/multihost_scale/multihost_realistic_report.md) 与 [`multihost_realistic_summary.json`](baselines/multihost_scale/multihost_realistic_summary.json)。
+>
+> **诚实边界说明 (V1 Scope Boundaries)**：
+> * **Claude Code 批导入（`DRS-214`）**：V1 暂未提供目录级 `ingest-claude-dir`，`S0` 冷建库按单文件循环调用 118 次 `rsvu ingest-claude` 实测汇总；`S4_incremental` 为单文件增量，仅调用 1 次。
+> * **OpenCode v2 Schema（`DRS-212`）**：`rsvu` V1 `ingest-opencode` 适配 OpenCode v1 表结构（`project`/`session`/`message`/`part`），OpenCode v2（`session_v2`/`session_message`/`session_part`）已在 `DRS-212` 跟踪；本评测从本地实库提取统计分布并在 v1 共享 Schema 上执行双工具同库对比（实测中同步定位并已于 `DRS-224` / PR #25 修复 OpenCode 批入库未带 `session_id` 的 `O(N^2)` 全表扫描缺陷）。
+>
+> ```bash
+> python3 scripts/bench/run_multihost_scale_bench.py
+> ```
+
+| 宿主与规模 | 场景 | `rsvu` P50 / P95 | `rsvu` 同口径峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 | 备注（含优势与劣势场景） |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Claude Code** (`256.05 MiB` / `118` sess) | `S0_cold_build` (`N=1`) | 136.99 s | **23.73 MiB**（DB `390.51 MiB`） | **19.63 s** | 1,015.56 MiB（索引 `339.75 MiB`） | `rsvu` 峰值低 **42.8×**；118 次 CLI 调用慢于旧版 |
+| **Claude Code** (`256.05 MiB`) | `S1_search` (`N=20`, IPC) | 65.95 / 71.76 ms | **15.89 MiB**（CLI `2.03` + Daemon `13.88`） | **38.10 / 42.61 ms** | 23.27 MiB | 旧版检索 P50 快 `1.7×`；`rsvu` 内存低 `1.5×` |
+| **Claude Code** (`256.05 MiB`) | `S2_hook_cold` (`N=20`) | **11.81 / 12.70 ms** | **2.95 MiB** | 912.00 / 942.17 ms | 1,030.61 MiB | **`rsvu` P50 快 77.2×，内存低 348.9×** |
+| **Claude Code** (`256.05 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **10.90 / 11.67 ms** | **15.86 MiB** | 460.57 / 467.14 ms | 151.30 MiB | **`rsvu` P50 快 42.3×，内存低 9.5×** |
+| **Claude Code** (`256.05 MiB`) | `S4_incremental` (`N=20`) | **13.12 / 13.31 s** | **23.83 MiB** | 24.59 / 24.71 s | 1,795.13 MiB | **`rsvu` 快 1.9×，内存低 75.3×** |
+| **Cursor** (`128.08 MiB` / `124` sess) | `S0_cold_build` (`N=1`) | 75.06 s | **54.44 MiB**（DB `491.29 MiB`） | **6.04 s** | 306.53 MiB（索引 `59.22 MiB`） | `rsvu` 峰值低 **5.6×**（24.1 万条全量入库） |
+| **Cursor** (`128.08 MiB`) | `S1_search` (`N=20`, IPC) | **87.17 / 97.58 ms** | **12.99 MiB** | 143.18 / 147.34 ms | 29.56 MiB | **`rsvu` P50 快 1.6×，内存低 2.3×** |
+| **Cursor** (`128.08 MiB`) | `S2_hook_cold` (`N=20`) | **12.85 / 13.39 ms** | **3.23 MiB** | 88.46 / 91.50 ms | 60.58 MiB | **`rsvu` P50 快 6.9×，内存低 18.7×** |
+| **Cursor** (`128.08 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **11.69 / 12.82 ms** | **12.94 MiB** | 72.08 / 74.28 ms | 38.89 MiB | **`rsvu` P50 快 6.2×，内存低 3.0×** |
+| **Cursor** (`128.08 MiB`) | `S4_incremental` (`N=20`) | 84.87 / 85.77 s | **57.00 MiB** | **4.42 / 4.62 s** | 508.19 MiB | `rsvu` 内存低 **8.9×**，全表 KV 指纹对比慢于旧版 |
+| **OpenCode** (`64.00 MiB` / `266` sess) | `S0_cold_build` (`N=1`) | 50.39 s | **31.11 MiB**（DB `245.66 MiB`） | **7.15 s** | 285.53 MiB（索引 `85.48 MiB`） | `rsvu` 峰值低 **9.2×**（含 `DRS-224` 索引查表优化） |
+| **OpenCode** (`64.00 MiB`) | `S1_search` (`N=20`, IPC) | **54.91 / 67.20 ms** | **12.97 MiB** | 105.37 / 108.56 ms | 30.81 MiB | **`rsvu` P50 快 1.9×，内存低 2.4×** |
+| **OpenCode** (`64.00 MiB`) | `S2_hook_cold` (`N=20`) | **13.52 / 14.88 ms** | **3.17 MiB** | 230.04 / 263.38 ms | 103.89 MiB | **`rsvu` P50 快 17.0×，内存低 32.8×** |
+| **OpenCode** (`64.00 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **11.58 / 13.19 ms** | **12.95 MiB** | 60.17 / 64.46 ms | 20.42 MiB | **`rsvu` P50 快 5.2×，内存低 1.6×** |
+| **OpenCode** (`64.00 MiB`) | `S4_incremental` (`N=20`) | 51.96 / 53.11 s | **31.22 MiB** | **12.13 / 12.29 s** | 1,044.17 MiB | `rsvu` 内存低 **33.4×**，全表 `part` 指纹对账慢于旧版 |
+
 ---
 
 ## 架构概览
@@ -196,6 +226,7 @@ rsvu cutover check-single-hook --client codex --client-dir ~/.codex --expect-mod
    * 在全量开启 `custom_tool_call*`（含 `list` 与 64 KiB 截断存储）后的 `synth_v2` 下，`S1_search` 目标仓低频词 P50 为 `78.61 ms`（慢于 `deja` 的 `41.35 ms`，但合并内存 `21.13 MiB` 仍略低于 `23.69 MiB`）。
    * [`SCOPED_FTS_SEARCH_SQL`](crates/rsvu-experience/src/search.rs#L86-L107) 对 `fts_messages` 全局倒排表执行 `ORDER BY bm25(fts_messages) ASC LIMIT 64`，在 `44k` 消息口径下 `S1_highfreq` P50 为 `57.36 ms`（`0` 超时），但在 `20 万+` 极端命中密度下仍存在触发 3 秒 `ipc_timeout` 降级的风险（Linear `DRS-219` 跟踪优化中）。
 4. **单条工具输出落库上限与合成基准（`v2`）方法边界**：[`codex_stage.rs`](crates/rsvu-ingest/src/codex_stage.rs) 在对完整工具输出先执行路径排除扫描后，会按 64 KiB 首尾保留上限截断落库（`evidence_offset` 仍精确指向 JSONL 原文偏移）。`v2` 生成器通过只读比例配置 [`calibration_profile.json`](scripts/bench/synth/calibration_profile.json) 与结构骨架 [`schema_skeleton.json`](scripts/bench/synth/schema_skeleton.json) 对齐长尾分布、消息字节分布及工具容器比例，并通过确定性规则自动筛选查询词；其中 `deja` 产出的 `experience.gob` 为 `13.98 MiB`（在长期多仓库日常积累产生数百 MiB `experience.gob` 的真实重度环境中，旧版并发驻留与重解析开销会更高）。高保真重尾语料也在实测中提前暴露了 `rsvu search` 曾因未截断大正文而在 IPC 超过 512 KiB 失败的缺陷，已于 `DRS-221`（PR #22）修复。
+5. **外部 SQLite 宿主增量对账开销与多宿主导入边界**：针对 Cursor `state.vscdb` 与 OpenCode `opencode.db`，V1 `sync_external_sqlite_source` 在每次增量同步时需分页核对外部主键指纹，因此在 `128 MiB` Cursor / `64 MiB` OpenCode 的 `S4_incremental` 上分别耗时 `84.87 s` / `51.96 s`（峰值内存仍控制在 `57.00 MiB` / `31.22 MiB`，低 `8.9×` / `33.4×`），但慢于 `deja` 基于 `rowid > max_r` 的轻量增量（后续可转为增量游标+变更哈希按需核对）；此外 `ingest-claude` 目前为单文件入口（`DRS-214` 跟踪 `ingest-claude-dir`），`ingest-opencode` 当前主要适配 v1 Schema（`DRS-212` 跟踪 OpenCode v2 `session_v2` 兼容）。
 
 ---
 

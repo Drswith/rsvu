@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "host": "opencode",
+  "target_wire_schema": "v1",
+  "tables": {
+    "project": [
+      "id",
+      "worktree",
+      "time_created"
+    ],
+    "session": [
+      "id",
+      "project_id",
+      "parent_id",
+      "slug",
+      "directory",
+      "title",
+      "version",
+      "time_created",
+      "time_updated"
+    ],
+    "message": [
+      "id",
+      "session_id",
+      "time_created",
+      "time_updated",
+      "data"
+    ],
+    "part": [
+      "id",
+      "message_id",
+      "session_id",
+      "time_created",
+      "time_updated",
+      "data"
+    ]
+  },
+  "part_types": {
+    "text": {
+      "first_key": "type",
+      "required_keys": [
+        "type",
+        "text"
+      ]
+    },
+    "tool": {
+      "first_key": "type",
+      "required_keys": [
+        "type",
+        "callID",
+        "tool",
+        "state"
+      ]
+    },
+    "patch": {
+      "first_key": "type",
+      "required_keys": [
+        "type",
+        "files"
+      ]
+    }
+  }
+}
