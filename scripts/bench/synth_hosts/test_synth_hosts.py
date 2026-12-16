@@ -20,6 +20,7 @@ if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
 from synth.profile import BANNED_PROFILE_KEYS  # noqa: E402
+from synth_hosts.build_host_profiles import profile_opencode  # noqa: E402
 from synth_hosts.claude import generate_claude_corpus  # noqa: E402
 from synth_hosts.cursor import generate_cursor_corpus  # noqa: E402
 from synth_hosts.fidelity_eval import eval_claude_fidelity, eval_cursor_fidelity, eval_opencode_fidelity  # noqa: E402
@@ -239,6 +240,23 @@ class SynthHostsTests(unittest.TestCase):
             oc_chk = eval_opencode_fidelity(root / "oc")
             self.assertFalse(oc_chk["g1_pass"])
             self.assertIn("missing table part", oc_chk["violations"])
+
+    def test_profile_opencode_v1_extracts_real_distributions_and_rejects_empty_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            oc = generate_opencode_corpus(root / "oc", target_mib=1.0, seed=42)
+            prof, skel = profile_opencode(oc.db_path)
+            pt_shares = prof["message_composition"]["part_type_shares"]
+            self.assertGreater(pt_shares.get("tool", 0.0), 0.1)
+            self.assertGreater(pt_shares.get("text", 0.0), 0.1)
+            self.assertLess(pt_shares.get("text", 1.0), 1.0)
+            self.assertGreater(prof["scale"]["messages_per_session_quantiles"]["max"], 1)
+            self.assertEqual(skel["host"], "opencode")
+
+            bad_db = root / "empty.db"
+            sqlite3.connect(str(bad_db)).close()
+            with self.assertRaises(ValueError):
+                profile_opencode(bad_db)
 
 
 if __name__ == "__main__":

@@ -506,15 +506,92 @@ def profile_opencode(oc_db: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             msgs_per_sess = [max(1, v) for v in sess_msgs.values()]
             parts_per_msg = [max(1, v) for v in msg_parts.values()]
             session_sizes = [v for v in sess_bytes.values() if v > 0]
-        else:
-            # v1 fallback
-            for _, sid, data_str in conn.execute("SELECT id, session_id, data FROM part"):
+        elif "message" in tables and "part" in tables:
+            msg_rows = conn.execute("SELECT id, session_id, data FROM message").fetchall()
+            msg_role_map: dict[str, str] = {}
+            sess_msgs: dict[str, int] = Counter()
+            sess_bytes: dict[str, int] = Counter()
+            for mid, sid, data_str in msg_rows:
+                raw = data_str if isinstance(data_str, str) else ""
+                db_len = len(raw.encode("utf-8"))
+                sess_msgs[sid] += 1
+                sess_bytes[sid] += db_len
+                total_payload_bytes += db_len
+                mtype = ""
+                if raw:
+                    try:
+                        md = json.loads(raw)
+                        if isinstance(md, dict):
+                            mtype = str(md.get("role") or md.get("type") or "")
+                    except Exception:
+                        md = None
+                role = "user" if mtype == "user" else ("system" if mtype == "system" else "assistant")
+                msg_role_map[mid] = role
+                role_counts[role] += 1
+                if role == "user" and raw:
+                    user_total += 1
+                    try:
+                        md_obj = json.loads(raw)
+                        txt = md_obj.get("text") if isinstance(md_obj, dict) else ""
+                    except Exception:
+                        txt = ""
+                    if isinstance(txt, str) and txt:
+                        if len(text_bytes_by_role["user"]) < 10000:
+                            text_bytes_by_role["user"].append(len(txt.encode("utf-8")))
+                        if DECISION_RE.search(txt[:2000]):
+                            user_with_signal += 1
+
+            msg_parts: dict[str, int] = Counter()
+            for mid, sid, data_str in conn.execute("SELECT message_id, session_id, data FROM part"):
                 parts_total += 1
-                total_payload_bytes += len((data_str or "").encode("utf-8"))
-                part_type_counts["text"] += 1
-            msgs_per_sess = [4]
-            parts_per_msg = [2]
-            session_sizes = [max(1024, total_payload_bytes)]
+                msg_parts[mid] += 1
+                raw = data_str if isinstance(data_str, str) else ""
+                pb = len(raw.encode("utf-8"))
+                sess_bytes[sid] += pb
+                total_payload_bytes += pb
+                if not raw:
+                    part_type_counts["other"] += 1
+                    continue
+                try:
+                    pd = json.loads(raw)
+                except Exception:
+                    part_type_counts["other"] += 1
+                    continue
+                if not isinstance(pd, dict):
+                    part_type_counts["other"] += 1
+                    continue
+                ptype = str(pd.get("type") or "other")
+                pt = ptype if ptype in ("text", "tool", "patch", "reasoning") else "other"
+                part_type_counts[pt] += 1
+                if pt == "text":
+                    txt = pd.get("text")
+                    if isinstance(txt, str) and txt:
+                        r = msg_role_map.get(mid, "assistant")
+                        arr = text_bytes_by_role.setdefault(r, [])
+                        if len(arr) < 10000:
+                            arr.append(len(txt.encode("utf-8")))
+                        if r == "user":
+                            user_total += 1
+                            if DECISION_RE.search(txt[:2000]):
+                                user_with_signal += 1
+                elif pt == "tool":
+                    tool_total += 1
+                    tname = str(pd.get("tool") or pd.get("name") or "bash").strip().lower()
+                    tool_counts[tname] += 1
+                    st = pd.get("state") if isinstance(pd.get("state"), dict) else {}
+                    if st.get("status") == "error":
+                        tool_err += 1
+                    out = st.get("output")
+                    if isinstance(out, str) and len(tool_output_bytes) < 5000:
+                        tool_output_bytes.append(len(out.encode("utf-8")))
+                    inp = st.get("input") if isinstance(st.get("input"), dict) else {}
+                    _extract_safe_ext(inp.get("filePath") or inp.get("path"), ext_counts)
+
+            msgs_per_sess = [max(1, v) for v in sess_msgs.values()]
+            parts_per_msg = [max(1, v) for v in msg_parts.values()]
+            session_sizes = [v for v in sess_bytes.values() if v > 0]
+        else:
+            raise ValueError(f"Unsupported OpenCode SQLite schema in {oc_db}: tables={sorted(tables)}")
     finally:
         conn.close()
 

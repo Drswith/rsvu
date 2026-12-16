@@ -37,7 +37,6 @@ from run_synthetic_scale_bench import (  # noqa: E402
     dir_size_bytes,
     percentile,
     query_rsvu_counts,
-    sample_footprint,
     start_daemon,
     stop_daemon,
     summarize_metrics,
@@ -111,7 +110,7 @@ int main(int argc, char **argv) {
     printf("%.3f %.3f %llu %llu %llu\n",
         (double)ri.ri_user_time * scale,
         (double)ri.ri_system_time * scale,
-        (unsigned long long)ri.ri_phys_footprint,
+        (unsigned long long)ri.ri_lifetime_max_phys_footprint,
         (unsigned long long)ri.ri_logical_writes,
         (unsigned long long)ri.ri_diskio_byteswritten);
     return 0;
@@ -203,7 +202,6 @@ def run_timed_rusage_with_daemon(
     cmd: list[str],
     *,
     daemon_pid: int,
-    fp_json: Path,
     probes: tuple[Path, Path],
     probe_out: Path,
     env: dict[str, str],
@@ -211,14 +209,14 @@ def run_timed_rusage_with_daemon(
     stdin_text: str | None = None,
     timeout: float = 900.0,
 ) -> tuple[int, str, str, dict[str, Any]]:
-    """Run an IPC CLI command and combine client + shared daemon CPU, memory, and I/O writes."""
+    """Run an IPC CLI command and combine client + shared daemon CPU, lifetime-peak memory, and I/O writes."""
     _, pid_bin = probes
     d_user_b, d_sys_b, _, d_log_b, d_disk_b = _sample_pid_rusage(pid_bin, daemon_pid)
     rc, out, err, m = run_timed_rusage(
         cmd, probes=probes, probe_out=probe_out, env=env, cwd=cwd, stdin_text=stdin_text, timeout=timeout,
     )
-    d_user_a, d_sys_a, _, d_log_a, d_disk_a = _sample_pid_rusage(pid_bin, daemon_pid)
-    d_fp = sample_footprint([daemon_pid], fp_json).get(daemon_pid, 0.0)
+    d_user_a, d_sys_a, d_peak_fp_a, d_log_a, d_disk_a = _sample_pid_rusage(pid_bin, daemon_pid)
+    d_fp = round(d_peak_fp_a / (1024.0 * 1024.0), 3)
     client_cpu = round(m["user_ms"] + m["sys_ms"], 3)
     daemon_cpu = round(max(0.0, (d_user_a + d_sys_a) - (d_user_b + d_sys_b)), 3)
     daemon_log_w = max(0, d_log_a - d_log_b)
@@ -639,7 +637,6 @@ def benchmark_host(
     rt_dir = host_dir / "rt"
     daemon, sock_path = start_daemon(rsvu_bin, rsvu_db, rt_dir, clean_env)
     audit_tmp = host_dir / "audit.json"
-    fp_tmp = host_dir / "daemon_fp.json"
     r_s1, d_s1, r_s2c, d_s2c, r_s2w, d_s2w = [], [], [], [], [], []
     r_s2c_items: list[int] = []
     r_s2w_items: list[int] = []
@@ -662,7 +659,7 @@ def benchmark_host(
                     "--cwd", str(repo_0.path), "--host", rsvu_host,
                     "--session", f"{host_key}-s1-{i}", "--query", q,
                 ],
-                daemon_pid=daemon.pid, fp_json=fp_tmp, probes=probes, probe_out=probe_out, env=clean_env,
+                daemon_pid=daemon.pid, probes=probes, probe_out=probe_out, env=clean_env,
             )
             rc_d, out_d, err_d, m_d = run_timed_rusage(
                 [deja_bin, "search", "--json", "--project", repo_0.name, q],
@@ -717,7 +714,7 @@ def benchmark_host(
                     "--cwd", str(repo_0.path), "--host", rsvu_host,
                     "--session", f"{host_key}-s2w-{i}", "--prompt", prompt_text, "--audit-json", str(audit_tmp),
                 ],
-                daemon_pid=daemon.pid, fp_json=fp_tmp, probes=probes, probe_out=probe_out, env=clean_env,
+                daemon_pid=daemon.pid, probes=probes, probe_out=probe_out, env=clean_env,
             )
             rc_d, _, err_d, m_dw = run_timed_rusage(
                 [deja_bin, "hook-prompt"],
@@ -949,7 +946,7 @@ def write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
         "",
         f"- **生成时间 (UTC)**: {summary['generated_at_utc']}",
         f"- **平台**: `{summary['platform']}` | **Seed**: `{summary['seed']}` | **日常负载重复次数 N**: `{summary['runs']}` | **冷建库观测次数**: `{cold_runs}`",
-        "- **测量口径**: `--release --locked`；由 macOS 内核 `proc_pid_rusage(RUSAGE_INFO_V4)` 精确采集子毫秒 CPU、峰值物理足迹、`ri_logical_writes`（逻辑写盘，规避 SQLite WAL 复用页截断导致的 0 假象）与 `ri_diskio_byteswritten`（物理磁盘写）。IPC 延迟/内存/CPU/写盘严格按 `CLI + shared daemon` 同口径累加，并采集 `cache_reloads_by_project` / `experience_rows_scanned` 审计计数。",
+        "- **测量口径**: `--release --locked`；由 macOS 内核 `proc_pid_rusage(RUSAGE_INFO_V4)` 精确采集子毫秒 CPU、生命周期峰值物理足迹 `ri_lifetime_max_phys_footprint`（含共享 Daemon 请求期间高水位峰值）、`ri_logical_writes`（逻辑写盘，规避 SQLite WAL 复用页截断导致的 0 假象）与 `ri_diskio_byteswritten`（物理磁盘写）。IPC 延迟/内存/CPU/写盘严格按 `CLI + shared daemon` 同口径累加，并采集 `cache_reloads_by_project` / `experience_rows_scanned` 审计计数。",
         "",
         "> **诚实边界说明 (V1 Scope Boundaries)**:",
         "> 1. **Claude Code 批导入 (`DRS-214`)**：V1 暂未提供 `ingest-claude-dir`，冷建库按每会话文件调用 `rsvu ingest-claude` 实测汇总，因此在多文件冷全量构建耗时上包含多次进程启动开销；增量 Hook 同步（`S4_incremental`）为单文件增量，仅调用 1 次。",
@@ -1029,6 +1026,19 @@ def main() -> None:
     ap.add_argument("--dry-run-smoke", action="store_true")
     args = ap.parse_args()
 
+    if args.runs < 1:
+        ap.error("--runs must be >= 1")
+    if args.runs_cold_build < 1:
+        ap.error("--runs-cold-build must be >= 1")
+
+    valid_hosts = ("claude", "cursor", "opencode")
+    selected_hosts = [h.strip().lower() for h in args.hosts.split(",") if h.strip()]
+    if not selected_hosts:
+        ap.error("--hosts must specify at least one host")
+    invalid_hosts = [h for h in selected_hosts if h not in valid_hosts]
+    if invalid_hosts:
+        ap.error(f"Unsupported --hosts value(s): {', '.join(invalid_hosts)}; supported: {', '.join(valid_hosts)}")
+
     if args.dry_run_smoke:
         scales = {"claude": 12.0, "cursor": 8.0, "opencode": 6.0}
         runs = 2
@@ -1036,14 +1046,13 @@ def main() -> None:
     else:
         scales = {"claude": args.claude_mib, "cursor": args.cursor_mib, "opencode": args.opencode_mib}
         runs = args.runs
-        cold_runs = max(1, int(args.runs_cold_build))
+        cold_runs = args.runs_cold_build
 
     rsvu_bin = REPO_ROOT / "target" / "release" / "rsvu"
     if not rsvu_bin.is_file():
         raise SystemExit(f"Missing release binary {rsvu_bin}; run `RUSTUP_TOOLCHAIN=1.100.1 cargo build --release --locked`")
     deja_bin = shutil.which("deja") or "deja"
 
-    selected_hosts = [h.strip().lower() for h in args.hosts.split(",") if h.strip()]
     results: dict[str, Any] = {}
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="rsvum_") as td:
         root_tmp = Path(td)
