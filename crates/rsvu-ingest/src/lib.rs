@@ -11,9 +11,12 @@ pub(crate) mod codex_state;
 pub mod cursor_adapter;
 pub mod cursor_parser;
 pub mod exclusion;
+pub mod exclusion_match;
 pub mod fts_bench;
 pub mod fts_bench_frozen;
 pub(crate) mod jsonl_stream;
+pub mod legacy_deja;
+pub(crate) mod legacy_sessions_bin;
 pub mod opencode_adapter;
 pub mod opencode_jsonl;
 pub mod opencode_parser;
@@ -41,11 +44,17 @@ pub use cursor_parser::{
     parse_cursor_composer_json, parse_cursor_composer_pk,
 };
 pub use exclusion::{ExclusionDecision, ExclusionPolicy};
+pub use exclusion_match::load_effective_exclusion_policy;
 pub use fts_bench::{
     EvalQueryCase, SliceHitSummary, TokenizerEvalMetrics, evaluate_fts_tokenizers,
     search_frozen_scope_top5,
 };
 pub use fts_bench_frozen::evaluate_frozen_v1_corpus;
+pub use legacy_deja::{
+    LegacyConfigSummary, LegacyInventoryReport, LegacyPrivacyBundle, LegacySessionMetaSummary,
+    collect_legacy_privacy_bundle, inventory_legacy_clone, parse_legacy_config_toml,
+    parse_legacy_policy_json, parse_legacy_sessions_bin, parse_legacy_tombstones,
+};
 pub use opencode_adapter::{
     OpencodeIngestOptions, is_opencode_workdir_excluded, stage_opencode_part,
     stream_opencode_messages_short_tx, stream_opencode_projects_short_tx,

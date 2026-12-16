@@ -1,7 +1,10 @@
 //! Pre-ingestion path and source exclusion policy (`AGENTS.md` §1.4).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+
+use crate::exclusion_match::{matches_glob_anywhere, matches_project_rule};
 
 /// Outcome of evaluating a history source, working directory, or referenced path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,10 @@ pub enum ExclusionDecision {
 pub struct ExclusionPolicy {
     excluded_prefixes: Vec<(String, PathBuf)>,
     excluded_components: Vec<(String, String)>,
+    excluded_globs: Vec<(String, String)>,
+    excluded_harnesses: BTreeSet<String>,
+    excluded_projects: Vec<(String, String)>,
+    forgotten_sessions: BTreeSet<(String, String)>,
 }
 
 impl ExclusionPolicy {
@@ -73,7 +80,75 @@ impl ExclusionPolicy {
             .push((rule_id.into(), component.into()));
     }
 
-    /// Deterministic SHA-256 hex digest over sorted exclusion rules for cursor invalidation.
+    /// Registers a shell glob exclusion rule (e.g. `*/.claude/jobs/*` migrated from `policy.json`).
+    pub fn add_excluded_glob(&mut self, rule_id: impl Into<String>, pattern: impl Into<String>) {
+        self.excluded_globs.push((rule_id.into(), pattern.into()));
+    }
+
+    /// Excludes an entire harness/host source (`exclude_harnesses` in legacy `config.toml`).
+    pub fn add_excluded_harness(&mut self, host: impl AsRef<str>) {
+        let norm = canonical_host_name(host.as_ref());
+        if !norm.is_empty() {
+            self.excluded_harnesses.insert(norm);
+        }
+    }
+
+    /// Registers an excluded project name or path fragment (`exclude_projects` in legacy `config.toml`).
+    pub fn add_excluded_project(&mut self, rule_id: impl Into<String>, pattern: impl Into<String>) {
+        let pat = pattern.into();
+        if !pat.trim().is_empty() {
+            self.excluded_projects.push((rule_id.into(), pat));
+        }
+    }
+
+    /// Registers a persisted forgotten-session tombstone (`host = "*"` suppresses across all hosts).
+    pub fn add_forgotten_session(&mut self, host: impl AsRef<str>, session_id: impl AsRef<str>) {
+        let h = canonical_host_name(host.as_ref());
+        let s = session_id.as_ref().trim().to_owned();
+        if !h.is_empty() && !s.is_empty() {
+            self.forgotten_sessions.insert((h, s));
+        }
+    }
+
+    /// Returns `true` when `host` is explicitly blocked by `exclude_harnesses`.
+    #[must_use]
+    pub fn is_host_excluded(&self, host: &str) -> bool {
+        let h = canonical_host_name(host);
+        self.excluded_harnesses.contains(&h) || self.excluded_harnesses.contains("*")
+    }
+
+    /// Returns `true` when `(host, session_id)` or wildcard `("*", session_id)` has a tombstone.
+    #[must_use]
+    pub fn is_session_forgotten(&self, host: &str, session_id: &str) -> bool {
+        let h = canonical_host_name(host);
+        let s = session_id.trim();
+        self.forgotten_sessions
+            .iter()
+            .any(|(th, ts)| ts == s && (th == "*" || th == &h))
+    }
+
+    /// Returns `true` when `session_id` was forgotten under any host (prevents note/repo resurrection).
+    #[must_use]
+    pub fn is_session_forgotten_any_host(&self, session_id: &str) -> bool {
+        let s = session_id.trim();
+        !s.is_empty() && self.forgotten_sessions.iter().any(|(_, ts)| ts == s)
+    }
+
+    /// Evaluates host and optional session identifier against `exclude_harnesses` and `forgotten_sessions`.
+    #[must_use]
+    pub fn evaluate_source_identity(&self, host: &str, session_id: Option<&str>) -> Option<String> {
+        if self.is_host_excluded(host) {
+            return Some(format!("harness:{host}"));
+        }
+        if let Some(sid) = session_id
+            && self.is_session_forgotten(host, sid)
+        {
+            return Some(format!("forgotten:{host}:{sid}"));
+        }
+        None
+    }
+
+    /// Deterministic SHA-256 hex digest over sorted exclusion rules and tombstones for cursor invalidation.
     #[must_use]
     pub fn policy_fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
@@ -90,6 +165,18 @@ impl ExclusionPolicy {
             .map(|(id, c)| (id.as_str(), c.as_str()))
             .collect();
         comps.sort();
+        let mut globs: Vec<(&str, &str)> = self
+            .excluded_globs
+            .iter()
+            .map(|(id, g)| (id.as_str(), g.as_str()))
+            .collect();
+        globs.sort();
+        let mut projs: Vec<(&str, &str)> = self
+            .excluded_projects
+            .iter()
+            .map(|(id, p)| (id.as_str(), p.as_str()))
+            .collect();
+        projs.sort();
 
         let mut hasher = Sha256::new();
         hasher.update((prefixes.len() as u64).to_le_bytes());
@@ -105,6 +192,32 @@ impl ExclusionPolicy {
             hasher.update(id.as_bytes());
             hasher.update((c.len() as u64).to_le_bytes());
             hasher.update(c.as_bytes());
+        }
+        hasher.update((globs.len() as u64).to_le_bytes());
+        for (id, g) in globs {
+            hasher.update((id.len() as u64).to_le_bytes());
+            hasher.update(id.as_bytes());
+            hasher.update((g.len() as u64).to_le_bytes());
+            hasher.update(g.as_bytes());
+        }
+        hasher.update((self.excluded_harnesses.len() as u64).to_le_bytes());
+        for h in &self.excluded_harnesses {
+            hasher.update((h.len() as u64).to_le_bytes());
+            hasher.update(h.as_bytes());
+        }
+        hasher.update((projs.len() as u64).to_le_bytes());
+        for (id, p) in projs {
+            hasher.update((id.len() as u64).to_le_bytes());
+            hasher.update(id.as_bytes());
+            hasher.update((p.len() as u64).to_le_bytes());
+            hasher.update(p.as_bytes());
+        }
+        hasher.update((self.forgotten_sessions.len() as u64).to_le_bytes());
+        for (h, s) in &self.forgotten_sessions {
+            hasher.update((h.len() as u64).to_le_bytes());
+            hasher.update(h.as_bytes());
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
         }
         crate::codex_parser::hex_digest(hasher)
     }
@@ -206,6 +319,7 @@ impl ExclusionPolicy {
     }
 
     fn match_lexical(&self, path: &Path) -> Option<String> {
+        let raw_s = path.to_string_lossy();
         for (rule_id, prefix) in &self.excluded_prefixes {
             if path.starts_with(prefix) {
                 return Some(rule_id.clone());
@@ -219,6 +333,16 @@ impl ExclusionPolicy {
                         return Some(rule_id.clone());
                     }
                 }
+            }
+        }
+        for (rule_id, pat) in &self.excluded_globs {
+            if matches_glob_anywhere(pat, &raw_s) {
+                return Some(rule_id.clone());
+            }
+        }
+        for (rule_id, pat) in &self.excluded_projects {
+            if matches_project_rule(pat, &raw_s) {
+                return Some(rule_id.clone());
             }
         }
         None
@@ -244,4 +368,12 @@ fn resolve_nearest_canonical(path: &Path) -> Option<PathBuf> {
         cur = parent;
     }
     None
+}
+
+fn canonical_host_name(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "claude" | "claude_code" | "claude-code" => "claude-code".to_owned(),
+        _ => norm,
+    }
 }

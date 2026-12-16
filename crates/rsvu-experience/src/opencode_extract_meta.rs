@@ -131,6 +131,9 @@ fn stage_sessions(
                         _ => false,
                     };
                     let excluded = parent_excluded
+                        || exclusion
+                            .evaluate_source_identity(OPENCODE_HOST, Some(&s.session_id))
+                            .is_some()
                         || is_workdir_excluded(s.directory.as_deref(), opts, exclusion);
                     let mut st = tx
                         .prepare_cached(

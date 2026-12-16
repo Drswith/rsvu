@@ -59,6 +59,9 @@ pub(crate) fn run_daemon(flags: &[OsString]) -> ExitCode {
     if has_flag(flags, "--log-stderr") {
         cfg.log_to_stderr = true;
     }
+    if has_flag(flags, "--require-migrated-policy") {
+        cfg.require_migrated_policy = true;
+    }
     if let Some(steps) = parse_u64_flag(flags, "--test-slow-query-steps") {
         cfg.test_slow_query_steps = Some(steps);
     }

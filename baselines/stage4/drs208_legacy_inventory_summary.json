@@ -1,0 +1,52 @@
+{
+  "generated_at": "2026-12-16T02:25:57.393338+00:00",
+  "real_legacy_inventory": {
+    "total_indexed_sessions": 7078,
+    "orphan_sessions_total": 276,
+    "orphan_sessions_by_harness": {
+      "antigravity": 1,
+      "codex": 1,
+      "opencode": 274
+    },
+    "recoverable_sessions_total": 6802,
+    "personal_notes_count": 4,
+    "repo_memory_files_count": 0,
+    "repo_memory_entries_count": 0,
+    "exclusion_rules_count": 1,
+    "forgotten_tombstones_count": 0,
+    "legacy_policy_sha256": "da8483fc03493c7b9b2b2b68cc67ec730f5a5b0da4d1aec9fcf395b63f3edd04",
+    "disposition_plan": {
+      "exclusions_and_tombstones": "migrate_and_lock_before_source_ingestion",
+      "explicit_repo_memory": "import_redacted_as_repo_confirmed_decisions",
+      "manual_and_promoted_notes": "import_redacted_into_rsvu_with_provenance",
+      "orphan_logless_sessions": "retain_legacy_cow_readonly_fallback"
+    }
+  },
+  "inventory_benchmark": {
+    "runs": 20,
+    "wall_ms_p50": 40.0,
+    "wall_ms_p95": 70.0,
+    "wall_ms_max": 110.0,
+    "peak_footprint_mib_max": 10.985
+  },
+  "migration_counts": {
+    "rules_persisted": 1,
+    "tombstones_persisted": 1,
+    "notes_imported": 0,
+    "notes_redacted": 0,
+    "notes_skipped_state": 0,
+    "notes_excluded": 4
+  },
+  "gates": {
+    "live_legacy_unchanged": true,
+    "cow_clone_inputs_unchanged": true,
+    "isolation_positive_passed": true,
+    "isolation_overlap_fail_closed": true,
+    "policy_migrated_locked": true,
+    "persisted_rules_match": true,
+    "persisted_tombstones_match": true,
+    "legacy_notes_imported_when_present": true,
+    "readonly_fallback_script_ok": true
+  },
+  "all_gates_passed": true
+}

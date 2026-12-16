@@ -18,6 +18,7 @@ use rsvu_experience::{
 };
 use rsvu_ingest::{
     CursorIngestOptions, ExclusionPolicy, IngestOptions, OpencodeIngestOptions, Redactor,
+    load_effective_exclusion_policy,
 };
 use rsvu_storage::StoragePool;
 
@@ -79,10 +80,10 @@ impl WriterQueueWorker {
         pool: Arc<StoragePool>,
         max_batch_bytes: usize,
         max_pending: usize,
+        require_migrated_policy: bool,
         metrics: Arc<DaemonMetrics>,
         logs: SanitizedLogSink,
     ) -> Result<Self, RsvuError> {
-        let exclusion = ExclusionPolicy::with_standard_defaults();
         let redactor = Redactor::new_default()?;
         let state = Arc::new((
             Mutex::new(SharedQueue {
@@ -100,7 +101,7 @@ impl WriterQueueWorker {
                 run_writer_loop(
                     &st_bg,
                     &pool,
-                    &exclusion,
+                    require_migrated_policy,
                     &redactor,
                     max_batch_bytes,
                     &metrics,
@@ -206,7 +207,7 @@ impl WriterQueueHandle {
 fn run_writer_loop(
     shared: &(Mutex<SharedQueue>, Condvar),
     pool: &StoragePool,
-    exclusion: &ExclusionPolicy,
+    require_migrated_policy: bool,
     redactor: &Redactor,
     max_batch_bytes: usize,
     metrics: &DaemonMetrics,
@@ -241,7 +242,12 @@ fn run_writer_loop(
         let started = Instant::now();
         match item {
             QueueItem::Ingest(job) => {
-                let res = execute_ingest_job(pool, &job, exclusion, redactor, max_batch_bytes);
+                let res = match load_effective_exclusion_policy(pool, require_migrated_policy) {
+                    Ok(exclusion) => {
+                        execute_ingest_job(pool, &job, &exclusion, redactor, max_batch_bytes)
+                    }
+                    Err(err) => Err(err),
+                };
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 metrics.writes_completed.fetch_add(1, Ordering::Relaxed);
                 match &res {

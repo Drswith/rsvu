@@ -67,6 +67,7 @@ pub(crate) fn apply_parsed_line_events(
 }
 
 pub(crate) struct StageContext<'a> {
+    pub host: &'a str,
     pub default_scope: &'a ResolvedScope,
     pub default_workdir: Option<&'a Path>,
     pub default_excluded: bool,
@@ -109,7 +110,15 @@ pub(crate) fn apply_parsed_event(
                 ctx.default_workdir,
                 ctx.default_excluded,
             );
-            if was_known && state.excluded {
+            if (was_known && state.excluded)
+                || ctx
+                    .exclusion
+                    .evaluate_source_identity(ctx.host, Some(state.session_id.as_str()))
+                    .is_some()
+            {
+                state.excluded = true;
+                state.workdir = None;
+                state.save_active_session();
                 set_state_delta(&mut delta, state, None);
                 return Ok(delta);
             }

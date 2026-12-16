@@ -9,7 +9,7 @@ use rsvu_experience::{
     EvidenceReadRequest, IngestExtractMode, WindowBudget, ingest_cursor_sqlite_and_extract,
     read_evidence_with_conn,
 };
-use rsvu_ingest::{CursorIngestOptions, ExclusionPolicy, Redactor};
+use rsvu_ingest::{CursorIngestOptions, Redactor, load_effective_exclusion_policy};
 use rsvu_ipc::{IpcRequest, IpcResponse, RequestContext};
 use rsvu_storage::open_readonly_query_connection;
 
@@ -88,7 +88,8 @@ pub(crate) fn run_ingest_cursor(db_path: &Path, flags: &[OsString]) -> Result<()
 
     let profile = parse_memory_profile_flag(flags)?;
     let pool = open_pool_with_budget(db_path, profile.budget())?;
-    let exclusion = ExclusionPolicy::with_standard_defaults();
+    let exclusion =
+        load_effective_exclusion_policy(&pool, has_flag(flags, "--require-migrated-policy"))?;
     let redactor = Redactor::new_default()?;
     let now_unix = i64::try_from(
         SystemTime::now()
