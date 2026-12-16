@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "host": "cursor",
+  "scale": {
+    "bubbles_per_mib": 135.81,
+    "session_payload_bytes_quantiles": {
+      "p5": 45476.0,
+      "p10": 72995.2,
+      "p25": 165350.0,
+      "p50": 412626.0,
+      "p75": 1084460.0,
+      "p90": 2964270.2,
+      "p95": 5879098.2,
+      "p99": 14991185.2,
+      "max": 47875011.0,
+      "mean": 1375642.7
+    },
+    "top10pct_sessions_share_bytes": 0.6173,
+    "mean_session_bytes": 1375642.7,
+    "bubbles_per_composer_quantiles": {
+      "p5": 8.0,
+      "p10": 14.0,
+      "p25": 27.0,
+      "p50": 61.0,
+      "p75": 143.0,
+      "p90": 358.2,
+      "p95": 627.4,
+      "p99": 2026.9,
+      "max": 7947.0,
+      "mean": 178.2
+    }
+  },
+  "bubble_composition": {
+    "role_shares": {
+      "assistant": 0.97158,
+      "user": 0.02842
+    },
+    "text_bytes_by_role": {
+      "user": {
+        "p5": 6.0,
+        "p10": 18.0,
+        "p25": 42.0,
+        "p50": 85.0,
+        "p75": 183.0,
+        "p90": 561.6,
+        "p95": 728.0,
+        "p99": 3927.0,
+        "max": 56642.0,
+        "mean": 297.5
+      },
+      "assistant": {
+        "p5": 0.0,
+        "p10": 0.0,
+        "p25": 0.0,
+        "p50": 0.0,
+        "p75": 0.0,
+        "p90": 48.0,
+        "p95": 114.0,
+        "p99": 1124.1,
+        "max": 20458.0,
+        "mean": 40.6
+      }
+    }
+  },
+  "actions": {
+    "has_tool_former_share": 0.6503,
+    "has_tool_results_share": 0.0,
+    "reverted_share": 0.0058,
+    "tool_name_shares": {
+      "read_file_v2": 0.30646,
+      "edit_file_v2": 0.20811,
+      "run_terminal_command_v2": 0.12019,
+      "ripgrep_raw_search": 0.10917,
+      "read_file": 0.0438,
+      "glob_file_search": 0.04265,
+      "edit_file": 0.02949,
+      "todo_write": 0.01859,
+      "read_lints": 0.01758,
+      "search_replace": 0.01716,
+      "other": 0.0868
+    }
+  },
+  "signals": {
+    "user_decision_signal_share": 0.0615,
+    "ext_shares": {}
+  }
+}

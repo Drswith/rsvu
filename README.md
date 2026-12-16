@@ -69,6 +69,36 @@
 
 * **PR #20 复合索引写入与空间开销对照**：在 120 会话（`~196.6 MiB` DB）A/B 实测（`N=20`）中，新增的 5 条复合索引使总索引占用由 `3.83 MiB` 增至 `4.54 MiB`（`+0.66 MiB`，占全量 `1,029.91 MiB` `synth_v2` 语料库 `459.82 MiB` DB 的 `5.31 MiB / 1.16%`）；`S4a` P50 耗时从 `127.32 ms` 变为 `125.74 ms`，`S4b` 从 `408.05 ms` 变为 `393.79 ms`（事务内读取加速抵消了索引维护开销）。
 
+### 3. 公开可复现多宿主（Claude Code / Cursor / OpenCode）统计校准对比
+
+> **口径、校准依据与一键复现**：由 [`run_multihost_scale_bench.py`](scripts/bench/run_multihost_scale_bench.py) 经 [`synth_hosts/`](scripts/bench/synth_hosts/) 严格依据三宿主脱敏只读比例配置与去计数骨架（`claude_calibration_profile.json`、`cursor_calibration_profile.json`、`opencode_calibration_profile.json`）在 `/tmp` 生成：Claude Code `256.01 MiB`（`172` 会话 / `32` 仓，`43,528` 消息 / `11,435` 动作，`tool_result` 绑定率 `100%`）、Cursor `128.08 MiB`（`124` Composers / `26` 仓，`240,959` 消息 / `152,141` 动作，`WAL` 模式）、OpenCode `64.00 MiB`（`266` 会话 / `16` 仓，`53,804` 消息 / `32,790` 动作，`WAL` 模式），`seed=20260417`。由 macOS 内核 `proc_pid_rusage(RUSAGE_INFO_V4)` 实测子毫秒 CPU、生命周期高水位物理足迹 `ri_lifetime_max_phys_footprint`（含共享 Daemon 请求期间高水位峰值）、`ri_logical_writes`（规避 SQLite WAL 复用页截断清零假象）与 `ri_diskio_byteswritten`；`S0_cold_build` 独立以 `N=1` 初始化观测报告（不伪造 P50/P95 分位，可用 `--runs-cold-build K` 重复），日常工作负载（`S1`/`S2`/`S4`）严格每组 `N=20`，IPC 严格按 `CLI + 共享 Daemon` 同口径计入，并校验 `cache_reloads_by_project` / `experience_rows_scanned`（`S2_hook_warm` 命中后单次增量严格为 `0 / 0`），完整数据归档于 [`multihost_realistic_report.md`](baselines/multihost_scale/multihost_realistic_report.md) 与 [`multihost_realistic_summary.json`](baselines/multihost_scale/multihost_realistic_summary.json)。
+>
+> **诚实边界说明 (V1 Scope Boundaries)**：
+> * **Claude Code 批导入（`DRS-214`）**：V1 暂未提供目录级 `ingest-claude-dir`，`S0` 冷建库按单文件循环调用 172 次 `rsvu ingest-claude` 实测汇总；`S4_incremental` 为单文件增量，仅调用 1 次。
+> * **OpenCode v2 Schema（`DRS-212`）**：`rsvu` V1 `ingest-opencode` 适配 OpenCode v1 表结构（`project`/`session`/`message`/`part`），OpenCode v2（`session_v2`/`session_message`/`session_part`）已在 `DRS-212` 跟踪；本评测从本地实库提取统计分布并在 v1 共享 Schema 上执行双工具同库对比（实测中同步定位并已于 `DRS-224` / PR #25 修复 OpenCode 批入库未带 `session_id` 的 `O(N^2)` 全表扫描缺陷）。
+>
+> ```bash
+> python3 scripts/bench/run_multihost_scale_bench.py
+> ```
+
+| 宿主与规模 | 场景 | `rsvu` P50 / P95（`S0` 单次） | `rsvu` 同口径峰值内存 | `deja v0.25.5` P50 / P95（`S0` 单次） | `deja` 峰值内存 | 备注（含优势、劣势、内核逻辑写盘与审计） |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Claude Code** (`256.01 MiB` / `172` sess) | `S0_cold_build` (`N=1`) | 137.53 s | **23.80 MiB**（DB `390.23 MiB`） | **20.11 s** | 1,096.31 MiB（索引 `363.42 MiB`） | `rsvu` 峰值低 **46.1×**；172 次 CLI 调用慢于旧版 |
+| **Claude Code** (`256.01 MiB`) | `S1_search` (`N=20`, IPC) | 60.59 / **68.15 ms** | **16.33 MiB**（CLI `2.05` + Daemon `14.28`） | **38.37** / 785.38 ms | 96.95 MiB | 旧版 P50 快 `1.6×`；`rsvu` P95 快 **11.5×**、内存低 **5.9×**、`0 B` 写盘 |
+| **Claude Code** (`256.01 MiB`) | `S2_hook_cold` (`N=20`) | **10.75 / 12.36 ms** | **3.00 MiB** | 1,728.23 / 1,764.79 ms | 1,028.08 MiB | **`rsvu` P50 快 160.8×，内存低 342.7×**（`items P50=5.0`，审计 `1 / 13`） |
+| **Claude Code** (`256.01 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **9.60 / 11.85 ms** | **16.28 MiB** | 1,180.76 / 1,196.23 ms | 155.45 MiB | **`rsvu` P50 快 123.0×，内存低 9.5×**（预热 `1/13`、热命中 `0 / 0`） |
+| **Claude Code** (`256.01 MiB`) | `S4_incremental` (`N=20`) | **146.35 / 198.05 ms** | **13.14 MiB** | 8,261.89 / 9,792.17 ms | 1,747.67 MiB | **`rsvu` 快 56.5×，内存低 133.0×**，内核逻辑写盘低 **1,297.3×**（`362.1 KiB` vs `458.76 MiB`） |
+| **Cursor** (`128.08 MiB` / `124` sess) | `S0_cold_build` (`N=1`) | 74.66 s | **54.80 MiB**（DB `480.08 MiB`） | **5.89 s** | 322.58 MiB（索引 `59.22 MiB`） | `rsvu` 峰值低 **5.9×**（24.1 万条全量入库） |
+| **Cursor** (`128.08 MiB`) | `S1_search` (`N=20`, IPC) | **85.14 / 97.98 ms** | **13.06 MiB** | 141.70 / 146.12 ms | 29.59 MiB | **`rsvu` P50 快 1.7×，内存低 2.3×**（`0 B` 写盘） |
+| **Cursor** (`128.08 MiB`) | `S2_hook_cold` (`N=20`) | **11.98 / 12.97 ms** | **3.22 MiB** | 87.61 / 90.19 ms | 60.39 MiB | **`rsvu` P50 快 7.3×，内存低 18.8×**（`items P50=2.0`，审计 `1 / 8`） |
+| **Cursor** (`128.08 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **10.04 / 11.65 ms** | **13.00 MiB** | 70.92 / 73.16 ms | 38.61 MiB | **`rsvu` P50 快 7.1×，内存低 3.0×**（预热 `1/8`、热命中 `0 / 0`） |
+| **Cursor** (`128.08 MiB`) | `S4_incremental` (`N=20`) | 4,994.67 / 5,079.46 ms | **79.50 MiB** | **1,651.46 / 1,789.94 ms** | 120.23 MiB | `rsvu` 内存低 `1.5×`，全表 KV 对账慢 `3.0×` 且逻辑写盘更高（`199.35` vs `36.12 MiB/次`） |
+| **OpenCode** (`64.00 MiB` / `266` sess) | `S0_cold_build` (`N=1`) | 48.92 s | **30.94 MiB**（DB `235.61 MiB`） | **7.91 s** | 285.61 MiB（索引 `85.47 MiB`） | `rsvu` 峰值低 **9.2×**（含 `DRS-224` 索引查表优化） |
+| **OpenCode** (`64.00 MiB`) | `S1_search` (`N=20`, IPC) | **53.95 / 63.03 ms** | **13.17 MiB** | 103.44 / 107.75 ms | 30.52 MiB | **`rsvu` P50 快 1.9×，内存低 2.3×**（`0 B` 写盘） |
+| **OpenCode** (`64.00 MiB`) | `S2_hook_cold` (`N=20`) | **12.44 / 14.04 ms** | **3.19 MiB** | 229.22 / 259.27 ms | 103.78 MiB | **`rsvu` P50 快 18.4×，内存低 32.6×**（`items P50=5.0`，审计 `1 / 25`） |
+| **OpenCode** (`64.00 MiB`) | `S2_hook_warm` (`N=20`, IPC) | **10.10 / 11.32 ms** | **13.16 MiB** | 60.42 / 66.97 ms | 20.59 MiB | **`rsvu` P50 快 6.0×，内存低 1.6×**（预热 `1/25`、热命中 `0 / 0`） |
+| **OpenCode** (`64.00 MiB`) | `S4_incremental` (`N=20`) | 6,908.33 / 7,005.91 ms | **29.75 MiB** | **2,868.52 / 3,321.37 ms** | 327.91 MiB | `rsvu` 内存低 **11.0×**，全表 `part` 对账慢 `2.4×` 且逻辑写盘高 `1.9×`（`144.04` vs `75.58 MiB/次`） |
+
 ---
 
 ## 架构概览
@@ -196,6 +226,7 @@ rsvu cutover check-single-hook --client codex --client-dir ~/.codex --expect-mod
    * 在全量开启 `custom_tool_call*`（含 `list` 与 64 KiB 截断存储）后的 `synth_v2` 下，`S1_search` 目标仓低频词 P50 为 `78.61 ms`（慢于 `deja` 的 `41.35 ms`，但合并内存 `21.13 MiB` 仍略低于 `23.69 MiB`）。
    * [`SCOPED_FTS_SEARCH_SQL`](crates/rsvu-experience/src/search.rs#L86-L107) 对 `fts_messages` 全局倒排表执行 `ORDER BY bm25(fts_messages) ASC LIMIT 64`，在 `44k` 消息口径下 `S1_highfreq` P50 为 `57.36 ms`（`0` 超时），但在 `20 万+` 极端命中密度下仍存在触发 3 秒 `ipc_timeout` 降级的风险（Linear `DRS-219` 跟踪优化中）。
 4. **单条工具输出落库上限与合成基准（`v2`）方法边界**：[`codex_stage.rs`](crates/rsvu-ingest/src/codex_stage.rs) 在对完整工具输出先执行路径排除扫描后，会按 64 KiB 首尾保留上限截断落库（`evidence_offset` 仍精确指向 JSONL 原文偏移）。`v2` 生成器通过只读比例配置 [`calibration_profile.json`](scripts/bench/synth/calibration_profile.json) 与结构骨架 [`schema_skeleton.json`](scripts/bench/synth/schema_skeleton.json) 对齐长尾分布、消息字节分布及工具容器比例，并通过确定性规则自动筛选查询词；其中 `deja` 产出的 `experience.gob` 为 `13.98 MiB`（在长期多仓库日常积累产生数百 MiB `experience.gob` 的真实重度环境中，旧版并发驻留与重解析开销会更高）。高保真重尾语料也在实测中提前暴露了 `rsvu search` 曾因未截断大正文而在 IPC 超过 512 KiB 失败的缺陷，已于 `DRS-221`（PR #22）修复。
+5. **外部 SQLite 宿主增量对账开销与多宿主导入边界**：针对 Cursor `state.vscdb` 与 OpenCode `opencode.db`，即使仅新增 4 轮消息（`upserted P50 = 4.0 / 5.0`），V1 `sync_external_sqlite_source` 仍需分页扫读并核对外部全部主键指纹与依赖元数据（内核观测到单次事务写回 `199.35 MiB` / `144.04 MiB` 逻辑写盘，高于 `deja` 的 `36.12 MiB` / `75.58 MiB`），因此在 `128 MiB` Cursor / `64 MiB` OpenCode 的 `S4_incremental` 上分别耗时 `4.99 s` / `6.91 s`（峰值内存 `79.50 MiB` / `29.75 MiB`，低 `1.5×` / `11.0×`），慢于 `deja` 基于 `rowid > max_r` 的轻量增量（`1.65 s` / `2.87 s`，后续可转为外部 WAL 增量游标+按需变更校验）；相比之下 JSONL 原生续读的 Claude Code 在保留 `--source-id` 与 inode 时 `S4_incremental` 仅需 `146.35 ms`、内核逻辑写盘仅 `362.1 KiB`（快 `56.5×`、内存低 `133.0×`、写盘低 `1,297.3×`）。此外 `ingest-claude` 目前为单文件入口（`DRS-214` 跟踪 `ingest-claude-dir`），`ingest-opencode` 当前主要适配 v1 Schema（`DRS-212` 跟踪 OpenCode v2 `session_v2` 兼容）。
 
 ---
 

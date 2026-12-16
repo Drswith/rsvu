@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "host": "claude-code",
+  "scale": {
+    "lines_per_mib": 221.94,
+    "file_size_bytes_quantiles": {
+      "p5": 71367.1,
+      "p10": 201104.2,
+      "p25": 464593.0,
+      "p50": 622966.5,
+      "p75": 995411.2,
+      "p90": 2186495.6,
+      "p95": 4698675.4,
+      "p99": 28520026.6,
+      "max": 66634888.0,
+      "mean": 1718061.7
+    },
+    "top10pct_files_share_bytes": 0.6554,
+    "mean_file_bytes": 1718061.7
+  },
+  "record_composition": {
+    "by_type": {
+      "other": {
+        "count_per_mib": 120.798,
+        "byte_share": 0.34143,
+        "line_bytes": {
+          "p50": 682.0,
+          "p90": 4005.0,
+          "p99": 49618.0,
+          "max": 101460.0,
+          "mean": 2647.7
+        }
+      },
+      "assistant": {
+        "count_per_mib": 63.572,
+        "byte_share": 0.20342,
+        "line_bytes": {
+          "p50": 1875.0,
+          "p90": 4909.1,
+          "p99": 21756.2,
+          "max": 200418.0,
+          "mean": 2995.6
+        }
+      },
+      "user": {
+        "count_per_mib": 35.33,
+        "byte_share": 0.45058,
+        "line_bytes": {
+          "p50": 3023.0,
+          "p90": 17660.0,
+          "p99": 104261.8,
+          "max": 947684.0,
+          "mean": 9535.2
+        }
+      },
+      "system": {
+        "count_per_mib": 1.586,
+        "byte_share": 0.00246,
+        "line_bytes": {
+          "p50": 888.0,
+          "p90": 4240.0,
+          "p99": 4337.0,
+          "max": 49813.0,
+          "mean": 1627.5
+        }
+      },
+      "file-history-snapshot": {
+        "count_per_mib": 0.657,
+        "byte_share": 0.0021,
+        "line_bytes": {
+          "p50": 1246.0,
+          "p90": 9378.0,
+          "p99": 22120.0,
+          "max": 23780.0,
+          "mean": 3357.1
+        }
+      }
+    }
+  },
+  "content_blocks": {
+    "user_string_content_share": 0.0529,
+    "user_array_content_share": 0.9471,
+    "block_type_shares": {
+      "tool_use": 0.33895,
+      "tool_result": 0.33895,
+      "thinking": 0.22176,
+      "text": 0.09966,
+      "other": 0.00069
+    },
+    "tool_name_shares": {
+      "Bash": 0.66756,
+      "Read": 0.0829,
+      "Edit": 0.07212,
+      "mcp__ccd_turn__update_plan": 0.03101,
+      "Write": 0.02844,
+      "mcp__Claude_Browser__browser_batch": 0.02058,
+      "mcp__Claude_Browser__javascript_tool": 0.0166,
+      "mcp__computer-use__computer_batch": 0.01124,
+      "mcp__ccd_turn__wrap_up": 0.01048,
+      "ToolSearch": 0.00408,
+      "WebFetch": 0.00342,
+      "mcp__Claude_Browser__computer": 0.00335,
+      "other": 0.04822
+    },
+    "tool_result_error_share": 0.0286
+  },
+  "sessions": {
+    "turns_per_session_quantiles": {
+      "p5": 3.0,
+      "p10": 3.0,
+      "p25": 14.0,
+      "p50": 42.0,
+      "p75": 112.0,
+      "p90": 307.0,
+      "p95": 738.3,
+      "p99": 2131.5,
+      "max": 6419.0,
+      "mean": 162.1
+    },
+    "sessions_per_repo_quantiles": {
+      "p5": 1.0,
+      "p10": 1.0,
+      "p25": 1.0,
+      "p50": 1.0,
+      "p75": 2.0,
+      "p90": 5.0,
+      "p95": 8.9,
+      "p99": 59.6,
+      "max": 154.0,
+      "mean": 4.2
+    },
+    "top20pct_repos_share_sessions": 0.7644
+  },
+  "signals": {
+    "user_decision_signal_share": 0.0181,
+    "ext_shares": {
+      "md": 0.37032,
+      "ts": 0.20438,
+      "js": 0.19511,
+      "rs": 0.04553,
+      "py": 0.03902,
+      "json": 0.02838,
+      "yml": 0.02601,
+      "sh": 0.02207,
+      "tsx": 0.02188,
+      "go": 0.01813,
+      "html": 0.01182,
+      "vue": 0.0069,
+      "toml": 0.00394,
+      "css": 0.00335,
+      "other": 0.00315
+    }
+  }
+}

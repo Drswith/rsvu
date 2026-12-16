@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "host": "cursor",
+  "layout": "User/globalStorage/state.vscdb + User/workspaceStorage/<ws>/{workspace.json,state.vscdb}",
+  "tables": {
+    "ItemTable": [
+      "key",
+      "value"
+    ],
+    "cursorDiskKV": [
+      "key",
+      "value"
+    ]
+  },
+  "key_prefixes": {
+    "composerData:": {
+      "required_keys": [
+        "composerId",
+        "workspacePath",
+        "workspaceIdentifier",
+        "createdAt",
+        "fullConversationHeadersOnly"
+      ]
+    },
+    "bubbleId:": {
+      "required_keys": [
+        "type",
+        "text",
+        "createdAt",
+        "timestamp",
+        "workspaceProjectDir"
+      ],
+      "optional_keys": [
+        "toolFormerData",
+        "toolResults"
+      ]
+    }
+  }
+}
