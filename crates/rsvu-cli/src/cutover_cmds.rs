@@ -14,7 +14,8 @@ use crate::cutover_backup::{
     verify_live_matches_manifest,
 };
 use crate::cutover_transform::{
-    CutoverTargetConfig, SingleHookAudit, inspect_client_dir, render_client_cutover,
+    ClientKind, CutoverTargetConfig, SingleHookAudit, inspect_client_dir, inspect_rendered_cutover,
+    render_client_cutover,
 };
 use crate::legacy_cmds::collect_isolation_report;
 use crate::path_guard::{reject_user_symlinks_in_path, resolve_path_strict, write_atomic_file};
@@ -77,7 +78,9 @@ fn run_check_single_hook(flags: &[OsString]) -> Result<(), RsvuError> {
     }
     if let Some(expect) = parse_str_flag(flags, "--expect-mode") {
         match expect.as_str() {
-            "rsvu" if !audit.rsvu_active || audit.legacy_active => {
+            "rsvu"
+                if !audit.rsvu_active || !audit.rsvu_prompt_hook_active || audit.legacy_active =>
+            {
                 return Err(RsvuError::InvalidDomainValue {
                     field: "--expect-mode",
                     reason: format!("expected rsvu-only active state for {}", client.as_str()),
@@ -192,6 +195,8 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
         project_cwd,
     };
     let updates = render_client_cutover(client, &client_dir, &target)?;
+    let pre_audit = inspect_rendered_cutover(client, &client_dir, &updates)?;
+    ensure_single_hook_ready(&pre_audit, client, "pre-commit")?;
 
     let mut files_written = 0_usize;
     let mut files_removed = 0_usize;
@@ -212,15 +217,7 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
     }
 
     let audit = inspect_client_dir(client, &client_dir)?;
-    if audit.dual_active || !audit.rsvu_active || audit.legacy_active {
-        return Err(RsvuError::InvalidDomainValue {
-            field: "single_hook_guard",
-            reason: format!(
-                "post-apply audit failed single-hook invariant for {}",
-                client.as_str()
-            ),
-        });
-    }
+    ensure_single_hook_ready(&audit, client, "post-apply")?;
 
     write_json_stdout(&CutoverApplyReport {
         client: client.as_str().to_owned(),
@@ -229,6 +226,27 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
         files_removed,
         audit,
     })
+}
+
+fn ensure_single_hook_ready(
+    audit: &SingleHookAudit,
+    client: ClientKind,
+    phase: &str,
+) -> Result<(), RsvuError> {
+    if audit.dual_active
+        || !audit.rsvu_active
+        || !audit.rsvu_prompt_hook_active
+        || audit.legacy_active
+    {
+        return Err(RsvuError::InvalidDomainValue {
+            field: "single_hook_guard",
+            reason: format!(
+                "{phase} audit failed single-hook invariant for {}",
+                client.as_str()
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn run_rollback(flags: &[OsString]) -> Result<(), RsvuError> {

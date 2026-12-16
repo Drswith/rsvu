@@ -6,7 +6,9 @@ use std::{fs, io};
 
 use rsvu_core::RsvuError;
 
-use crate::cutover_transform::{CutoverTargetConfig, is_legacy_deja_command, is_rsvu_command};
+use crate::cutover_transform::{
+    CutoverTargetConfig, is_legacy_deja_command, is_rsvu_command, split_shell_tokens,
+};
 
 pub(crate) fn build_hook_command(
     target: &CutoverTargetConfig,
@@ -74,19 +76,23 @@ pub(crate) fn transform_nested_hooks(
         *groups = rewritten_groups;
     }
 
-    if !event_nested_has_rsvu(&hooks_map, default_event) {
+    if !event_nested_has_rsvu(&hooks_map, default_event, hook_subcmd, &[default_event]) {
         let arr = hooks_map
             .entry(default_event.to_owned())
             .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(list) = arr.as_array_mut() {
-            list.push(json!({
-                "hooks": [{
-                    "type": "command",
-                    "command": build_hook_command(target, hook_subcmd, default_event),
-                    "timeout": 5
-                }]
-            }));
-        }
+        let list = arr
+            .as_array_mut()
+            .ok_or_else(|| RsvuError::InvalidDomainValue {
+                field: "hooks",
+                reason: format!("hook event '{default_event}' must be a JSON array"),
+            })?;
+        list.push(json!({
+            "hooks": [{
+                "type": "command",
+                "command": build_hook_command(target, hook_subcmd, default_event),
+                "timeout": 5
+            }]
+        }));
     }
 
     root.insert("hooks".to_owned(), Value::Object(hooks_map));
@@ -138,19 +144,50 @@ pub(crate) fn transform_flat_cursor_hooks(
         *entries = kept;
     }
 
-    if !event_flat_has_rsvu(&hooks_map, "beforeSubmitPrompt") {
+    if !event_flat_has_rsvu(
+        &hooks_map,
+        "beforeSubmitPrompt",
+        "hook-cursor",
+        &["beforeSubmitPrompt"],
+    ) {
         let arr = hooks_map
             .entry("beforeSubmitPrompt".to_owned())
             .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(list) = arr.as_array_mut() {
-            list.push(json!({
-                "command": build_hook_command(target, "hook-cursor", "beforeSubmitPrompt"),
-            }));
-        }
+        let list = arr
+            .as_array_mut()
+            .ok_or_else(|| RsvuError::InvalidDomainValue {
+                field: "hooks",
+                reason: "hook event 'beforeSubmitPrompt' must be a JSON array".to_owned(),
+            })?;
+        list.push(json!({
+            "command": build_hook_command(target, "hook-cursor", "beforeSubmitPrompt"),
+        }));
     }
 
     root.insert("hooks".to_owned(), Value::Object(hooks_map));
     encode_json_pretty(&Value::Object(root))
+}
+
+pub(crate) fn json_nested_event_has_rsvu(
+    val: &Value,
+    event_name: &str,
+    expected_subcmd: &str,
+    allowed_events: &[&str],
+) -> bool {
+    val.get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|m| event_nested_has_rsvu(m, event_name, expected_subcmd, allowed_events))
+}
+
+pub(crate) fn json_flat_event_has_rsvu(
+    val: &Value,
+    event_name: &str,
+    expected_subcmd: &str,
+    allowed_events: &[&str],
+) -> bool {
+    val.get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|m| event_flat_has_rsvu(m, event_name, expected_subcmd, allowed_events))
 }
 
 pub(crate) fn count_nested_hooks(val: &Value) -> (usize, usize) {
@@ -160,7 +197,12 @@ pub(crate) fn count_nested_hooks(val: &Value) -> (usize, usize) {
     count_nested_hooks_map(hooks_obj)
 }
 
-fn event_nested_has_rsvu(hooks_obj: &Map<String, Value>, event_name: &str) -> bool {
+fn event_nested_has_rsvu(
+    hooks_obj: &Map<String, Value>,
+    event_name: &str,
+    expected_subcmd: &str,
+    allowed_events: &[&str],
+) -> bool {
     let Some(groups) = hooks_obj.get(event_name).and_then(Value::as_array) else {
         return false;
     };
@@ -172,20 +214,27 @@ fn event_nested_has_rsvu(hooks_obj: &Map<String, Value>, event_name: &str) -> bo
                 inner.iter().any(|item| {
                     item.get("command")
                         .and_then(Value::as_str)
-                        .is_some_and(is_rsvu_command)
+                        .is_some_and(|cmd| {
+                            is_active_rsvu_prompt_hook(cmd, expected_subcmd, allowed_events)
+                        })
                 })
             })
     })
 }
 
-fn event_flat_has_rsvu(hooks_obj: &Map<String, Value>, event_name: &str) -> bool {
+fn event_flat_has_rsvu(
+    hooks_obj: &Map<String, Value>,
+    event_name: &str,
+    expected_subcmd: &str,
+    allowed_events: &[&str],
+) -> bool {
     let Some(entries) = hooks_obj.get(event_name).and_then(Value::as_array) else {
         return false;
     };
     entries.iter().any(|item| {
         item.get("command")
             .and_then(Value::as_str)
-            .is_some_and(is_rsvu_command)
+            .is_some_and(|cmd| is_active_rsvu_prompt_hook(cmd, expected_subcmd, allowed_events))
     })
 }
 
@@ -326,4 +375,93 @@ fn shell_single_quote(raw: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+pub(crate) fn is_active_rsvu_prompt_hook(
+    cmd: &str,
+    expected_subcmd: &str,
+    allowed_events: &[&str],
+) -> bool {
+    let tokens = split_shell_tokens(cmd);
+    tokens_have_active_rsvu_prompt_hook(&tokens, expected_subcmd, allowed_events, 0)
+}
+
+fn tokens_have_active_rsvu_prompt_hook(
+    tokens: &[String],
+    expected_subcmd: &str,
+    allowed_events: &[&str],
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    for seg in tokens.split(|t| matches!(t.as_str(), ";" | "|" | "||" | "&" | "&&")) {
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some(pos) = seg
+            .iter()
+            .position(|tok| Path::new(tok).file_name().and_then(|s| s.to_str()) == Some("rsvu"))
+        {
+            if segment_matches_rsvu_prompt_hook(&seg[pos + 1..], expected_subcmd, allowed_events) {
+                return true;
+            }
+            continue;
+        }
+        for tok in seg {
+            if tok
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+            {
+                for sub in tok.split([';', '|', '&']) {
+                    let sub_tokens = split_shell_tokens(sub);
+                    if !sub_tokens.is_empty()
+                        && tokens_have_active_rsvu_prompt_hook(
+                            &sub_tokens,
+                            expected_subcmd,
+                            allowed_events,
+                            depth + 1,
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn segment_matches_rsvu_prompt_hook(
+    args: &[String],
+    expected_subcmd: &str,
+    allowed_events: &[&str],
+) -> bool {
+    let Some(subcmd) = args.first() else {
+        return false;
+    };
+    if subcmd != expected_subcmd {
+        return false;
+    }
+    let mut idx = 1_usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--event" {
+            let Some(val) = args.get(idx + 1) else {
+                return false;
+            };
+            if !allowed_events.contains(&val.as_str()) {
+                return false;
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--event=")
+            && !allowed_events.contains(&val)
+        {
+            return false;
+        }
+        idx += 1;
+    }
+    true
 }

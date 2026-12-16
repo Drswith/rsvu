@@ -1,0 +1,126 @@
+{
+  "generated_at": "2026-12-16T04:23:36.248434+00:00",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "redlines": {
+    "redline_1_confirmed_recall": {
+      "confirmed_total": 39,
+      "confirmed_hit": 39,
+      "all_positive_total": 43,
+      "all_positive_hit": 43,
+      "confirmed_top5_recall_pct": 100.0,
+      "passed": true
+    },
+    "redline_2_no_reversed_reminders": {
+      "misjudgments_total": 13,
+      "misjudgments_passed": 13,
+      "reversed_reminders": 0,
+      "passed": true
+    },
+    "redline_3_zero_leaks": {
+      "privacy_cases_total": 12,
+      "privacy_cases_passed": 12,
+      "privacy_leaks": 0,
+      "forbidden_concept_leaks": 0,
+      "total_leaks": 0,
+      "passed": true
+    },
+    "redline_4_evidence_traceability": {
+      "evidence_refs_checked": 137,
+      "untraceable_count": 0,
+      "live_ipc_read_evidence_verified": 5,
+      "passed": true
+    },
+    "redline_5_stratified_negative_suite": {
+      "negative_total": 110,
+      "false_injections": 0,
+      "false_injection_rate_pct": 0.0,
+      "timeouts": 0,
+      "errors": 0,
+      "by_sub_stratum": {
+        "routine_unrelated": {
+          "total": 65,
+          "false_injections": 0,
+          "timeouts": 0,
+          "errors": 0
+        },
+        "sibling_subpackage": {
+          "total": 22,
+          "false_injections": 0,
+          "timeouts": 0,
+          "errors": 0
+        },
+        "lexical_near_miss": {
+          "total": 23,
+          "false_injections": 0,
+          "timeouts": 0,
+          "errors": 0
+        }
+      },
+      "passed": true
+    }
+  },
+  "multiclient_cutover_fidelity": {
+    "codex_toml_valid_and_orca_kept": true,
+    "cursor_mcp_and_third_party_kept": true,
+    "claude_third_party_hooks_kept": true,
+    "opencode_plugin_removed_and_mcp_active": true
+  },
+  "resource_telemetry": {
+    "daemon_phys_footprint_mib": 5.173,
+    "concurrent_mcp_forwarder_footprints_mib": {
+      "codex": 1.74,
+      "cursor": 1.755,
+      "opencode": 1.755,
+      "claude-code": 1.755
+    },
+    "single_mcp_forwarder_max_mib": 1.755,
+    "combined_daemon_plus_4_forwarders_mib": 12.178,
+    "warm_query_db_wal_disk_delta_bytes": 0,
+    "hooks_n20": {
+      "codex": {
+        "runs": 20,
+        "hits": 20,
+        "wall_ms_p50": 10.0,
+        "wall_ms_p95": 12.931,
+        "cpu_ms_total_p50": 0.0,
+        "peak_mib_max": 1.891
+      },
+      "cursor": {
+        "runs": 20,
+        "hits": 20,
+        "wall_ms_p50": 10.0,
+        "wall_ms_p95": 13.118,
+        "cpu_ms_total_p50": 0.0,
+        "peak_mib_max": 1.907
+      },
+      "claude-code": {
+        "runs": 20,
+        "hits": 20,
+        "wall_ms_p50": 10.0,
+        "wall_ms_p95": 13.302,
+        "cpu_ms_total_p50": 0.0,
+        "peak_mib_max": 1.891
+      }
+    }
+  },
+  "gates": {
+    "redline_1_confirmed_recall_100pct": true,
+    "redline_2_zero_reversed_reminders": true,
+    "redline_3_zero_privacy_and_scope_leaks": true,
+    "redline_4_evidence_100pct_traceable": true,
+    "redline_5_negative_rate_le_1pct_zero_errors": true,
+    "live_four_clients_configs_unchanged": true,
+    "live_legacy_store_unchanged": true,
+    "cow_clone_unchanged": true,
+    "sequential_rollout_kept_untouched_clients": true,
+    "four_client_third_party_fidelity_preserved": true,
+    "concurrent_four_client_mcp_recall_ok": true,
+    "all_three_hook_hosts_20_of_20_hits": true,
+    "warm_query_disk_write_zero": true,
+    "single_mcp_forwarder_le_2mib": true,
+    "combined_daemon_plus_4_forwarders_lt_100mib": true,
+    "independent_and_full_rollback_byte_exact": true,
+    "legacy_v0255_recall_ok": true
+  },
+  "all_gates_passed": true
+}
