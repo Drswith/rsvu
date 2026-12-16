@@ -17,8 +17,9 @@ use crate::model::{ConfirmationState, EvidencePointer};
 use crate::query_cache::load_scoped_active_decisions;
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
 use crate::search_rank::{
-    CandidateSignalMeta, exact_literal_bonus, extract_exact_literals,
-    lookup_action_matched_messages, recency_decay_bonus, role_weight, subpackage_bonus,
+    CandidateSignalMeta, MAX_SEARCH_SUMMARY_BYTES, bound_search_summary, exact_literal_bonus,
+    extract_exact_literals, lookup_action_matched_messages, recency_decay_bonus, role_weight,
+    subpackage_bonus,
 };
 
 /// Explicit request context for project-scoped `search` (`AGENTS.md` §1.2: never infer `cwd`).
@@ -343,6 +344,14 @@ pub fn search_project_with_conn(
             .then_with(|| b.evidence[0].created_at.cmp(&a.evidence[0].created_at))
     });
     hits.truncate(req.limit.max(1));
+    for hit in &mut hits {
+        hit.summary_text = bound_search_summary(
+            &hit.summary_text,
+            &req.query,
+            &query_terms,
+            MAX_SEARCH_SUMMARY_BYTES,
+        );
+    }
 
     Ok(ScopedSearchResponse {
         repo_id: scope.repo_id,

@@ -304,9 +304,8 @@ pub(crate) fn map_ipc_error_code_tag(code: IpcErrorCode) -> &'static str {
         IpcErrorCode::UnauthorizedCrossProject => "unauthorized_cross_project",
         IpcErrorCode::NotFound => "not_found",
         IpcErrorCode::Cancelled => "cancelled",
-        IpcErrorCode::PayloadTooLarge | IpcErrorCode::InvalidRequest | IpcErrorCode::Internal => {
-            "daemon_error"
-        }
+        IpcErrorCode::PayloadTooLarge => "payload_too_large",
+        IpcErrorCode::InvalidRequest | IpcErrorCode::Internal => "daemon_error",
     }
 }
 
