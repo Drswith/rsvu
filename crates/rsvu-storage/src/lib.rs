@@ -53,7 +53,7 @@ pub use privacy_store::{
     ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule, PrivacyMigrationState,
     apply_legacy_privacy_migration, finalize_privacy_migration_in_tx, load_forgotten_sessions,
     load_persisted_exclusion_rules, read_privacy_migration_state, record_forgotten_session_in_tx,
-    stage_legacy_privacy_rules_in_tx,
+    record_scope_path_in_tx, stage_legacy_privacy_rules_in_tx,
 };
 pub use schema::{
     GlobalMeta, GlobalPolicyVersions, SCHEMA_VERSION, TokenizerKind, bump_repo_shared_version,

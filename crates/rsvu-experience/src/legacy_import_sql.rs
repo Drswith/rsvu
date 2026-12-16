@@ -1,10 +1,13 @@
 //! SQLite persistence helpers and unit tests for legacy note/repo-memory import (`DRS-208`).
 
+use std::path::Path;
+
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use rsvu_core::{RepoId, RsvuError, SourceId, WorktreeId};
+use rsvu_storage::record_scope_path_in_tx;
 
 use crate::model::DEFAULT_RULE_VERSION_NUM;
 use crate::topic_merge::map_tx_err;
@@ -60,6 +63,7 @@ pub(crate) struct ImportedEntry<'a> {
     pub repo_id: &'a RepoId,
     pub worktree_id: &'a WorktreeId,
     pub subpath: Option<&'a str>,
+    pub scope_path: Option<&'a Path>,
     pub byte_offset: i64,
     pub byte_len: i64,
     pub timestamp: i64,
@@ -213,6 +217,9 @@ pub(crate) fn upsert_imported_entry_in_tx(
         ],
     )
     .map_err(map_tx_err)?;
+    if let Some(sp) = entry.scope_path {
+        record_scope_path_in_tx(tx, entry.repo_id, entry.worktree_id, sp)?;
+    }
     Ok(())
 }
 

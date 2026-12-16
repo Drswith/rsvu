@@ -1,6 +1,6 @@
 # DRS-208 Stage 4.1 Legacy Asset Inventory & Privacy Migration Acceptance Report
 
-- Generated: `2026-12-16T02:43:43.706137+00:00`
+- Generated: `2026-12-16T02:58:09.809251+00:00`
 - All gates passed: `True`
 
 ## 1. Real Machine Legacy Store Inventory (APFS CoW Clone, Live Store Read-Only)
@@ -13,8 +13,8 @@
 | Personal notes (`notes.jsonl`) | 4 |
 | Exclusion rules migrated | 1 |
 | Tombstones migrated | 0 |
-| `inventory-legacy` latency p50 / p95 (ms, N=20) | 40.0 / 40.0 |
-| `inventory-legacy` peak footprint max (MiB) | 10.907 |
+| `inventory-legacy` latency p50 / p95 (ms, N=20) | 40.0 / 50.0 |
+| `inventory-legacy` peak footprint max (MiB) | 10.875 |
 
 ## 2. Orphan Sessions Breakdown by Harness
 

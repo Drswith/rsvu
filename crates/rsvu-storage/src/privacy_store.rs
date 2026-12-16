@@ -2,8 +2,9 @@
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
-use rsvu_core::RsvuError;
+use rsvu_core::{RepoId, RsvuError, WorktreeId};
 
 use crate::schema::map_sql_err;
 
@@ -285,6 +286,27 @@ pub fn record_forgotten_session_in_tx(
             rec.origin,
             rec.forgotten_at
         ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+/// Persists a non-sensitive workspace root hint for `(repo_id, worktree_id)` so subsequent privacy
+/// migrations can enforce directory/project-name exclusions against already-imported records.
+pub fn record_scope_path_in_tx(
+    conn: &Connection,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
+    scope_path: &Path,
+) -> Result<(), RsvuError> {
+    let raw = scope_path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO scope_path_registry (repo_id, worktree_id, scope_path)
+         VALUES (?1, ?2, ?3)",
+        params![repo_id.as_str(), worktree_id.as_str(), raw.as_ref()],
     )
     .map_err(map_sql_err)?;
     Ok(())

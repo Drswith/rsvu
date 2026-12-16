@@ -337,13 +337,27 @@ fn migrate_purges_preexisting_excluded_project_artifacts_and_honors_custom_polic
     let tmp = tempfile::tempdir()?;
     let base = tmp.path();
     let pre_proj = base.join("pre-excluded-proj");
+    let priv_proj = base.join("private-project");
     let custom_glob_dir = base.join("custom-secret-glob").join("work");
     init_git(&pre_proj)?;
+    init_git(&priv_proj)?;
     init_git(&custom_glob_dir)?;
+    fs::create_dir_all(priv_proj.join(".deja"))?;
+    write_jsonl(
+        &priv_proj.join(".deja/memory.jsonl"),
+        &[json!({"id":"priv-1","kind":"decision","text":"privatebasename9988 must purge cleanly"})],
+    )?;
     let pre_s = pre_proj.to_string_lossy().into_owned();
     let db = base.join("rsvu.db");
     let db_s = db.to_string_lossy().into_owned();
     run_ok(&["init-db", "--db", &db_s])?;
+    run_ok(&[
+        "import-legacy-assets",
+        "--db",
+        &db_s,
+        "--repo",
+        &priv_proj.to_string_lossy(),
+    ])?;
 
     let pre_jsonl = base.join("pre.jsonl");
     write_jsonl(
@@ -374,7 +388,7 @@ fn migrate_purges_preexisting_excluded_project_artifacts_and_honors_custom_polic
     fs::write(
         leg_cfg.join("config.toml"),
         format!(
-            "[index]\npolicy_file = \"custom/my-policy.json\"\nexclude_projects = [{:?}]\n",
+            "[index]\npolicy_file = \"custom/my-policy.json\"\nexclude_projects = [{:?}, \"private-project\"]\n",
             pre_s
         ),
     )?;
@@ -403,6 +417,7 @@ fn migrate_purges_preexisting_excluded_project_artifacts_and_honors_custom_polic
         "decisions",
         "decision_evidence",
         "sessions",
+        "scope_path_registry",
     ] {
         let cnt: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))?;
         assert_eq!(cnt, 0, "expected {tbl} purged to 0 rows, got {cnt}");

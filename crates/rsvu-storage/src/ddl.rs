@@ -262,6 +262,13 @@ CREATE TABLE IF NOT EXISTS privacy_migration_state (
     exclusions_imported   INTEGER NOT NULL DEFAULT 0 CHECK (exclusions_imported >= 0),
     migrated_at           INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS scope_path_registry (
+    repo_id     TEXT NOT NULL,
+    worktree_id TEXT NOT NULL,
+    scope_path  TEXT NOT NULL,
+    PRIMARY KEY (repo_id, worktree_id, scope_path)
+);
 ";
 
 pub(crate) const SEED_GLOBAL_META_SQL: &str = "

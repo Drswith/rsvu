@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 use rsvu_core::{RsvuError, resolve_scope};
 use rsvu_ingest::{ExclusionDecision, ExclusionPolicy};
@@ -28,6 +28,59 @@ pub(crate) fn collect_excluded_worktrees(
         }
     }
     out
+}
+
+pub(crate) fn scan_scope_registry_for_excluded_worktrees(
+    tx: &Transaction<'_>,
+    exclusion: &ExclusionPolicy,
+    excluded_worktrees: &mut BTreeSet<(String, String)>,
+) -> Result<(), RsvuError> {
+    let mut last_repo = String::new();
+    let mut last_wt = String::new();
+    let mut last_path = String::new();
+    loop {
+        let batch: Vec<(String, String, String)> = {
+            let mut st = tx
+                .prepare_cached(
+                    "SELECT repo_id, worktree_id, scope_path
+                     FROM scope_path_registry
+                     WHERE repo_id > ?1
+                        OR (repo_id = ?1 AND worktree_id > ?2)
+                        OR (repo_id = ?1 AND worktree_id = ?2 AND scope_path > ?3)
+                     ORDER BY repo_id ASC, worktree_id ASC, scope_path ASC
+                     LIMIT ?4",
+                )
+                .map_err(map_tx_err)?;
+            let rows = st
+                .query_map(
+                    params![&last_repo, &last_wt, &last_path, PURGE_SCAN_BATCH],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(map_tx_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for (repo_s, wt_s, scope_path) in batch {
+            last_repo.clone_from(&repo_s);
+            last_wt.clone_from(&wt_s);
+            last_path.clone_from(&scope_path);
+            if matches!(
+                exclusion.evaluate(Path::new(""), Some(Path::new(&scope_path))),
+                ExclusionDecision::Excluded { .. }
+            ) {
+                excluded_worktrees.insert((repo_s.clone(), wt_s.clone()));
+                tx.execute(
+                    "DELETE FROM scope_path_registry
+                     WHERE repo_id = ?1 AND worktree_id = ?2 AND scope_path = ?3",
+                    params![repo_s, wt_s, scope_path],
+                )
+                .map_err(map_tx_err)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn scan_progress_for_excluded_sources_and_sessions(
@@ -293,6 +346,24 @@ pub(crate) fn purge_actions_batched_in_tx(
             )?;
             affected_scopes.insert(scope_pair);
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_source_sync_state_in_tx(
+    conn: &Connection,
+    host: &str,
+    source_id: &str,
+) -> Result<(), RsvuError> {
+    for sql in [
+        "DELETE FROM source_progress WHERE host = ?1 AND source_id = ?2",
+        "DELETE FROM external_pk_state WHERE host = ?1 AND source_id = ?2",
+        "DELETE FROM cursor_pending_composers WHERE host = ?1 AND source_id = ?2",
+        "DELETE FROM opencode_session_scopes WHERE host = ?1 AND source_id = ?2",
+        "DELETE FROM opencode_pending_sessions WHERE host = ?1 AND source_id = ?2",
+    ] {
+        conn.execute(sql, params![host, source_id])
+            .map_err(map_tx_err)?;
     }
     Ok(())
 }
