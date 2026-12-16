@@ -15,13 +15,15 @@ use crate::claude_opencode_cmds::{run_ingest_claude, run_ingest_opencode};
 use crate::cursor_cmds::{run_ingest_cursor, run_read_evidence_db, run_read_evidence_ipc};
 use crate::nomem_probe::verify_real_c_allocator_nomem_rollback;
 use crate::query_cmds::{
-    has_flag, open_default_pool, parse_path_flag, parse_str_flag, parse_usize_flag,
-    run_forget_session, run_ingest_codex, run_query_project, run_search, write_json_stdout,
+    has_flag, open_pool_with_budget, parse_memory_profile_flag, parse_path_flag, parse_str_flag,
+    parse_usize_flag, run_forget_session, run_ingest_codex, run_query_project, run_search,
+    write_json_stdout,
 };
 
 #[derive(Debug, Serialize)]
 struct SelfCheckOutput {
     status: &'static str,
+    memory_profile: &'static str,
     storage: SelfCheckReport,
     scope: Option<ResolvedScope>,
     real_nomem_guard_verified: bool,
@@ -196,12 +198,14 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
 
     match subcmd {
         "init-db" => {
-            let pool = open_default_pool(&db_path)?;
+            let profile = parse_memory_profile_flag(flags)?;
+            let pool = open_pool_with_budget(&db_path, profile.budget())?;
             let report = pool.self_check()?;
             write_json_stdout(&report)
         }
         "self-check" => {
-            let pool = open_default_pool(&db_path)?;
+            let profile = parse_memory_profile_flag(flags)?;
+            let pool = open_pool_with_budget(&db_path, profile.budget())?;
             let scope = match parse_path_flag(flags, "--cwd") {
                 Some(cwd) => Some(resolve_scope(&cwd)?),
                 None => None,
@@ -213,6 +217,7 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
             let report = pool.self_check()?;
             write_json_stdout(&SelfCheckOutput {
                 status: "ok",
+                memory_profile: profile.as_str(),
                 storage: report,
                 scope,
                 real_nomem_guard_verified: verify_nomem,

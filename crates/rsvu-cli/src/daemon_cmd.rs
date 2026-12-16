@@ -8,7 +8,9 @@ use std::process::ExitCode;
 use rsvu_daemon::{DaemonConfig, DaemonServer, DaemonStartError, WatchSourceConfig};
 use rsvu_ipc::RuntimePaths;
 
-use crate::query_cmds::{has_flag, parse_path_flag, parse_str_flag, parse_usize_flag};
+use crate::query_cmds::{
+    has_flag, parse_memory_profile_flag, parse_path_flag, parse_str_flag, parse_usize_flag,
+};
 
 pub(crate) fn run_daemon(flags: &[OsString]) -> ExitCode {
     let rt_override = parse_path_flag(flags, "--runtime-dir");
@@ -25,7 +27,14 @@ pub(crate) fn run_daemon(flags: &[OsString]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let mut cfg = DaemonConfig::with_defaults(runtime_paths, db_path);
+    let profile = match parse_memory_profile_flag(flags) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "rsvu daemon error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut cfg = DaemonConfig::with_defaults(runtime_paths, db_path).with_memory_profile(profile);
     if let Some(n) = parse_usize_flag(flags, "--max-concurrent-reads") {
         cfg.max_concurrent_reads = n.max(1);
     }

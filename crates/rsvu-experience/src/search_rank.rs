@@ -173,6 +173,29 @@ pub(crate) fn exact_literal_bonus(text: &str, lits: &ExactQueryLiterals) -> i32 
     bonus
 }
 
+const ACTION_LOOKUP_SQL: &str =
+    "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
+                    m.created_at, m.redacted_content, m.role, s.subpath, m.worktree_id
+             FROM actions a
+             CROSS JOIN messages m
+               ON m.host = a.host AND m.source_id = a.source_id
+              AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
+              AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
+             LEFT JOIN sessions s
+               ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
+             WHERE a.repo_id = ?1 AND a.worktree_id = ?2
+               AND ((?3 != '' AND (a.rel_path = ?3 OR a.rel_path LIKE '%' || ?3))
+                 OR (?4 != '' AND a.command_name LIKE ?4))
+               AND NOT EXISTS (
+                   SELECT 1 FROM decision_evidence de2
+                   JOIN decisions d2 ON d2.decision_id = de2.decision_id
+                   WHERE de2.host = m.host AND de2.source_id = m.source_id
+                     AND de2.session_id = m.session_id AND de2.message_id = m.message_id
+                     AND d2.status != 'active'
+               )
+             ORDER BY m.created_at DESC
+             LIMIT 16";
+
 /// Performs a bounded indexed lookup on `actions` (`LIMIT 16`) for exact file paths or commands,
 /// returning supporting message hits not already surfaced by top-64 FTS5 matches.
 pub(crate) fn lookup_action_matched_messages(
@@ -192,29 +215,7 @@ pub(crate) fn lookup_action_matched_messages(
         .unwrap_or_default();
 
     let mut st = conn
-        .prepare(
-            "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-                    m.created_at, m.redacted_content, m.role, s.subpath, m.worktree_id
-             FROM actions a
-             JOIN messages m
-               ON m.host = a.host AND m.source_id = a.source_id
-              AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
-              AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
-             LEFT JOIN sessions s
-               ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
-             WHERE a.repo_id = ?1 AND a.worktree_id = ?2
-               AND ((?3 != '' AND (a.rel_path = ?3 OR a.rel_path LIKE '%' || ?3))
-                 OR (?4 != '' AND a.command_name LIKE ?4))
-               AND NOT EXISTS (
-                   SELECT 1 FROM decision_evidence de2
-                   JOIN decisions d2 ON d2.decision_id = de2.decision_id
-                   WHERE de2.host = m.host AND de2.source_id = m.source_id
-                     AND de2.session_id = m.session_id AND de2.message_id = m.message_id
-                     AND d2.status != 'active'
-               )
-             ORDER BY m.created_at DESC
-             LIMIT 16",
-        )
+        .prepare(ACTION_LOOKUP_SQL)
         .map_err(|e| RsvuError::Storage {
             category: "search_action_prep",
             detail: e.to_string(),
@@ -300,4 +301,57 @@ pub(crate) fn lookup_action_matched_messages(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsvu_storage::{MemoryBudget, StoragePool};
+
+    #[test]
+    fn action_lookup_uses_actions_index_before_messages() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let pool = StoragePool::open(&tmp.path().join("eqp.db"), MemoryBudget::default())?;
+        pool.with_reader(|conn| {
+            let eqp_sql = format!("EXPLAIN QUERY PLAN {ACTION_LOOKUP_SQL}");
+            let mut stmt = conn.prepare(&eqp_sql).map_err(|e| RsvuError::Storage {
+                category: "eqp_prep",
+                detail: e.to_string(),
+            })?;
+            let details: Vec<String> = stmt
+                .query_map(params!["r1", "w1", "qualification.rs", ""], |r| {
+                    r.get::<_, String>(3)
+                })
+                .map_err(|e| RsvuError::Storage {
+                    category: "eqp_query",
+                    detail: e.to_string(),
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RsvuError::Storage {
+                    category: "eqp_row",
+                    detail: e.to_string(),
+                })?;
+            let outer_idx = details
+                .iter()
+                .position(|d| d.contains("SEARCH a USING INDEX idx_actions_scope_file"))
+                .ok_or_else(|| RsvuError::Storage {
+                    category: "eqp_assert",
+                    detail: format!("missing outer actions index search: {details:?}"),
+                })?;
+            let inner_idx = details
+                .iter()
+                .position(|d| d.contains("SEARCH m USING INDEX idx_messages_session_turn"))
+                .ok_or_else(|| RsvuError::Storage {
+                    category: "eqp_assert",
+                    detail: format!("missing inner messages index lookup: {details:?}"),
+                })?;
+            assert!(
+                outer_idx < inner_idx,
+                "expected outer actions index before inner messages lookup: {details:?}"
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
 }
