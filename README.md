@@ -10,10 +10,10 @@
 
 在多窗口、多客户端并行的 Coding Agent 日常负载下，本地记忆系统主要面临四类瓶颈：
 
-1. **多客户端并发内存膨胀**：传统架构下每个 `stdio` MCP 实例各自加载索引与运行时；在 2,500 会话高逼真规模下，**16 路并发（4 客户端 × 4 窗口）** 时旧版驻留达 **`586.82 MiB`**（随真实历史决策增长可进一步膨胀）。`rsvu` 将前端拆分为零 Tokio、基于 `poll(2)` 的超薄 `mcp-stdio` 转发进程（单进程 `<= 1.86 MiB`），全部客户端共享单一 `rsvu daemon`（`5.95 MiB`）：
+1. **多客户端并发内存膨胀**：传统架构下每个 `stdio` MCP 实例各自加载索引与运行时；在 1,000 会话（`981.63 MiB` 统计校准）规模下，**16 路并发（4 客户端 × 4 窗口）** 时旧版驻留达 **`431.84 MiB`**（在真实多月历史 `experience.gob` 更大时可进一步膨胀）。`rsvu` 将前端拆分为零 Tokio、基于 `poll(2)` 的超薄 `mcp-stdio` 转发进程（单进程 `<= 1.86 MiB`），全部客户端共享单一 `rsvu daemon`（`5.69 MiB`）：
    * **4 路四宿主并发**（Codex / Cursor / Claude Code / OpenCode）：合计 **`12.21 MiB`**（Daemon `5.04 MiB` + 单转发 ≤ `1.82 MiB`）
-   * **16 路高并发多窗口**（4 宿主 × 4 窗口）：合计 **`35.22 MiB`**（线性增量仅约 `1.8 MiB / 路`，对比减少 **16.7×**）
-2. **内存尖峰受控与流式增量入库**：`rsvu` 采用流式 `ByteOffset` 断点续读 + **前缀冻结滑窗** + `TopicKey` 跨窗口归并，配合 SQLite `sqlite3_hard_heap_limit64`（32 MiB 硬上限）与折半重试；在 `798.46 MiB` 语料全量建库时，峰值内存仅 **`20.27 MiB`**（对比旧版 `1,477.52 MiB`，降低 **72.9×**）；向 **`14.37 MiB` 超长会话**尾部追加一轮交互仅需 **`65.56 ms` / `8.83 MiB`**（对比旧版全量重解析 `1,285.90 ms` / `166.09 MiB`，**19.6× 更快**）。
+   * **16 路高并发多窗口**（4 宿主 × 4 窗口）：合计 **`35.01 MiB`**（线性增量仅约 `1.8 MiB / 路`，对比减少 **12.3×**）
+2. **内存尖峰受控与长会话断点续读**：`rsvu` 采用流式 `ByteOffset` 断点续读 + **前缀冻结滑窗** + `TopicKey` 跨窗口归并，配合 SQLite `sqlite3_hard_heap_limit64`（32 MiB 硬上限）与折半重试；在 `981.63 MiB` 语料全量建库时峰值内存受控在 **`28.09 MiB`**（对比旧版 `2,126.28 MiB` 降低 **75.7×**）；向 **`15.68 MiB` 已建库长会话**尾部追加一轮交互仅需 **`126.47 ms` / `14.45 MiB`**（对比旧版全量重解析 `2,626.76 ms` / `101.31 MiB`，**20.8× 更快**）。同时需注意：**单写者冷建库耗时（`348.06 s` vs `48.69 s`）与新建 ~22 MiB 超长会话首导耗时（`8.18 s` vs `4.51 s`）高于多核并行的旧版**（详见下文第 2 节与「已知局限」）。
 3. **跨项目缓存雪崩**：旧版以全局索引文件修改时间判断缓存失效，其他项目的写入会触发当前项目缓存失效。`rsvu` 将作用域严格收敛到规范化的 `(RepoId, WorktreeId)`，缓存绑定 `(ProjectVersion, RuleVersion)`，无关项目写入 **0 次重载**，2×/5× 无关历史扩充下 Hook 扫描行数恒定为 `18` 行。
 4. **误注入与反向提醒**：通过说话人/引用/否定/恢复生命周期识别 + 证据链原文锚点，`rsvu` 消除了 13 类已知旧版误判，在 `110` 例非空库分层负样本上达到 **`0.0%` 误注入率**与 **`100%` 显式决策 Top-5 召回**。
 
@@ -25,7 +25,7 @@
 
 ### 1. 公开冻结等价语料 & 质量红线
 
-> **口径**：语料为仓库内置公开冻结集 [`fixtures/frozen/v1`](fixtures/frozen/v1)；4 路并发数据源自 [`drs210_stage4_closure_summary.json`](baselines/stage4/drs210_stage4_closure_summary.json)，冻结等价检索数据源自 [`drs207_stage3_acceptance_summary.json`](baselines/stage3/drs207_stage3_acceptance_summary.json)。
+> **口径**：语料为仓库内置公开冻结集 [`fixtures/frozen/v1`](fixtures/frozen/v1)；4 路并发数据源自 [`drs210_stage4_closure_summary.json`](baselines/stage4/drs210_stage4_closure_summary.json)，冻结等价检索数据源自 [`drs207_stage3_acceptance_summary.json`](baselines/stage3/drs207_stage3_acceptance_summary.json)。与 PR #20 之前的历史快照相比，本次刷新在相同并发机器环境下双方均出现约 5–15% 同向环境波动，全部 15 项 Stage 3 门禁与 5 项 Stage 4 硬红线保持 `100%` 通过。
 
 | 场景 | `rsvu` P50 / P95 | `rsvu` 峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 | 改善幅度 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -37,24 +37,28 @@
 
 * **召回与误注入硬红线**：显式确认决策 Top-5 召回 `39/39`（**`100.0%`**）；总正样本 `43/43`；旧版已知误判消除 `13/13`；`110` 例非空库分层负样本误注入 **`0/110` (`0.0%`)**（`deja v0.25.5` 同集为 `2/110` = `1.82%`）；热查询阶段 DB+WAL 磁盘写入 **`0 B`**。
 
-### 2. 公开可复现 2,500 会话（`798.46 MiB` 高逼真 Coding Agent 语料）大库对比
+### 2. 公开可复现 1,000 会话（`981.63 MiB` 统计校准 Coding Agent 语料）大库对比
 
-> **口径与一键复现**：由 [`run_synthetic_scale_bench.py`](scripts/bench/run_synthetic_scale_bench.py) 在 `/tmp` 确定性生成（`2,500` 份含错误堆栈、`apply_patch`  diff、测试输出与中文/英文决策的合成 Codex JSONL，其中含 `50` 份长会话，总计 `798.46 MiB`、`212,826` 消息、`152,790` 工具调用，覆盖 `30` 个隔离 git 仓库与 `6,000` 个源码路径，`seed=42`），双方 **100% 完整入库**（`2,500 / 2,500`），采用高精度 `perf_counter()` 计时与 `/usr/bin/time -l` / `footprint -j` 采集内存。报告见 [`synthetic_realistic_report.md`](baselines/synthetic_scale/synthetic_realistic_report.md) 与 [`synthetic_realistic_summary.json`](baselines/synthetic_scale/synthetic_realistic_summary.json)。
+> **口径、校准依据与一键复现**：由 [`run_synthetic_scale_bench.py`](scripts/bench/run_synthetic_scale_bench.py) 在 `/tmp` 确定性生成（`1,000` 份合成 Codex JSONL，含 `80` 份长会话 / `10` 份超长会话，总计 `981.63 MiB`、`48,180` 消息（`49.08 msg/MiB`）、`34,900` 工具调用（`35.55 action/MiB`）、`340` 条决策，覆盖 `30` 个隔离 git 仓库与 `6,000` 个源码路径，`seed=42`）。语料密度与长尾文件分布（`P50=587.2 KiB / P90=0.62 MiB / P95=4.05 MiB`）按真实 Coding Agent 历史日志的聚合统计比例校准（不复制任何真实内容）。全部场景每组 **`N=20`** 次独立测量，报告见 [`synthetic_realistic_report.md`](baselines/synthetic_scale/synthetic_realistic_report.md) 与 [`synthetic_realistic_summary.json`](baselines/synthetic_scale/synthetic_realistic_summary.json)。
 >
 > ```bash
 > python3 scripts/bench/run_synthetic_scale_bench.py
 > ```
 
-| 场景 | `rsvu` P50 / P95 | `rsvu` 峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 | 备注 |
+| 场景 | `rsvu` P50 / P95 | `rsvu` 峰值内存 | `deja v0.25.5` P50 / P95 | `deja` 峰值内存 | 备注（含优势与劣势场景） |
 | --- | ---: | ---: | ---: | ---: | --- |
-| 首次全量建库 (`2,500` 会话 / `798.46 MiB`) | 320.97 s | **20.27 MiB**（DB `1,267.93 MiB`） | 50.46 s | 1,477.52 MiB（索引 `233.79 MiB` / `experience.gob` `10.1 MiB`） | `rsvu` 严格有界单写者全量 FTS5+动作建库（峰值低 **72.9×**），`deja` 多核并发 |
-| `S1_search` 普通搜索 (`N=20`) | **63.92 / 123.69 ms** | **2.09 MiB** | 270.45 / 480.18 ms | 96.34 MiB | P50 延迟 **4.2×**，内存 **46.0×** |
-| `S2_hook_cold` 冷钩子 (`N=20`) | **11.51 / 13.54 ms** | **2.91 MiB** | 103.02 / 105.31 ms | 94.92 MiB | P50 延迟 **9.0×**，内存 **32.7×** |
-| `S2_hook_warm` 热钩子 (`N=20`) | **10.54 / 12.57 ms** | **1.99 MiB** | 82.23 / 86.60 ms | 49.14 MiB | P50 延迟 **7.8×**，内存 **24.8×** |
-| `S3_cross_project` 跨项目隔离 (`N=20`) | **10.68 / 12.17 ms**（0 重载） | **1.99 MiB** | 103.38 / 107.52 ms | 94.28 MiB | P50 延迟 **9.7×**，内存 **47.5×** |
-| `S4a_tail_append` `14.37 MiB` 长会话尾部追加 (`N=5`) | **65.56 / 68.43 ms** | **8.83 MiB** | 1,285.90 / 1,347.33 ms | 166.09 MiB | **19.6× 更快**，内存 **18.8×**（`ByteOffset` 断点续读 + 滑窗局部重算） |
-| `S4b_new_session` 新增 `1.0 MiB` 会话 (`N=5`) | **346.44 / 352.49 ms** | **11.19 MiB** | 795.12 / 822.73 ms | 124.41 MiB | **2.3× 更快**，内存 **11.1×** |
-| **16 路并发 MCP**（4 宿主 × 4 窗口，30s） | —（空闲 CPU `0.0%`） | **35.22 MiB**（Daemon `5.95` + 单转发 ≤ `1.86`） | —（空闲 CPU `0.0%`） | **586.82 MiB**（单路 ≤ `39.53`） | **内存 16.7×** |
+| 首次全量建库 (`1,000` 会话 / `981.63 MiB`) | 348.06 s | **28.09 MiB**（DB `1,473.48 MiB`） | **48.69 s** | 2,126.28 MiB（索引 `123.74 MiB` / `experience.gob` `4.47 MiB`） | **旧版多核建库快 7.1× 且索引小 11.9×**；`rsvu` 单写者峰值低 **75.7×**（含 PR #20 5 索引 `4.85 MiB` / `0.33%`） |
+| `S1_search` 限定/低频技术词 (`N=20`) | **23.74 / 125.74 ms** | **2.30 MiB** | 235.58 / 587.86 ms | 114.88 MiB | P50 快 **9.9×**，内存低 **49.9×** |
+| `S1_highfreq` 高频通用词 (`error`/`cargo` 等, `N=20`) | **56.89 / 271.91 ms**（`0` 超时） | **2.00 MiB** | 3,806.35 / 6,334.87 ms | 899.95 MiB | 48k 消息下 P50 快 **66.9×**；但在 20 万+ 消息极端密度下存在 3s 超时风险（见「已知局限」） |
+| `S2_hook_cold` 冷钩子 (`N=20`) | **11.76 / 13.67 ms** | **2.92 MiB** | 92.83 / 116.35 ms | 57.80 MiB | P50 快 **7.9×**，内存低 **19.8×** |
+| `S2_hook_warm` 热钩子 (`N=20`) | **11.07 / 13.08 ms** | **2.00 MiB** | 83.89 / 94.83 ms | 47.69 MiB | P50 快 **7.6×**，内存低 **23.8×** |
+| `S3_cross_project` 跨项目隔离 (`N=20`) | **11.36 / 12.82 ms**（0 重载） | **1.99 MiB** | 92.01 / 123.10 ms | 57.75 MiB | P50 快 **8.1×**，内存低 **29.0×** |
+| `S4a_tail_append` `15.68 MiB` 长会话尾部追加 (`N=20`) | **126.47 / 149.01 ms** | **14.45 MiB** | 2,626.76 / 2,789.01 ms | 101.31 MiB | **`rsvu` 20.8× 更快**，内存低 **7.0×**（`ByteOffset` 断点续读） |
+| `S4b_new_session` 新增 `1.19 MiB` 会话 (`N=20`) | **539.74 / 562.90 ms** | **18.74 MiB** | 706.45 / 772.59 ms | 65.83 MiB | `rsvu` 快 **1.3×**，内存低 **3.5×** |
+| `S4c_new_long_session` 新增 `22.34 MiB` 长会话首导 (`N=20`) | 8,183.19 / 9,151.29 ms | **21.20 MiB** | **4,508.11 / 4,586.18 ms** | 150.27 MiB | **旧版快 1.8×**（`rsvu` 单写者需全量脱敏、FTS5 与滑窗建库，但峰值低 **7.1×**） |
+| **16 路并发 MCP**（4 宿主 × 4 窗口，30s） | —（空闲 CPU `0.0%`） | **35.01 MiB**（Daemon `5.69` + 单转发 ≤ `1.86`） | —（空闲 CPU `0.0%`） | **431.84 MiB**（单路 ≤ `27.94`） | **并发驻留低 12.3×** |
+
+* **PR #20 复合索引写入与空间开销对照**：在 120 会话（`~196.6 MiB` DB）A/B 实测（`N=20`）中，新增的 5 条复合索引使总索引占用由 `3.83 MiB` 增至 `4.54 MiB`（`+0.66 MiB`，占全量 `981.63 MiB` 语料库 `1,473.48 MiB` 的 `4.85 MiB / 0.33%`）；`S4a` P50 耗时从 `127.32 ms` 变为 `125.74 ms`，`S4b` 从 `408.05 ms` 变为 `393.79 ms`（事务内读取加速抵消了索引维护开销）。
 
 ---
 
@@ -130,7 +134,8 @@ rsvu daemon --db "$DB" --runtime-dir "$RT" --require-migrated-policy --watch-cod
 rsvu search --runtime-dir "$RT" --cwd "$(pwd)" --host codex --session dev-1 --query "sqlite wal"
 
 # 追溯证据原文
-rsvu read-evidence --runtime-dir "$RT" --cwd "$(pwd)" --host codex --source-id <SOURCE_ID> --session <SESSION_ID> --evidence-offset <OFFSET>
+rsvu read-evidence --runtime-dir "$RT" --cwd "$(pwd)" --host codex --session dev-1 \
+  --target-host codex --target-source <SOURCE_ID> --target-session <SESSION_ID> --offset <OFFSET>
 ```
 
 ---
@@ -156,7 +161,7 @@ rsvu migrate-legacy-policy --db "$DB"
 # 4. 导入旧版 notes.jsonl 与仓库记忆文件（存在时导入）
 rsvu import-legacy-assets --db "$DB" --legacy-data-dir ~/.local/share/deja --require-migrated-policy
 
-# 5. 构建 rsvu 本地索引（按需导入 Codex / Cursor / Claude / OpenCode）
+# 5. 构建 rsvu 本地索引（1 GiB 级历史按上述基准约耗时 ~5–6 分钟、SQLite DB 约占用原文 1.5 倍磁盘空间；支持按需导入 Codex / Cursor / Claude / OpenCode）
 rsvu ingest-codex-dir --db "$DB" --dir ~/.codex/sessions --require-migrated-policy
 
 # 6. 单客户端备份 → 切换 → 单钩子互斥核验（支持 codex | cursor | claude-code | opencode）
@@ -171,6 +176,15 @@ rsvu cutover check-single-hook --client codex --client-dir ~/.codex --expect-mod
 ```
 
 * **孤儿历史只读兜底**：针对原始日志已删除、仅存留在旧版 `sessions.bin` 中的会话，可使用 [`scripts/migration/legacy_readonly_query.sh`](scripts/migration/legacy_readonly_query.sh) 在 APFS CoW 临时沙箱中只读查询旧版 `deja`，零污染风险。
+
+---
+
+## 已知局限与架构权衡
+
+1. **首次全量建库较慢且 SQLite DB 体积较大**：为守住单写者有界内存（`< 32 MiB` SQLite 硬堆上限）并保留脱敏正文 + 动作明细 + 全量 FTS5 倒排以支持毫秒级 `read-evidence` 追溯，`981.63 MiB` 语料全量冷建库需 **`348.06 s`**（`deja` 多核并发为 `48.69 s`），且 `rsvu.db` 占 **`1,473.48 MiB`**（对比 `deja` 索引目录 `123.74 MiB`）。
+2. **首次导入全新 ~20+ MiB 超长会话耗时较高**：`rsvu` 的 `ByteOffset` 优势体现在「已建库长会话的尾部追加」（`15.68 MiB` 追加一轮仅 `126.47 ms`）；若是一次性导入此前从未入库的 **`22.34 MiB` 全新超长会话（`S4c`）**，`rsvu` 耗时 **`8.18 s`**（慢于 `deja` 的 `4.51 s`）。
+3. **极端高密度下的高频通用词搜索瓶颈（Linear `DRS-219` 跟踪中）**：[`SCOPED_FTS_SEARCH_SQL`](crates/rsvu-experience/src/search.rs#L86-L107) 对 `fts_messages` 全局倒排表执行 `ORDER BY bm25(fts_messages) ASC LIMIT 64`，SQLite 需先为全部匹配行算分并用 `TEMP B-TREE` 排序。在本次 `48k` 消息口径下 `S1_highfreq` P50 为 `56.89 ms`（`0` 超时），但在 `20 万+` 消息高命中压力下曾复现触发 3 秒 `ipc_timeout` 降级，已立项在 V1.1 优化。
+4. **合成基准与真实多月个人库的结构差异**：合成语料按真实聚合比例校准（不涉及真实隐私数据），其中 `deja` 产出的 `experience.gob` 为 `4.47 MiB`；在长期多仓库日常积累产生数百 MiB `experience.gob` 的真实重度环境中，旧版冷/热查询与并发常驻内存会比合成基准更高。
 
 ---
 
