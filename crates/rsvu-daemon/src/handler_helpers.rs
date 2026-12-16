@@ -2,6 +2,25 @@
 
 use rsvu_core::RsvuError;
 use rsvu_ipc::{IpcError, IpcErrorCode, IpcResponse};
+use rsvu_storage::{StoragePool, read_privacy_migration_state};
+
+use crate::config::DaemonConfig;
+
+pub(crate) fn handle_server_policy_info(config: &DaemonConfig, pool: &StoragePool) -> IpcResponse {
+    let db_path = std::fs::canonicalize(&config.db_path)
+        .unwrap_or_else(|_| config.db_path.clone())
+        .to_string_lossy()
+        .into_owned();
+    let policy_migrated = pool
+        .with_reader(read_privacy_migration_state)
+        .map(|s| s.policy_migrated)
+        .unwrap_or(false);
+    IpcResponse::ServerPolicyInfo {
+        db_path,
+        require_migrated_policy: config.require_migrated_policy,
+        policy_migrated,
+    }
+}
 
 pub(crate) fn handle_hello(
     server_version: &str,

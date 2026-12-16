@@ -184,6 +184,9 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
     if subcmd == "inventory-legacy" {
         return crate::legacy_cmds::run_inventory_legacy(flags);
     }
+    if subcmd == "cutover" {
+        return crate::cutover_cmds::run_cutover(flags);
+    }
     let has_ipc_flag = parse_path_flag(flags, "--socket").is_some()
         || parse_path_flag(flags, "--runtime-dir").is_some();
     let maybe_db = parse_path_flag(flags, "--db");
@@ -230,6 +233,7 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
             })
         }
         "ingest-codex" => run_ingest_codex(&db_path, flags),
+        "ingest-codex-dir" => crate::ingest_dir_cmd::run_ingest_codex_dir(&db_path, flags),
         "ingest-cursor" => run_ingest_cursor(&db_path, flags),
         "ingest-claude" => run_ingest_claude(&db_path, flags),
         "ingest-opencode" => run_ingest_opencode(&db_path, flags),

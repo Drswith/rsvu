@@ -23,7 +23,9 @@ pub use protocol::{
 pub use runtime_paths::{
     RuntimePaths, ensure_private_dir_at, open_private_file_nofollow, write_private_file_nofollow,
 };
-pub use upgrade::{UpgradePolicy, compare_semver, connect_or_upgrade_daemon};
+pub use upgrade::{
+    UpgradePolicy, compare_semver, connect_or_upgrade_daemon, verify_server_policy_info,
+};
 
 /// Validates explicit request context construction.
 ///

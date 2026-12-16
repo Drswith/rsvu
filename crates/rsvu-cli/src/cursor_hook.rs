@@ -230,9 +230,15 @@ fn read_stdin_json_bounded() -> Option<Value> {
 fn classify_event(name: Option<&str>) -> HookKind {
     match name.map(str::trim) {
         Some("preToolUse") | Some("beforeShellExecution") => HookKind::ToolGate,
-        Some("postToolUse") | Some("afterFileEdit") | Some("afterShellExecution") => {
-            HookKind::PostNoop
-        }
+        Some(
+            "sessionStart"
+            | "postToolUse"
+            | "postToolUseFailure"
+            | "afterFileEdit"
+            | "afterShellExecution"
+            | "preCompact"
+            | "sessionEnd",
+        ) => HookKind::PostNoop,
         _ => HookKind::BeforeSubmitPrompt,
     }
 }

@@ -308,6 +308,7 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--allow-cross-project"
             | "--log-stderr"
             | "--require-migrated-policy"
+            | "--overwrite-backup"
     )
 }
 

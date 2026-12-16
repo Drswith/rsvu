@@ -1,0 +1,49 @@
+{
+  "generated_at": "2026-12-16T03:53:52.098948+00:00",
+  "real_ingest_sample": {
+    "files_discovered": 388,
+    "files_selected": 12,
+    "files_ingested": 12,
+    "files_excluded": 0,
+    "files_skipped_unresolvable_scope": 0,
+    "messages_upserted": 236,
+    "actions_upserted": 1,
+    "wall_ms": 680.0,
+    "peak_footprint_mib": 14.891,
+    "sqlite_hard_heap_limit_bytes": 33554432,
+    "db_sessions_total": 13,
+    "db_decisions_total": 10
+  },
+  "canary_telemetry": {
+    "hook_codex_runs": 20,
+    "hook_codex_hits": 20,
+    "hook_codex_wall_ms_p50": 10.0,
+    "hook_codex_wall_ms_p95": 10.0,
+    "hook_codex_peak_mib_max": 1.891,
+    "max_experience_rows_scanned": 0,
+    "max_cache_reloads_by_project": 0,
+    "warm_cache_reloads_delta": 0,
+    "daemon_phys_footprint_mib": 5.035,
+    "mcp_stdio_phys_footprint_mib": 1.755
+  },
+  "gates": {
+    "live_codex_configs_unchanged": true,
+    "live_legacy_store_unchanged": true,
+    "cow_clone_unchanged": true,
+    "isolation_passed": true,
+    "privacy_migration_locked": true,
+    "ingest_codex_dir_under_200_mib": true,
+    "sqlite_hard_heap_limit_enforced": true,
+    "backup_manifest_created": true,
+    "cutover_apply_single_hook_rsvu": true,
+    "codex_toml_valid_and_non_deja_preserved": true,
+    "dual_hook_fail_closed_blocked": true,
+    "live_hook_codex_all_20_hits": true,
+    "warm_cache_reloads_delta_zero": true,
+    "live_mcp_stdio_recall_ok": true,
+    "mcp_stdio_footprint_under_2_mib": true,
+    "rollback_byte_exact_and_legacy_only": true,
+    "legacy_v0255_recall_ok": true
+  },
+  "all_gates_passed": true
+}

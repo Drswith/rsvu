@@ -246,6 +246,8 @@ pub enum IpcRequest {
         /// Explicit caller context (`cwd`, `host`, `session_id`).
         ctx: RequestContext,
     },
+    /// Queries daemon database identity and live privacy migration enforcement status.
+    ServerPolicyInfo,
 }
 
 /// IPC response payloads returned by the daemon.
@@ -320,6 +322,15 @@ pub enum IpcResponse {
         server_version: String,
         /// Negotiated IPC protocol version.
         protocol_version: u32,
+    },
+    /// Authoritative daemon DB path and privacy-migration enforcement state.
+    ServerPolicyInfo {
+        /// Canonicalized SQLite database path served by this daemon.
+        db_path: String,
+        /// Whether this daemon was started with `--require-migrated-policy`.
+        require_migrated_policy: bool,
+        /// Live `privacy_migration_state.policy_migrated` value in SQLite.
+        policy_migrated: bool,
     },
     /// Discriminable IPC error.
     Error(IpcError),

@@ -4,9 +4,8 @@
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::env;
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{RsvuError, sha256_parts};
@@ -21,13 +20,14 @@ use rsvu_ingest::{
 use rsvu_ipc::RuntimePaths;
 use rsvu_storage::{ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule};
 
+use crate::path_guard::resolve_path_strict;
 use crate::query_cmds::{
     has_flag, is_boolean_flag, open_pool_with_budget, parse_memory_profile_flag, parse_path_flag,
     write_json_stdout,
 };
 
 #[derive(Debug, Serialize)]
-struct IsolationConflict {
+pub(crate) struct IsolationConflict {
     target_role: String,
     target_path: String,
     legacy_role: String,
@@ -35,8 +35,8 @@ struct IsolationConflict {
 }
 
 #[derive(Debug, Serialize)]
-struct IsolationReport {
-    isolated: bool,
+pub(crate) struct IsolationReport {
+    pub isolated: bool,
     targets: Vec<(String, String)>,
     legacy_roots: Vec<(String, String)>,
     conflicts: Vec<IsolationConflict>,
@@ -65,14 +65,37 @@ pub(crate) fn run_check_isolation(flags: &[OsString]) -> Result<(), RsvuError> {
         field: "--db",
         reason: "missing required --db <PATH> argument".to_owned(),
     })?;
-    let db_resolved = resolve_path_strict("--db", &raw_db)?;
+    let report = collect_isolation_report(
+        &raw_db,
+        parse_path_flag(flags, "--runtime-dir").as_deref(),
+        parse_path_flag(flags, "--legacy-config-dir").as_deref(),
+        parse_path_flag(flags, "--legacy-data-dir").as_deref(),
+        parse_path_flag(flags, "--legacy-index-dir").as_deref(),
+    )?;
+    write_json_stdout(&report)?;
+    if !report.isolated {
+        return Err(RsvuError::InvalidDomainValue {
+            field: "isolation",
+            reason: "target rsvu directory overlaps legacy deja storage".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_isolation_report(
+    raw_db: &Path,
+    rt_override: Option<&Path>,
+    legacy_cfg: Option<&Path>,
+    legacy_data: Option<&Path>,
+    legacy_idx: Option<&Path>,
+) -> Result<IsolationReport, RsvuError> {
+    let db_resolved = resolve_path_strict("--db", raw_db)?;
     let db_dir = db_resolved
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| db_resolved.clone());
 
-    let rt_override = parse_path_flag(flags, "--runtime-dir");
-    let runtime_paths = RuntimePaths::resolve(rt_override.as_deref())?;
+    let runtime_paths = RuntimePaths::resolve(rt_override)?;
     let rt_resolved = resolve_path_strict("--runtime-dir", &runtime_paths.runtime_dir)?;
 
     let mut targets = vec![
@@ -82,18 +105,18 @@ pub(crate) fn run_check_isolation(flags: &[OsString]) -> Result<(), RsvuError> {
     ];
 
     let mut legacy_candidates: Vec<(String, PathBuf)> = Vec::new();
-    if let Some(p) = parse_path_flag(flags, "--legacy-config-dir") {
-        legacy_candidates.push(("legacy_config".to_owned(), p));
+    if let Some(p) = legacy_cfg {
+        legacy_candidates.push(("legacy_config".to_owned(), p.to_path_buf()));
     } else if let Some(p) = default_legacy_config_dir() {
         legacy_candidates.push(("legacy_config".to_owned(), p));
     }
-    if let Some(p) = parse_path_flag(flags, "--legacy-data-dir") {
-        legacy_candidates.push(("legacy_data".to_owned(), p));
+    if let Some(p) = legacy_data {
+        legacy_candidates.push(("legacy_data".to_owned(), p.to_path_buf()));
     } else if let Some(p) = default_legacy_data_dir() {
         legacy_candidates.push(("legacy_data".to_owned(), p));
     }
-    if let Some(p) = parse_path_flag(flags, "--legacy-index-dir") {
-        legacy_candidates.push(("legacy_index".to_owned(), p));
+    if let Some(p) = legacy_idx {
+        legacy_candidates.push(("legacy_index".to_owned(), p.to_path_buf()));
     } else {
         for (idx, p) in default_legacy_index_dirs().into_iter().enumerate() {
             legacy_candidates.push((format!("legacy_index_{idx}"), p));
@@ -120,7 +143,7 @@ pub(crate) fn run_check_isolation(flags: &[OsString]) -> Result<(), RsvuError> {
         }
     }
 
-    let report = IsolationReport {
+    Ok(IsolationReport {
         isolated: conflicts.is_empty(),
         targets: targets
             .drain(..)
@@ -131,15 +154,7 @@ pub(crate) fn run_check_isolation(flags: &[OsString]) -> Result<(), RsvuError> {
             .map(|(r, p)| (r, p.to_string_lossy().into_owned()))
             .collect(),
         conflicts,
-    };
-    write_json_stdout(&report)?;
-    if !report.isolated {
-        return Err(RsvuError::InvalidDomainValue {
-            field: "isolation",
-            reason: "target rsvu directory overlaps legacy deja storage".to_owned(),
-        });
-    }
-    Ok(())
+    })
 }
 
 pub(crate) fn run_inventory_legacy(flags: &[OsString]) -> Result<(), RsvuError> {
@@ -299,84 +314,6 @@ pub(crate) fn run_import_legacy_assets(
         notes_report,
         repo_memory_report,
     })
-}
-
-fn resolve_path_strict(field: &'static str, path: &Path) -> Result<PathBuf, RsvuError> {
-    if !path.is_absolute() {
-        return Err(RsvuError::InvalidDomainValue {
-            field,
-            reason: "path must be absolute".to_owned(),
-        });
-    }
-    if path.to_str().is_none() {
-        return Err(RsvuError::InvalidDomainValue {
-            field,
-            reason: "path must be valid UTF-8".to_owned(),
-        });
-    }
-    resolve_with_ancestor(path, 0).ok_or_else(|| RsvuError::ScopeUnresolvable {
-        path: path.to_path_buf(),
-        reason: "unable to canonicalize existing ancestor".to_owned(),
-    })
-}
-
-fn resolve_with_ancestor(path: &Path, depth: usize) -> Option<PathBuf> {
-    if depth > 16 {
-        return None;
-    }
-    if let Ok(c) = fs::canonicalize(path) {
-        return Some(c);
-    }
-    let mut cur = path;
-    let mut tail: Vec<OsString> = Vec::new();
-    while let Some(parent) = cur.parent() {
-        match fs::symlink_metadata(cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = fs::read_link(cur).ok()?;
-                let joined = if target.is_absolute() {
-                    target
-                } else {
-                    parent.join(target)
-                };
-                let mut base = resolve_with_ancestor(&joined, depth + 1)?;
-                for part in tail.iter().rev() {
-                    push_normalized(&mut base, part)?;
-                }
-                return Some(base);
-            }
-            Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut base) = fs::canonicalize(parent) {
-            for part in tail.iter().rev() {
-                push_normalized(&mut base, part)?;
-            }
-            return Some(base);
-        }
-        cur = parent;
-    }
-    None
-}
-
-fn push_normalized(base: &mut PathBuf, part: &OsStr) -> Option<()> {
-    match Path::new(part).components().next() {
-        Some(Component::CurDir) => Some(()),
-        Some(Component::ParentDir) => {
-            if !base.pop() {
-                return None;
-            }
-            Some(())
-        }
-        Some(Component::Normal(seg)) => {
-            base.push(seg);
-            Some(())
-        }
-        _ => Some(()),
-    }
 }
 
 fn parse_repeated_path_flags(args: &[OsString], target: &str) -> Vec<PathBuf> {
