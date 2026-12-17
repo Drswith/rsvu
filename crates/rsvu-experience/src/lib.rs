@@ -18,6 +18,7 @@ pub(crate) mod opencode_extract_batch;
 pub(crate) mod opencode_extract_meta;
 pub(crate) mod opencode_extract_purge;
 pub mod privacy;
+pub(crate) mod privacy_dedup;
 pub mod privacy_purge;
 pub(crate) mod privacy_purge_decisions;
 pub(crate) mod privacy_purge_scan;
@@ -52,6 +53,7 @@ pub use model::{
 };
 pub use opencode_extract::{OpencodeExperienceIngestReport, ingest_opencode_sqlite_and_extract};
 pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
+pub use privacy_dedup::purge_host_source_prefix_sessions;
 pub use privacy_purge::{migrate_legacy_privacy_and_purge, purge_excluded_and_forgotten_in_db};
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use search::{

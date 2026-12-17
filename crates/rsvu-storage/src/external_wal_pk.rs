@@ -188,6 +188,9 @@ fn classify_external_batch(
         let mut changes = Vec::new();
         let mut unchanged = Vec::new();
         for row in ext_rows {
+            if matches!(row.pk, SqlKeyValue::None) {
+                continue;
+            }
             let (kind, pi, pt) = row.pk.sql_parts();
             let prev: Option<String> = st
                 .query_row(params![ctx.host, ctx.source_id.as_str(), kind, pi, pt], |r| {

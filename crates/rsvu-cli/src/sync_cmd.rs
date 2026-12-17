@@ -8,12 +8,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rsvu_core::{RsvuError, SessionId, SourceId, TurnSeq, sha256_parts};
 use rsvu_experience::{
     IngestExtractMode, WindowBudget, ingest_cursor_sqlite_and_extract,
-    ingest_opencode_sqlite_and_extract,
+    ingest_opencode_sqlite_and_extract, purge_host_source_prefix_sessions,
 };
 use rsvu_ingest::{
-    CursorIngestOptions, DiscoveredSources, ExclusionPolicy, HostDiscoveryRoots, HostKind,
-    OpencodeIngestOptions, Redactor, discover_host_sources, load_effective_exclusion_policy,
-    load_effective_exclusion_policy_on_conn,
+    CURSOR_HOST, CursorIngestOptions, DiscoveredSources, ExclusionPolicy, HostDiscoveryRoots,
+    HostKind, OpencodeIngestOptions, Redactor, discover_host_sources,
+    load_effective_exclusion_policy, load_effective_exclusion_policy_on_conn,
 };
 use rsvu_storage::{ExternalSyncOutcome, StoragePool, open_readonly_query_connection};
 
@@ -111,8 +111,18 @@ fn execute_sync(
             &mut hosts.cursor,
         )?;
     }
-    if !discovered.cursor_transcript_dirs.is_empty() {
+    if opts.hosts.contains(&HostKind::Cursor)
+        && (!discovered.cursor_dbs.is_empty() || !discovered.cursor_transcript_dirs.is_empty())
+    {
         let covered_cursor = pool.with_reader(load_covered_cursor_sqlite_sessions)?;
+        if !covered_cursor.is_empty() {
+            hosts.cursor.messages_deleted += purge_host_source_prefix_sessions(
+                pool,
+                CURSOR_HOST,
+                "cursor-dir-",
+                &covered_cursor,
+            )?;
+        }
         for dir in &discovered.cursor_transcript_dirs {
             let cfg = make_dir_cfg(
                 dir,

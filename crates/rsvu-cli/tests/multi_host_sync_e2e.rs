@@ -487,5 +487,88 @@ fn sync_host_filter_and_sqlite_busy_defer_never_abort() -> Result<(), Box<dyn st
     assert!(out_cc2.status.success());
     let rep_cc2: Value = serde_json::from_slice(&out_cc2.stdout)?;
     assert_eq!(rep_cc2["messages_upserted"], 0);
+
+    // SQLite supersedes previously indexed `cursor-dir-*` transcripts for the same session.
+    let mig_db = base.join("cursor_precedence.db");
+    let mig_db_s = mig_db.to_string_lossy().into_owned();
+    let cur_home = base.join("cur_mig_home");
+    let enc = |p: &Path| {
+        p.to_string_lossy()
+            .trim_start_matches('/')
+            .replace('/', "-")
+    };
+    let cur_proj_dir = cur_home
+        .join(".cursor/projects")
+        .join(enc(&repo))
+        .join("agent-transcripts/c-live");
+    fs::create_dir_all(&cur_proj_dir)?;
+    fs::write(
+        cur_proj_dir.join("c-live.jsonl"),
+        "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Decided: zxqdupsuperseded\"}]}}\n",
+    )?;
+    let s1 = run_cli(&[
+        "sync",
+        "--db",
+        &mig_db_s,
+        "--host",
+        "cursor",
+        "--home-dir",
+        &cur_home.to_string_lossy(),
+        "--cursor-dir",
+        &cur_home.join(".cursor/projects").to_string_lossy(),
+    ])?;
+    assert!(
+        s1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(
+        !run_search_hits(&mig_db, &repo, "zxqdupsuperseded")?["hits"]
+            .as_array()
+            .ok_or("hits")?
+            .is_empty()
+    );
+
+    let mig_cursor_db = if cfg!(target_os = "macos") {
+        cur_home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+    } else {
+        cur_home.join(".config/Cursor/User/globalStorage/state.vscdb")
+    };
+    setup_cursor_vscdb(&mig_cursor_db, &repo, &gone)?;
+    let s2 = run_cli(&[
+        "sync",
+        "--db",
+        &mig_db_s,
+        "--host",
+        "cursor",
+        "--home-dir",
+        &cur_home.to_string_lossy(),
+    ])?;
+    assert!(
+        s2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    let rep_mig: Value = serde_json::from_slice(&s2.stdout)?;
+    assert!(rep_mig["messages_deleted"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(rep_mig["hosts"]["cursor"]["files_skipped_duplicate"], 1);
+    assert!(
+        run_search_hits(&mig_db, &repo, "zxqdupsuperseded")?["hits"]
+            .as_array()
+            .ok_or("hits")?
+            .is_empty()
+    );
+    assert!(
+        !run_search_hits(&mig_db, &repo, "zxqcursqllive")?["hits"]
+            .as_array()
+            .ok_or("hits")?
+            .is_empty()
+    );
+    let row_cnt: i64 = Connection::open(&mig_db)?.query_row(
+        "SELECT COUNT(*) FROM messages WHERE host = 'cursor' AND session_id = 'c-live'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(row_cnt, 1);
     Ok(())
 }
