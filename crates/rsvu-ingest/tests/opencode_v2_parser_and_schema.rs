@@ -274,6 +274,46 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
     assert!(!staged.redacted_content.contains("sk-ant-api03-"));
     assert!(staged.redacted_content.contains("[REDACTED:"));
     assert_eq!(SessionId::parse("sess-1")?.as_str(), "sess-1");
+
+    // Excluded file:// URL and percent-encoded path attachments must be decoded and rejected.
+    let confidential_dir = repo.join("confidential");
+    std::fs::create_dir_all(&confidential_dir)?;
+    let mut custom_excl = ExclusionPolicy::with_standard_defaults();
+    custom_excl.add_excluded_prefix("excl-conf", confidential_dir.clone());
+    let file_uri = format!(
+        "FILE://localhost{}/report%20one.txt",
+        confidential_dir.display()
+    );
+    let pct_uri = format!("file://{}/%2Essh/id_ed25519?raw=1#frag", repo.display());
+    for (idx, attachment) in [json!({"url": file_uri}), json!({"url": pct_uri})]
+        .into_iter()
+        .enumerate()
+    {
+        let msg_id = MessageId::parse(&format!("msg-excl-{idx}"))?;
+        let part_id = MessageId::parse(&format!("v2m:msg-excl-{idx}"))?;
+        let parsed = parse_opencode_v2_user_message_json(
+            &part_id,
+            &msg_id,
+            &sess_1,
+            Some(1_765_600_020),
+            &json!({"text": "Must not be persisted", "files": [attachment]}).to_string(),
+            None,
+            Some(&repo),
+            1_765_600_100,
+        )
+        .ok_or("expected parsed excluded message")?;
+        let staged_opt = stage_opencode_part(
+            &parsed,
+            &OpencodeIngestOptions::default(),
+            &custom_excl,
+            &Redactor::new_default()?,
+            99,
+        )?;
+        assert!(
+            staged_opt.is_none(),
+            "file:// or percent-encoded excluded attachment must be blocked before staging"
+        );
+    }
     Ok(())
 }
 

@@ -358,13 +358,11 @@ pub fn parse_opencode_v2_user_message_json(
     if let Some(files) = obj.get("files").and_then(Value::as_array) {
         for item in files {
             match item {
-                Value::String(s) if !s.trim().is_empty() => check_paths.push(s.clone()),
+                Value::String(s) => push_normalized_check_path(&mut check_paths, s),
                 Value::Object(map) => {
                     for key in ["path", "filePath", "file_path", "url"] {
-                        if let Some(p) = map.get(key).and_then(Value::as_str)
-                            && !p.trim().is_empty()
-                        {
-                            check_paths.push(p.to_owned());
+                        if let Some(p) = map.get(key).and_then(Value::as_str) {
+                            push_normalized_check_path(&mut check_paths, p);
                         }
                     }
                 }
@@ -383,6 +381,32 @@ pub fn parse_opencode_v2_user_message_json(
         check_paths,
         actions: Vec::new(),
     })
+}
+
+fn push_normalized_check_path(check_paths: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let normalized = format!("file://{}", &base[7..]);
+        if let Some(decoded) = decode_workspace_path(&normalized) {
+            check_paths.push(decoded.to_string_lossy().into_owned());
+        } else {
+            check_paths.push(trimmed.to_owned());
+        }
+        return;
+    }
+    check_paths.push(trimmed.to_owned());
+    if !trimmed.contains("://")
+        && let Some(decoded) = decode_workspace_path(trimmed)
+    {
+        let decoded_str = decoded.to_string_lossy().into_owned();
+        if decoded_str != trimmed {
+            check_paths.push(decoded_str);
+        }
+    }
 }
 
 pub(crate) fn extract_opencode_tool_output_text(state: &serde_json::Map<String, Value>) -> String {

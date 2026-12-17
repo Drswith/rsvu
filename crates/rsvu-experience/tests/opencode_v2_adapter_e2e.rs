@@ -180,7 +180,8 @@ fn opencode_v2_wal_e2e_lifecycle_isolation_move_and_idempotency()
          ('m-a-2', 'oc2-sess-a', 'assistant', 2, 1765600002000, 1765600002000, '{}'),
          ('m-a-3', 'oc2-sess-a', 'assistant', 3, 1765600003000, 1765600003000, ?2),
          ('m-a-4', 'oc2-sess-a', 'user', 4, 1765600004000, 1765600004000, ?3),
-         ('m-a-5', 'oc2-sess-a', 'idle', 5, 1765600005000, 1765600005000, '{\"outcome\":\"completed\"}')",
+         ('m-a-5', 'oc2-sess-a', 'idle', 5, 1765600005000, 1765600005000, '{\"outcome\":\"completed\"}'),
+         ('m-a-6', 'oc2-sess-a', 'user', 6, 1765600006000, 1765600006000, ?4)",
         params![
             json!({"text": "Decided: use keyset pagination v2marker_alpha; token sk-proj-secret1234567890abcdef1234"}).to_string(),
             json!({"content": [
@@ -188,6 +189,7 @@ fn opencode_v2_wal_e2e_lifecycle_isolation_move_and_idempotency()
                 {"type": "text", "text": "Confirmed v2inline_beta works cleanly."}
             ]}).to_string(),
             json!({"text": "Leak check v2ssh_excluded_canary99", "files": [repo_a.join(".ssh/id_rsa").to_string_lossy()]}).to_string(),
+            json!({"text": "Leak check v2fileuri_excluded_canary88", "files": [{"url": format!("file://{}/%2Essh/id_ed25519?raw=1#frag", repo_a.display())}]}).to_string(),
         ],
     )?;
     c.execute(
@@ -254,6 +256,7 @@ fn opencode_v2_wal_e2e_lifecycle_isolation_move_and_idempotency()
     assert_eq!(search_hits(&ro, &repo_a, "v2tool_gamma")?.len(), 1);
     assert!(search_hits(&ro, &repo_a, "v2reasoning_skip")?.is_empty());
     assert!(search_hits(&ro, &repo_a, "v2ssh_excluded_canary99")?.is_empty());
+    assert!(search_hits(&ro, &repo_a, "v2fileuri_excluded_canary88")?.is_empty());
     assert!(search_hits(&ro, &repo_a, "v2repob_zeta")?.is_empty());
     assert!(search_hits(&ro, &repo_a, "v2deleted_eta")?.is_empty());
     assert!(search_hits(&ro, &repo_a, "secret1234567890abcdef1234")?.is_empty());
