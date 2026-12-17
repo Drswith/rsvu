@@ -388,10 +388,16 @@ fn push_normalized_check_path(check_paths: &mut Vec<String>, raw: &str) {
     if trimmed.is_empty() {
         return;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
         let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-        let normalized = format!("file://{}", &base[7..]);
-        if let Some(decoded) = decode_workspace_path(&normalized) {
+        let decoded_opt = base
+            .get(7..)
+            .and_then(|rest| decode_workspace_path(&format!("file://{rest}")));
+        if let Some(decoded) = decoded_opt {
             check_paths.push(decoded.to_string_lossy().into_owned());
         } else {
             check_paths.push(trimmed.to_owned());

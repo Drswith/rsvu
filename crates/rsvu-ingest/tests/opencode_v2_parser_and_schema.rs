@@ -314,6 +314,37 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
             "file:// or percent-encoded excluded attachment must be blocked before staging"
         );
     }
+
+    // Non-ASCII multibyte paths splitting byte offset 7 must never panic.
+    let unicode_msg_id = MessageId::parse("msg-unicode-path")?;
+    let unicode_part_id = MessageId::parse("v2m:msg-unicode-path")?;
+    let parsed_unicode = parse_opencode_v2_user_message_json(
+        &unicode_part_id,
+        &unicode_msg_id,
+        &sess_1,
+        Some(1_765_600_030),
+        &json!({
+            "text": "Non-ASCII attachment check",
+            "files": ["/tmp/报告.txt", {"url": "FILE:///tmp/报告%20目录/note.md"}]
+        })
+        .to_string(),
+        None,
+        Some(&repo),
+        1_765_600_100,
+    )
+    .ok_or("expected parsed unicode attachment message")?;
+    assert!(
+        parsed_unicode
+            .check_paths
+            .iter()
+            .any(|p| p == "/tmp/报告.txt")
+    );
+    assert!(
+        parsed_unicode
+            .check_paths
+            .iter()
+            .any(|p| p == "/tmp/报告 目录/note.md")
+    );
     Ok(())
 }
 
