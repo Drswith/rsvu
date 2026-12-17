@@ -19,6 +19,9 @@ use crate::setup_paths::{
 use crate::sync_cmd::parse_sync_options;
 
 pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
+    if crate::cli_help::has_help_flag(flags) {
+        return crate::cli_help::write_setup_help();
+    }
     let rollback = has_flag(flags, "--rollback");
     let dry_run = has_flag(flags, "--dry-run");
     let from_deja = has_flag(flags, "--from-deja");

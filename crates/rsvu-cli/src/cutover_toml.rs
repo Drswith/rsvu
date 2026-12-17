@@ -124,7 +124,7 @@ pub(crate) fn transform_codex_toml_to_rsvu(
     result
 }
 
-fn segments_match(segs: &[String], prefix: &[&str]) -> bool {
+pub(crate) fn segments_match(segs: &[String], prefix: &[&str]) -> bool {
     segs.len() >= prefix.len()
         && segs
             .iter()
@@ -132,7 +132,7 @@ fn segments_match(segs: &[String], prefix: &[&str]) -> bool {
             .all(|(a, b)| a.as_str() == *b)
 }
 
-fn parse_header_segments(raw: &str) -> Vec<String> {
+pub(crate) fn parse_header_segments(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     for seg in split_dotted_segments(raw) {
         let trimmed = seg.trim();
@@ -180,7 +180,7 @@ fn split_dotted_segments(s: &str) -> Vec<&str> {
     out
 }
 
-fn parse_section_header(code: &str) -> Option<String> {
+pub(crate) fn parse_section_header(code: &str) -> Option<String> {
     if !code.starts_with('[') || !code.ends_with(']') {
         return None;
     }
@@ -195,7 +195,7 @@ fn parse_assignment_key(code: &str) -> Option<String> {
     split_assignment(code).map(|(k, _)| k)
 }
 
-fn split_assignment(code: &str) -> Option<(String, &str)> {
+pub(crate) fn split_assignment(code: &str) -> Option<(String, &str)> {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
@@ -228,7 +228,7 @@ fn split_assignment(code: &str) -> Option<(String, &str)> {
     None
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
@@ -256,7 +256,7 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn brace_bracket_delta(code: &str) -> i32 {
+pub(crate) fn brace_bracket_delta(code: &str) -> i32 {
     let mut delta = 0_i32;
     let mut in_single = false;
     let mut in_double = false;

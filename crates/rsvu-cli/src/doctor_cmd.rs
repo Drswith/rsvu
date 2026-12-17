@@ -64,6 +64,9 @@ pub(crate) struct PrivacyMigrationDiagnostic {
 }
 
 pub(crate) fn run_doctor(flags: &[OsString]) -> Result<(), RsvuError> {
+    if crate::cli_help::has_help_flag(flags) {
+        return crate::cli_help::write_doctor_help();
+    }
     let paths = resolve_setup_paths(flags, false)?;
     let profile = parse_memory_profile_flag(flags)?;
     let require_daemon = has_flag(flags, "--require-daemon");

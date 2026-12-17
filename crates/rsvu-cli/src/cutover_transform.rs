@@ -22,6 +22,7 @@ pub(crate) enum ClientKind {
     Cursor,
     ClaudeCode,
     Opencode,
+    Grok,
 }
 
 impl ClientKind {
@@ -31,10 +32,11 @@ impl ClientKind {
             "cursor" => Ok(Self::Cursor),
             "claude" | "claude-code" => Ok(Self::ClaudeCode),
             "opencode" => Ok(Self::Opencode),
+            "grok" | "grok-build" => Ok(Self::Grok),
             other => Err(RsvuError::InvalidDomainValue {
                 field: "--client",
                 reason: format!(
-                    "unknown client '{other}', expected codex|cursor|claude-code|opencode"
+                    "unknown client '{other}', expected codex|cursor|claude-code|opencode|grok"
                 ),
             }),
         }
@@ -46,11 +48,18 @@ impl ClientKind {
             Self::Cursor => "cursor",
             Self::ClaudeCode => "claude-code",
             Self::Opencode => "opencode",
+            Self::Grok => "grok",
         }
     }
 
-    pub(crate) const fn all() -> [Self; 4] {
-        [Self::Codex, Self::Cursor, Self::ClaudeCode, Self::Opencode]
+    pub(crate) const fn all() -> [Self; 5] {
+        [
+            Self::Codex,
+            Self::Cursor,
+            Self::ClaudeCode,
+            Self::Opencode,
+            Self::Grok,
+        ]
     }
 
     pub(crate) const fn isolation_role(self) -> &'static str {
@@ -59,6 +68,7 @@ impl ClientKind {
             Self::Cursor => "rsvu_client_cursor",
             Self::ClaudeCode => "rsvu_client_claude_code",
             Self::Opencode => "rsvu_client_opencode",
+            Self::Grok => "rsvu_client_grok",
         }
     }
 
@@ -68,6 +78,12 @@ impl ClientKind {
             Self::Cursor => &["mcp.json", "hooks.json"],
             Self::ClaudeCode => &["settings.json"],
             Self::Opencode => &["opencode.json", "plugins/deja.js"],
+            Self::Grok => &[
+                "config.toml",
+                "user-settings.json",
+                "hooks/deja.json",
+                "hooks/rsvu.json",
+            ],
         }
     }
 }
@@ -217,12 +233,23 @@ where
             }
             prompt_hook_present = rsvu_mcp > 0;
         }
+        ClientKind::Grok => {
+            let (lm, lh, rm, rh, prompt_ok) =
+                crate::cutover_grok::inspect_grok_client(&mut read_rel, &mut exists_rel)?;
+            legacy_mcp += lm;
+            legacy_hook += lh;
+            rsvu_mcp += rm;
+            rsvu_hook += rh;
+            prompt_hook_present = prompt_ok;
+        }
     }
 
     let legacy_active = legacy_mcp + legacy_hook > 0;
     let rsvu_active = rsvu_mcp + rsvu_hook > 0;
     let rsvu_prompt_hook_active = match client {
-        ClientKind::Codex | ClientKind::Cursor => prompt_hook_present && rsvu_mcp > 0,
+        ClientKind::Codex | ClientKind::Cursor | ClientKind::Grok => {
+            prompt_hook_present && rsvu_mcp > 0
+        }
         ClientKind::ClaudeCode | ClientKind::Opencode => prompt_hook_present,
     };
     Ok(SingleHookAudit {
@@ -308,6 +335,9 @@ pub(crate) fn render_client_cutover(
                 ("opencode.json", Some(new_oc)),
                 ("plugins/deja.js", None),
             ])
+        }
+        ClientKind::Grok => {
+            crate::cutover_grok::render_grok_cutover(client_dir, target, &bin_str, &mcp_args)
         }
     }
 }
