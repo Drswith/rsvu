@@ -96,14 +96,21 @@ pub(crate) struct SetupRunConfig {
 
 pub(crate) fn run_isolation_preflight(
     paths: &SetupResolvedPaths,
+    clients: &[ClientKind],
 ) -> Result<IsolationReport, RsvuError> {
+    let mut extras: Vec<(&str, &Path)> = vec![("rsvu_backup_root", paths.backup_root.as_path())];
+    for &client in clients {
+        if let Some(dir) = paths.client_dir(client) {
+            extras.push((client.isolation_role(), dir));
+        }
+    }
     let iso = collect_isolation_report_with_extras(
         &paths.db_path,
         Some(&paths.runtime_dir),
         paths.legacy_cfg_dir.as_deref(),
         paths.legacy_data_dir.as_deref(),
         &paths.legacy_idx_roots,
-        &[("rsvu_backup_root", &paths.backup_root)],
+        &extras,
     )?;
     if !iso.isolated {
         return Err(RsvuError::InvalidDomainValue {
@@ -159,6 +166,7 @@ pub(crate) fn preview_clients_cutover(
         db_path: paths.db_path.clone(),
         project_cwd: project_cwd.map(Path::to_path_buf),
         discovery_home: paths.explicit_home_dir.clone(),
+        source_overrides: paths.source_overrides.clone(),
     };
     let mut out = Vec::with_capacity(targets.len());
     for &client in targets {
@@ -388,6 +396,7 @@ fn apply_one_client(
         rsvu_bin: &paths.rsvu_bin,
         project_cwd: project_cwd.map(Path::to_path_buf),
         discovery_home: paths.explicit_home_dir.clone(),
+        source_overrides: paths.source_overrides.clone(),
         legacy_cfg,
         legacy_data,
         legacy_idx_roots,

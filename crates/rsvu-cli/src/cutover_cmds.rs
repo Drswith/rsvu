@@ -48,6 +48,7 @@ pub(crate) struct CutoverApplyParams<'a> {
     pub rsvu_bin: &'a Path,
     pub project_cwd: Option<PathBuf>,
     pub discovery_home: Option<PathBuf>,
+    pub source_overrides: Vec<(&'static str, PathBuf)>,
     pub legacy_cfg: Option<&'a Path>,
     pub legacy_data: Option<&'a Path>,
     pub legacy_idx_roots: &'a [PathBuf],
@@ -170,6 +171,7 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
     let legacy_idx_roots: Vec<PathBuf> = parse_path_flag(flags, "--legacy-index-dir")
         .into_iter()
         .collect();
+    let source_overrides = crate::setup_paths::parse_source_watch_overrides(flags)?;
 
     let rep = execute_apply_for_client(&CutoverApplyParams {
         client,
@@ -180,6 +182,7 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
         rsvu_bin: &raw_bin,
         project_cwd,
         discovery_home,
+        source_overrides,
         legacy_cfg: legacy_cfg.as_deref(),
         legacy_data: legacy_data.as_deref(),
         legacy_idx_roots: &legacy_idx_roots,
@@ -203,14 +206,17 @@ pub(crate) fn execute_apply_for_client(
         });
     }
 
-    // Gate 1: storage isolation against legacy deja paths.
+    // Gate 1: storage isolation against legacy deja paths (including client destination).
     let iso = collect_isolation_report_with_extras(
         params.db_path,
         Some(params.rt_dir),
         params.legacy_cfg,
         params.legacy_data,
         params.legacy_idx_roots,
-        &[("rsvu_backup_root", params.raw_backup_dir)],
+        &[
+            ("rsvu_backup_root", params.raw_backup_dir),
+            (client.isolation_role(), client_dir),
+        ],
     )?;
     if !iso.isolated {
         return Err(RsvuError::InvalidDomainValue {
@@ -253,6 +259,7 @@ pub(crate) fn execute_apply_for_client(
         db_path: db_resolved,
         project_cwd: params.project_cwd.clone(),
         discovery_home: params.discovery_home.clone(),
+        source_overrides: params.source_overrides.clone(),
     };
     let updates = render_client_cutover(client, client_dir, &target)?;
     let pre_audit = inspect_rendered_cutover(client, client_dir, &updates)?;

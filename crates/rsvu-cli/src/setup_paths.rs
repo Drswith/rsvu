@@ -27,6 +27,7 @@ pub(crate) struct SetupResolvedPaths {
     pub backup_root: PathBuf,
     pub rsvu_bin: PathBuf,
     pub discovery_roots: HostDiscoveryRoots,
+    pub source_overrides: Vec<(&'static str, PathBuf)>,
     pub legacy_cfg_dir: Option<PathBuf>,
     pub legacy_data_dir: Option<PathBuf>,
     pub legacy_idx_dir: Option<PathBuf>,
@@ -122,20 +123,16 @@ pub(crate) fn resolve_setup_paths(
         Some(home) => HostDiscoveryRoots::from_home(home.clone()),
         None => HostDiscoveryRoots::from_env(),
     };
-    if let Some(p) = parse_abs_opt(flags, "--codex-dir")? {
-        discovery_roots.codex_dir = Some(p);
-    }
-    if let Some(p) = parse_abs_opt(flags, "--claude-dir")? {
-        discovery_roots.claude_dir = Some(p);
-    }
-    if let Some(p) = parse_abs_opt(flags, "--cursor-db")? {
-        discovery_roots.cursor_db = Some(p);
-    }
-    if let Some(p) = parse_abs_opt(flags, "--cursor-dir")? {
-        discovery_roots.cursor_transcript_dirs = vec![p];
-    }
-    if let Some(p) = parse_abs_opt(flags, "--opencode-db")? {
-        discovery_roots.opencode_db = Some(p);
+    let source_overrides = parse_source_watch_overrides(flags)?;
+    for (watch_flag, path) in &source_overrides {
+        match *watch_flag {
+            "--watch-codex-dir" => discovery_roots.codex_dir = Some(path.clone()),
+            "--watch-claude-dir" => discovery_roots.claude_dir = Some(path.clone()),
+            "--watch-cursor-db" => discovery_roots.cursor_db = Some(path.clone()),
+            "--watch-cursor-dir" => discovery_roots.cursor_transcript_dirs = vec![path.clone()],
+            "--watch-opencode-db" => discovery_roots.opencode_db = Some(path.clone()),
+            _ => {}
+        }
     }
 
     let (legacy_cfg_dir, legacy_data_dir, legacy_idx_dir, legacy_idx_roots) = resolve_legacy_dirs(
@@ -164,6 +161,7 @@ pub(crate) fn resolve_setup_paths(
         backup_root,
         rsvu_bin,
         discovery_roots,
+        source_overrides,
         legacy_cfg_dir,
         legacy_data_dir,
         legacy_idx_dir,
@@ -217,6 +215,25 @@ pub(crate) fn parse_selected_clients(
         });
     }
     Ok(Some(selected))
+}
+
+pub(crate) fn parse_source_watch_overrides(
+    flags: &[OsString],
+) -> Result<Vec<(&'static str, PathBuf)>, RsvuError> {
+    const SOURCE_FLAG_MAP: [(&str, &str); 5] = [
+        ("--codex-dir", "--watch-codex-dir"),
+        ("--claude-dir", "--watch-claude-dir"),
+        ("--cursor-db", "--watch-cursor-db"),
+        ("--cursor-dir", "--watch-cursor-dir"),
+        ("--opencode-db", "--watch-opencode-db"),
+    ];
+    let mut out = Vec::new();
+    for (src_flag, watch_flag) in SOURCE_FLAG_MAP {
+        if let Some(path) = parse_abs_opt(flags, src_flag)? {
+            out.push((watch_flag, path));
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn default_rsvu_db_under_home(home: &Path) -> PathBuf {

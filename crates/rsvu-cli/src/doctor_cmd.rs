@@ -126,13 +126,18 @@ pub(crate) fn collect_doctor_report(
     };
 
     // 2. Physical storage isolation check against legacy deja directories.
+    let mut iso_extras: Vec<(&str, &std::path::Path)> =
+        vec![("rsvu_backup_root", paths.backup_root.as_path())];
+    for (client, dir) in &paths.client_dirs {
+        iso_extras.push((client.isolation_role(), dir.as_path()));
+    }
     let iso = collect_isolation_report_with_extras(
         &paths.db_path,
         Some(&paths.runtime_dir),
         paths.legacy_cfg_dir.as_deref(),
         paths.legacy_data_dir.as_deref(),
         &paths.legacy_idx_roots,
-        &[("rsvu_backup_root", &paths.backup_root)],
+        &iso_extras,
     )?;
     if !iso.isolated {
         critical_issues.push(format!(

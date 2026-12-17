@@ -880,3 +880,434 @@ fn setup_and_doctor_reject_backup_root_overlapping_legacy_dirs()
     assert!(!bad_db.exists());
     Ok(())
 }
+
+#[test]
+fn setup_doctor_and_cutover_reject_overlapping_client_dirs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("client-iso-home");
+    let leg_cfg = home.join(".config/deja");
+    let leg_idx = home.join(".cache/deja");
+    let leg_idx_vu = home.join(".cache/deja-vu");
+    fs::create_dir_all(&leg_cfg)?;
+    fs::create_dir_all(&leg_idx)?;
+    fs::create_dir_all(&leg_idx_vu)?;
+    fs::write(leg_cfg.join("config.toml"), b"exclude_projects = []\n")?;
+    let sentinel = leg_idx.join("config.toml");
+    fs::write(&sentinel, b"# legacy marker must stay untouched\n")?;
+
+    let home_s = home.to_string_lossy().into_owned();
+    let leg_idx_s = leg_idx.to_string_lossy().into_owned();
+    let leg_idx_vu_s = leg_idx_vu.to_string_lossy().into_owned();
+    let setup_res = Command::new(rsvu_bin())
+        .args([
+            "setup",
+            "--clients",
+            "codex",
+            "--codex-client-dir",
+            &leg_idx_s,
+            "--skip-sync",
+            "--home-dir",
+            &home_s,
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        !setup_res.status.success(),
+        "setup must reject overlapping client_dir"
+    );
+    assert_eq!(
+        fs::read(&sentinel)?,
+        b"# legacy marker must stay untouched\n"
+    );
+    assert!(!leg_idx.join("hooks.json").exists());
+
+    let doc_res = Command::new(rsvu_bin())
+        .args([
+            "doctor",
+            "--home-dir",
+            &home_s,
+            "--codex-client-dir",
+            &leg_idx_vu_s,
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        !doc_res.status.success(),
+        "doctor must fail when a client_dir overlaps legacy deja dirs"
+    );
+    let doc_j: Value = serde_json::from_slice(&doc_res.stdout)?;
+    assert_eq!(doc_j["overall_ok"], false);
+    assert_eq!(doc_j["storage_isolation"]["isolated"], false);
+
+    // Direct `cutover apply` must also fail closed at Gate 1 when `--client-dir` overlaps legacy.
+    let db = tmp.path().join("safe/rsvu.db");
+    let rt = tmp.path().join("safe-rt");
+    let bak = tmp.path().join("safe-bak");
+    fs::create_dir_all(&rt)?;
+    run_ok_raw(&[
+        "migrate-legacy-policy",
+        "--db",
+        &db.to_string_lossy(),
+        "--legacy-config-dir",
+        &leg_cfg.to_string_lossy(),
+        "--legacy-index-dir",
+        &leg_idx_s,
+    ])?;
+    run_ok_raw(&[
+        "cutover",
+        "backup",
+        "--client",
+        "codex",
+        "--client-dir",
+        &leg_idx_s,
+        "--backup-dir",
+        &bak.to_string_lossy(),
+    ])?;
+    let apply_res = Command::new(rsvu_bin())
+        .args([
+            "cutover",
+            "apply",
+            "--client",
+            "codex",
+            "--client-dir",
+            &leg_idx_s,
+            "--backup-dir",
+            &bak.to_string_lossy(),
+            "--db",
+            &db.to_string_lossy(),
+            "--runtime-dir",
+            &rt.to_string_lossy(),
+            "--rsvu-bin",
+            rsvu_bin(),
+            "--legacy-config-dir",
+            &leg_cfg.to_string_lossy(),
+            "--legacy-index-dir",
+            &leg_idx_s,
+        ])
+        .output()?;
+    assert!(
+        !apply_res.status.success(),
+        "cutover apply must refuse overlapping --client-dir"
+    );
+    assert_eq!(
+        fs::read(&sentinel)?,
+        b"# legacy marker must stay untouched\n"
+    );
+    Ok(())
+}
+
+struct SocketShutdownGuard {
+    socket_path: std::path::PathBuf,
+}
+
+impl Drop for SocketShutdownGuard {
+    fn drop(&mut self) {
+        if let Ok(mut ipc) =
+            rsvu_ipc::IpcClient::connect(&self.socket_path, Duration::from_millis(800))
+        {
+            let _ = ipc.call(rsvu_ipc::IpcRequest::DrainAndStop { timeout_ms: 1500 });
+        }
+    }
+}
+
+#[test]
+fn setup_forwards_source_overrides_to_mcp_and_daemon() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("override-home");
+    let repo = home.join("work/override-repo");
+    init_git_repo(&repo)?;
+    let repo_s = repo.to_string_lossy().into_owned();
+
+    // Seed legacy cfg so `--from-deja` marks privacy migrated.
+    let leg_cfg = home.join(".config/deja");
+    fs::create_dir_all(&leg_cfg)?;
+    fs::write(leg_cfg.join("config.toml"), b"exclude_projects = []\n")?;
+
+    // Client dirs for codex & cursor so both MCP configs are rendered.
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".cursor"))?;
+
+    // Default codex dir inside home contains an ignored session that must NOT replace override.
+    let default_codex_dir = home.join(".codex/sessions");
+    fs::create_dir_all(&default_codex_dir)?;
+    fs::write(
+        default_codex_dir.join("rollout-default.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-10T01:00:00Z",
+                "payload": { "id": "codex-default-ign", "cwd": repo_s.as_str() }
+            }),
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-10T01:00:05Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Confirmed rule: zxqdefaultignored01 never picked up." }]
+                }
+            }),
+        ),
+    )?;
+
+    // Explicit `--codex-dir` outside `home`.
+    let custom_codex_dir = tmp.path().join("custom-codex-sessions");
+    fs::create_dir_all(&custom_codex_dir)?;
+    fs::write(
+        custom_codex_dir.join("rollout-init.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-10T01:10:00Z",
+                "payload": { "id": "codex-custom-init", "cwd": repo_s.as_str() }
+            }),
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-10T01:10:05Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Confirmed decision: zxqcustominit01 from override source." }]
+                }
+            }),
+        ),
+    )?;
+
+    let home_s = home.to_string_lossy().into_owned();
+    let custom_codex_s = custom_codex_dir.to_string_lossy().into_owned();
+    let setup_rep = run_ok_json(&[
+        "setup",
+        "--from-deja",
+        "--home-dir",
+        &home_s,
+        "--clients",
+        "codex,cursor",
+        "--codex-dir",
+        &custom_codex_s,
+        "--project-cwd",
+        &repo_s,
+        "--json",
+    ])?;
+    let db_path = setup_rep["db_path"]
+        .as_str()
+        .ok_or("missing db_path in setup output")?;
+
+    let codex_toml = fs::read_to_string(home.join(".codex/config.toml"))?;
+    assert!(
+        codex_toml.contains("--watch-codex-dir"),
+        "codex config.toml missing --watch-codex-dir: {codex_toml}"
+    );
+    assert!(
+        codex_toml.contains(custom_codex_s.as_str()),
+        "codex config.toml missing custom codex path: {codex_toml}"
+    );
+
+    let cursor_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json"))?)?;
+    let rendered_args: Vec<String> = cursor_mcp["mcpServers"]["rsvu"]["args"]
+        .as_array()
+        .ok_or("missing cursor mcpServers.rsvu.args")?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned).ok_or("non-string mcp arg"))
+        .collect::<Result<_, _>>()?;
+    assert!(rendered_args.iter().any(|a| a == "--watch-codex-dir"));
+    assert!(rendered_args.iter().any(|a| a == &custom_codex_s));
+
+    // Launch `rsvu` using the exact rendered MCP args and verify live daemon watches `custom_codex_dir`.
+    let mut mcp_child = Command::new(rsvu_bin())
+        .args(&rendered_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut mcp_stdin = mcp_child.stdin.take().ok_or("missing mcp stdin")?;
+    let mcp_stdout = mcp_child.stdout.take().ok_or("missing mcp stdout")?;
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for line in BufReader::new(mcp_stdout).lines().map_while(Result::ok) {
+            if !line.trim().is_empty() && tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let call_mcp = |stdin: &mut std::process::ChildStdin,
+                    payload: &Value|
+     -> Result<Value, Box<dyn std::error::Error>> {
+        writeln!(stdin, "{}", serde_json::to_string(payload)?)?;
+        stdin.flush()?;
+        let raw = rx.recv_timeout(Duration::from_secs(8))?;
+        Ok(serde_json::from_str(&raw)?)
+    };
+
+    let init_resp = call_mcp(
+        &mut mcp_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "drs216-e2e", "version": "0.1" }
+            }
+        }),
+    )?;
+    assert_eq!(init_resp["id"], 1);
+
+    let doc_live = run_ok_json(&[
+        "doctor",
+        "--home-dir",
+        &home_s,
+        "--require-daemon",
+        "--json",
+    ])?;
+    let sock_str = doc_live["socket_path"]
+        .as_str()
+        .ok_or("missing socket_path in doctor output")?;
+    let _daemon_guard = SocketShutdownGuard {
+        socket_path: std::path::PathBuf::from(sock_str),
+    };
+
+    // Initial sync must have indexed `zxqcustominit01` and ignored default home codex dir.
+    let init_hits = call_mcp(
+        &mut mcp_stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "rsvu_search", "arguments": { "query": "zxqcustominit01", "limit": 5 } }
+        }),
+    )?;
+    assert!(
+        !init_hits["result"]["structuredContent"]["hits"]
+            .as_array()
+            .ok_or("missing hits array")?
+            .is_empty()
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    fs::write(
+        custom_codex_dir.join("rollout-live.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-10T01:20:00Z",
+                "payload": { "id": "codex-custom-live", "cwd": repo_s.as_str() }
+            }),
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-10T01:20:05Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Confirmed rule: zxqcustomoverridelive02 caught by watched override." }]
+                }
+            }),
+        ),
+    )?;
+    fs::write(
+        default_codex_dir.join("rollout-default-late.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-10T01:21:00Z",
+                "payload": { "id": "codex-default-late", "cwd": repo_s.as_str() }
+            }),
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-10T01:21:05Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "Confirmed rule: zxqdefaultlateignored02 must remain excluded." }]
+                }
+            }),
+        ),
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seq = 10_i64;
+    loop {
+        seq += 1;
+        let resp = call_mcp(
+            &mut mcp_stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": seq,
+                "method": "tools/call",
+                "params": {
+                    "name": "rsvu_search",
+                    "arguments": { "query": "zxqcustomoverridelive02", "limit": 5 }
+                }
+            }),
+        )?;
+        let hits = resp["result"]["structuredContent"]["hits"]
+            .as_array()
+            .ok_or("missing structuredContent.hits")?;
+        if !hits.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "timed out waiting for MCP-spawned daemon to ingest --codex-dir override".into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    let ign_search = run_ok_json(&[
+        "search",
+        "--db",
+        db_path,
+        "--cwd",
+        &repo_s,
+        "--host",
+        "codex",
+        "--session",
+        "e2e-check",
+        "--query",
+        "zxqdefaultignored01",
+        "--json",
+    ])?;
+    assert!(
+        ign_search["hits"]
+            .as_array()
+            .ok_or("missing search hits")?
+            .is_empty(),
+        "default home codex dir must not be synced when --codex-dir override is active"
+    );
+    let ign_late = run_ok_json(&[
+        "search",
+        "--db",
+        db_path,
+        "--cwd",
+        &repo_s,
+        "--host",
+        "codex",
+        "--session",
+        "e2e-check",
+        "--query",
+        "zxqdefaultlateignored02",
+        "--json",
+    ])?;
+    assert!(
+        ign_late["hits"]
+            .as_array()
+            .ok_or("missing late search hits")?
+            .is_empty(),
+        "default home codex dir must not be watched when --codex-dir override is active"
+    );
+
+    drop(mcp_stdin);
+    let _ = mcp_child.wait();
+    Ok(())
+}

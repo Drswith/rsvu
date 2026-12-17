@@ -30,14 +30,13 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
     let selected_opt = parse_selected_clients(flags)?;
     let explicit_clients = selected_opt.is_some();
 
-    let isolation = run_isolation_preflight(&paths)?;
-
     if rollback {
         let targets = match selected_opt {
             Some(list) => list,
             None => {
                 let found = detect_clients_with_backups(&paths.backup_root);
                 if found.is_empty() {
+                    let _ = run_isolation_preflight(&paths, &[])?;
                     return Err(RsvuError::NotFound {
                         resource: "cutover_backup",
                     });
@@ -45,6 +44,7 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
                 found
             }
         };
+        let isolation = run_isolation_preflight(&paths, &targets)?;
         let rollbacks = rollback_clients(&paths, &targets, dry_run)?;
         let report = SetupReport {
             dry_run,
@@ -66,6 +66,13 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
     }
 
     let targets = selected_opt.unwrap_or_else(|| detect_present_client_dirs(&paths));
+    let all_clients = crate::cutover_transform::ClientKind::all();
+    let iso_clients = if explicit_clients {
+        targets.as_slice()
+    } else {
+        &all_clients
+    };
+    let isolation = run_isolation_preflight(&paths, iso_clients)?;
     let project_cwd = parse_abs_opt(flags, "--project-cwd")?;
     let notes_file_override = parse_path_flag(flags, "--notes-file");
     let extra_prefixes = parse_repeated_path_flags(flags, "--extra-exclude-prefix");

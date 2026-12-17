@@ -55,6 +55,7 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
                     parsed.auto_discover_sources,
                     parsed.home_dir.as_deref(),
                     parsed.external_poll_ms,
+                    &parsed.watch_overrides,
                 ))
             } else {
                 None
@@ -76,6 +77,7 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
                     parsed.auto_discover_sources,
                     parsed.home_dir.as_deref(),
                     parsed.external_poll_ms,
+                    &parsed.watch_overrides,
                 )
             });
             (sock, spawn)
@@ -182,6 +184,7 @@ fn build_spawn_config(
     auto_discover_sources: bool,
     home_dir: Option<&std::path::Path>,
     external_poll_ms: Option<u64>,
+    watch_overrides: &[(&'static str, PathBuf)],
 ) -> SpawnUpgradeConfig {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rsvu"));
     let mut daemon_args = vec![
@@ -209,6 +212,10 @@ fn build_spawn_config(
         daemon_args.push("--external-poll-ms".to_owned());
         daemon_args.push(poll_ms.to_string());
     }
+    for (flag, path) in watch_overrides {
+        daemon_args.push((*flag).to_owned());
+        daemon_args.push(path.to_string_lossy().into_owned());
+    }
     SpawnUpgradeConfig {
         runtime_paths: paths,
         daemon_bin: exe,
@@ -233,6 +240,7 @@ struct McpCliArgs {
     auto_discover_sources: bool,
     home_dir: Option<PathBuf>,
     external_poll_ms: Option<u64>,
+    watch_overrides: Vec<(&'static str, PathBuf)>,
 }
 
 fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
@@ -254,6 +262,14 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
     let mut auto_discover_sources = false;
     let mut home_dir: Option<PathBuf> = None;
     let mut external_poll_ms: Option<u64> = None;
+    let mut watch_overrides: Vec<(&'static str, PathBuf)> = Vec::new();
+    const WATCH_FLAGS: [&str; 5] = [
+        "--watch-codex-dir",
+        "--watch-claude-dir",
+        "--watch-cursor-dir",
+        "--watch-cursor-db",
+        "--watch-opencode-db",
+    ];
 
     let mut i = 0_usize;
     while i < args.len() {
@@ -302,6 +318,22 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
             "--external-poll-ms" => {
                 let s = next.to_str().ok_or("invalid_external_poll_ms")?;
                 external_poll_ms = Some(s.parse::<u64>().map_err(|_| "invalid_external_poll_ms")?);
+            }
+            "--watch-codex-dir"
+            | "--watch-claude-dir"
+            | "--watch-cursor-dir"
+            | "--watch-cursor-db"
+            | "--watch-opencode-db" => {
+                let p = PathBuf::from(next);
+                if !p.is_absolute() {
+                    return Err("watch_path_must_be_absolute");
+                }
+                let static_flag = WATCH_FLAGS
+                    .iter()
+                    .copied()
+                    .find(|&f| f == flag)
+                    .ok_or("unknown_flag")?;
+                watch_overrides.push((static_flag, p));
             }
             "--host" => {
                 let s = next.to_str().ok_or("non_utf8_host")?;
@@ -402,6 +434,7 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
         auto_discover_sources,
         home_dir,
         external_poll_ms,
+        watch_overrides,
     })
 }
 

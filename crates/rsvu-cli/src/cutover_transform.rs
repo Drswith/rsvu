@@ -53,6 +53,15 @@ impl ClientKind {
         [Self::Codex, Self::Cursor, Self::ClaudeCode, Self::Opencode]
     }
 
+    pub(crate) const fn isolation_role(self) -> &'static str {
+        match self {
+            Self::Codex => "rsvu_client_codex",
+            Self::Cursor => "rsvu_client_cursor",
+            Self::ClaudeCode => "rsvu_client_claude_code",
+            Self::Opencode => "rsvu_client_opencode",
+        }
+    }
+
     pub(crate) fn managed_relative_files(self) -> &'static [&'static str] {
         match self {
             Self::Codex => &["config.toml", "hooks.json"],
@@ -70,6 +79,7 @@ pub(crate) struct CutoverTargetConfig {
     pub db_path: PathBuf,
     pub project_cwd: Option<PathBuf>,
     pub discovery_home: Option<PathBuf>,
+    pub source_overrides: Vec<(&'static str, PathBuf)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -318,6 +328,10 @@ fn build_mcp_args(target: &CutoverTargetConfig, host: &str) -> Vec<String> {
     if let Some(ref home) = target.discovery_home {
         args.push("--home-dir".to_owned());
         args.push(home.to_string_lossy().into_owned());
+    }
+    for (flag, path) in &target.source_overrides {
+        args.push((*flag).to_owned());
+        args.push(path.to_string_lossy().into_owned());
     }
     if let Some(ref cwd) = target.project_cwd {
         args.push("--cwd".to_owned());
