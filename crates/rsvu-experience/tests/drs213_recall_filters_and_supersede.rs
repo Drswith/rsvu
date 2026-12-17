@@ -702,3 +702,77 @@ fn note_rejects_excluded_path_references_before_persistence()
     );
     Ok(())
 }
+
+#[test]
+fn cross_project_recall_preserves_action_backed_matches() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let repo_a = tmp.path().join("repo-act-a");
+    let repo_b = tmp.path().join("repo-act-b");
+    std::fs::create_dir_all(&repo_a)?;
+    std::fs::create_dir_all(&repo_b)?;
+    let scope_b = rsvu_core::resolve_scope(&repo_b)?;
+    let db_path = tmp.path().join("xproj-action.db");
+    let (pool, ro) = open_test_pool(&db_path)?;
+
+    pool.with_writer(|conn| {
+        let tx = conn.transaction().map_err(seed_err)?;
+        tx.execute(
+            "INSERT INTO sessions (host, source_id, session_id, repo_id, worktree_id, subpath, started_at, updated_at, pending_recompute)
+             VALUES ('codex', 'src-xb', 'sess-act-b', ?1, ?2, NULL, 1000, 1000, 0)",
+            params![scope_b.repo_id.as_str(), scope_b.worktree_id.as_str()],
+        )
+        .map_err(seed_err)?;
+        tx.execute(
+            "INSERT INTO messages (host, source_id, session_id, message_id, repo_id, worktree_id, turn_seq, role, created_at, byte_offset, byte_len, content_hash, redacted_content, summary)
+             VALUES ('codex', 'src-xb', 'sess-act-b', 'm-xb', ?1, ?2, 0, 'assistant', 1000, 0, 20, 'hxb', 'Run the verification suite now.', 'Run the verification suite now.')",
+            params![scope_b.repo_id.as_str(), scope_b.worktree_id.as_str()],
+        )
+        .map_err(seed_err)?;
+        tx.execute(
+            "INSERT INTO actions (host, source_id, session_id, action_id, repo_id, worktree_id, turn_seq, action_kind, rel_path, command_name, exit_code, reverted, evidence_offset, created_at)
+             VALUES ('codex', 'src-xb', 'sess-act-b', 'act-xb', ?1, ?2, 0, 'command', NULL, 'cargo test --locked', 0, 0, 0, 1000)",
+            params![scope_b.repo_id.as_str(), scope_b.worktree_id.as_str()],
+        )
+        .map_err(seed_err)?;
+        tx.commit().map_err(seed_err)?;
+        Ok(())
+    })?;
+
+    let scoped_b = recall_with_conn(
+        &ro,
+        &RecallQueryRequest {
+            cwd: repo_b,
+            host: "cli".to_owned(),
+            session_id: SessionId::parse("cli-xb")?,
+            query: "cargo".to_owned(),
+            limit: 10,
+            offset: 0,
+            include_global_rules: true,
+            allow_cross_project: false,
+            harness_filter: None,
+            since_unix: None,
+        },
+    )?;
+    assert_eq!(scoped_b.hits.len(), 1);
+    assert_eq!(scoped_b.hits[0].session_id.as_str(), "sess-act-b");
+
+    let xproj = recall_with_conn(
+        &ro,
+        &RecallQueryRequest {
+            cwd: repo_a,
+            host: "cli".to_owned(),
+            session_id: SessionId::parse("cli-xa")?,
+            query: "cargo".to_owned(),
+            limit: 10,
+            offset: 0,
+            include_global_rules: true,
+            allow_cross_project: true,
+            harness_filter: None,
+            since_unix: None,
+        },
+    )?;
+    assert_eq!(xproj.hits.len(), 1);
+    assert_eq!(xproj.hits[0].session_id.as_str(), "sess-act-b");
+    Ok(())
+}

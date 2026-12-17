@@ -13,6 +13,7 @@ use crate::search_fts::{
     FTS_BOUNDED_WINDOW, FTS_RESULT_LIMIT, SCOPE_FALLBACK_WINDOW, is_high_df_fts_query,
     is_search_stop_term, map_fts_sql_err, quote_fts_term,
 };
+use crate::search_summary::ExactQueryLiterals;
 
 macro_rules! xproj_msg_filter_sql {
     ($host_p:literal, $since_p:literal, $glob_p:literal) => {
@@ -178,4 +179,51 @@ pub(crate) fn query_cross_project_fts_bounded(
         }
     }
     Ok(out)
+}
+
+const XPROJ_ACTION_LOOKUP_SQL: &str = concat!(
+    "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
+            m.created_at, m.redacted_content, m.role, s.subpath, m.repo_id, m.worktree_id
+     FROM actions a
+     CROSS JOIN messages m
+       ON m.host = a.host AND m.source_id = a.source_id
+      AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
+      AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
+     LEFT JOIN sessions s
+       ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
+     WHERE ((?1 != '' AND (a.rel_path = ?1 OR a.rel_path LIKE '%' || ?1))
+         OR (?2 != '' AND a.command_name LIKE ?2))\n",
+    xproj_msg_filter_sql!("?3", "?4", "?5"),
+    "\n     ORDER BY a.created_at DESC, m.id DESC
+     LIMIT 16"
+);
+
+pub(crate) fn query_cross_project_action_messages(
+    conn: &Connection,
+    lits: &ExactQueryLiterals,
+    include_global_rules: bool,
+    harness_norm: Option<&str>,
+    since_unix: Option<i64>,
+) -> Result<Vec<MsgRowTuple>, RsvuError> {
+    if lits.paths.is_empty() && lits.commands.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path_pat = lits.paths.first().cloned().unwrap_or_default();
+    let cmd_like = lits
+        .commands
+        .first()
+        .map(|c| format!("%{}%", c.replace('%', "")))
+        .unwrap_or_default();
+    let glob_i64 = i64::from(include_global_rules);
+    let mut st = conn
+        .prepare(XPROJ_ACTION_LOOKUP_SQL)
+        .map_err(|e| map_fts_sql_err("recall_xproj_action_prep", e))?;
+    let rows = st
+        .query_map(
+            params![path_pat, cmd_like, harness_norm, since_unix, glob_i64],
+            decode_msg_tuple,
+        )
+        .map_err(|e| map_fts_sql_err("recall_xproj_action_query", e))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| map_fts_sql_err("recall_xproj_action_row", e))
 }

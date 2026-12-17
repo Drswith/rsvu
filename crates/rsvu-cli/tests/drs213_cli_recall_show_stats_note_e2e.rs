@@ -576,3 +576,69 @@ fn cli_recall_show_stats_note_isolation_redaction_and_forget_e2e()
 
     Ok(())
 }
+
+#[test]
+fn positional_delimiter_prevents_flag_injection_in_recall_and_note()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo_a = tmp.path().join("repo-delim-a");
+    let repo_b = tmp.path().join("repo-delim-b");
+    fs::create_dir_all(&repo_a)?;
+    fs::create_dir_all(&repo_b)?;
+    let db = tmp.path().join("delim.db");
+    let db_str = db.to_string_lossy().into_owned();
+    let repo_a_str = repo_a.to_string_lossy().into_owned();
+    let repo_b_str = repo_b.to_string_lossy().into_owned();
+
+    let _ = run_cli_json(&["init-db", "--db", &db_str], &[])?;
+    let note_b = run_cli_json(
+        &[
+            "note",
+            "--db",
+            &db_str,
+            "--cwd",
+            &repo_b_str,
+            "--repo",
+            "--json",
+            "literal --all marker in repo B",
+        ],
+        &[],
+    )?;
+    assert_eq!(note_b["scope_kind"], "repo");
+
+    // Passing `-- literal --all` must NOT treat `--all` as cross-project option.
+    let recall_a = run_cli_json(
+        &[
+            "recall",
+            "--db",
+            &db_str,
+            "--cwd",
+            &repo_a_str,
+            "--json",
+            "--",
+            "literal",
+            "--all",
+        ],
+        &[],
+    )?;
+    assert_eq!(recall_a["hits"].as_array().ok_or("hits")?.len(), 0);
+
+    // Passing `-- literal --global` must NOT promote note to global scope.
+    let note_a = run_cli_json(
+        &[
+            "note",
+            "--db",
+            &db_str,
+            "--cwd",
+            &repo_a_str,
+            "--json",
+            "--",
+            "literal",
+            "--global",
+        ],
+        &[],
+    )?;
+    assert_eq!(note_a["scope_kind"], "repo");
+    assert_eq!(note_a["summary_text"], "literal --global");
+    Ok(())
+}

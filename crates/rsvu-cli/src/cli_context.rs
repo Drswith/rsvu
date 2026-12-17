@@ -225,4 +225,32 @@ mod tests {
         assert_eq!(pos, vec!["cargo test".to_owned(), "--literal".to_owned()]);
         Ok(())
     }
+
+    #[test]
+    fn flag_scanner_stops_at_positional_delimiter() {
+        use crate::query_cmds::{has_flag, parse_path_flag, parse_str_flag};
+        let args: Vec<OsString> = [
+            "--cwd",
+            "/tmp/repo",
+            "--",
+            "literal",
+            "--all",
+            "--global",
+            "--db",
+            "/tmp/other.db",
+            "--host",
+            "other",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            parse_path_flag(&args, "--cwd"),
+            Some(PathBuf::from("/tmp/repo"))
+        );
+        assert_eq!(parse_path_flag(&args, "--db"), None);
+        assert_eq!(parse_str_flag(&args, "--host"), None);
+        assert!(!has_flag(&args, "--all"));
+        assert!(!has_flag(&args, "--global"));
+    }
 }

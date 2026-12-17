@@ -12,7 +12,7 @@ use crate::recall::{RecallHit, RecallQueryRequest, extract_recall_tokens};
 use crate::recall_format::normalize_harness_alias;
 use crate::recall_fts::query_scoped_fts_candidates_filtered;
 use crate::recall_sql::{MsgRowTuple, query_recent_messages};
-use crate::recall_xproj::query_cross_project_fts_bounded;
+use crate::recall_xproj::{query_cross_project_action_messages, query_cross_project_fts_bounded};
 use crate::search::SearchHitKind;
 use crate::search_fts::MsgDedupKey;
 use crate::search_rank::{CandidateSignalMeta, lookup_action_matched_messages};
@@ -49,6 +49,7 @@ pub(crate) fn append_message_candidates(
             query_terms,
             exact_lits,
             true,
+            false,
             covered_msgs,
             ranked,
         );
@@ -70,6 +71,26 @@ pub(crate) fn append_message_candidates(
             query_terms,
             exact_lits,
             false,
+            false,
+            covered_msgs,
+            ranked,
+        );
+        let act_rows = query_cross_project_action_messages(
+            conn,
+            exact_lits,
+            req.include_global_rules,
+            harness_norm,
+            req.since_unix,
+        )?;
+        push_msg_rows(
+            act_rows,
+            forgotten,
+            harness_norm,
+            req.since_unix,
+            query_terms,
+            exact_lits,
+            false,
+            true,
             covered_msgs,
             ranked,
         );
@@ -170,6 +191,7 @@ fn push_msg_rows(
     query_terms: &HashSet<String>,
     exact_lits: &ExactQueryLiterals,
     empty_query: bool,
+    from_action: bool,
     covered_msgs: &mut HashSet<MsgDedupKey>,
     ranked: &mut Vec<(RecallHit, CandidateSignalMeta)>,
 ) {
@@ -197,7 +219,9 @@ fn push_msg_rows(
         if !covered_msgs.insert(key) {
             continue;
         }
-        let score = if empty_query {
+        let score = if from_action {
+            28
+        } else if empty_query {
             16
         } else {
             let msg_terms = extract_recall_tokens(&body);
@@ -232,7 +256,7 @@ fn push_msg_rows(
                 created_at: ts,
                 subpath,
                 worktree_id: Some(w_str),
-                has_action_match: false,
+                has_action_match: from_action,
             },
         ));
     }

@@ -338,6 +338,9 @@ fn parse_repeated_os_flags(args: &[OsString], target: &str) -> Vec<OsString> {
             i += 1;
             continue;
         };
+        if tok == "--" {
+            break;
+        }
         if is_boolean_flag(tok) {
             i += 1;
             continue;
