@@ -47,6 +47,10 @@ impl ClientKind {
         }
     }
 
+    pub(crate) const fn all() -> [Self; 4] {
+        [Self::Codex, Self::Cursor, Self::ClaudeCode, Self::Opencode]
+    }
+
     pub(crate) fn managed_relative_files(self) -> &'static [&'static str] {
         match self {
             Self::Codex => &["config.toml", "hooks.json"],

@@ -38,11 +38,11 @@ pub(crate) struct BackupManifest {
 }
 
 #[derive(Debug, Serialize)]
-struct CutoverBackupReport {
-    client: String,
-    files_backed_up: usize,
-    files_absent: usize,
-    manifest_sha256: String,
+pub(crate) struct CutoverBackupReport {
+    pub client: String,
+    pub files_backed_up: usize,
+    pub files_absent: usize,
+    pub manifest_sha256: String,
 }
 
 pub(crate) fn canonical_dir_sha256(dir: &Path) -> Result<String, RsvuError> {
@@ -58,8 +58,24 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
             field: "--backup-dir",
             reason: "missing required --backup-dir <DIR> argument".to_owned(),
         })?;
-    reject_user_symlinks_in_path("--backup-dir", &raw_backup)?;
-    let backup_dir = resolve_path_strict("--backup-dir", &raw_backup)?;
+    let rep = execute_backup(
+        client,
+        &client_dir,
+        &raw_backup,
+        has_flag(flags, "--overwrite-backup"),
+    )?;
+    write_json_stdout(&rep)
+}
+
+pub(crate) fn execute_backup(
+    client: ClientKind,
+    client_dir: &Path,
+    raw_backup: &Path,
+    overwrite: bool,
+) -> Result<CutoverBackupReport, RsvuError> {
+    ensure_existing_real_dir("--client-dir", client_dir)?;
+    reject_user_symlinks_in_path("--backup-dir", raw_backup)?;
+    let backup_dir = resolve_path_strict("--backup-dir", raw_backup)?;
     let manifest_path = backup_dir.join("manifest.sha256.json");
 
     if symlink_exists(&backup_dir)? {
@@ -68,7 +84,7 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
             reason: "refusing symlinked backup directory".to_owned(),
         });
     }
-    if fs::symlink_metadata(&manifest_path).is_ok() && !has_flag(flags, "--overwrite-backup") {
+    if fs::symlink_metadata(&manifest_path).is_ok() && !overwrite {
         return Err(RsvuError::InvalidDomainValue {
             field: "--backup-dir",
             reason: "backup manifest already exists; pass --overwrite-backup to replace".to_owned(),
@@ -84,7 +100,7 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
     let mut files_absent = 0_usize;
 
     for rel in client.managed_relative_files() {
-        ensure_relative_path_no_symlinks(&client_dir, Path::new(rel))?;
+        ensure_relative_path_no_symlinks(client_dir, Path::new(rel))?;
         ensure_relative_path_no_symlinks(&files_dir, Path::new(rel))?;
         let src = client_dir.join(rel);
         let dst = files_dir.join(rel);
@@ -135,7 +151,7 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
     let manifest = BackupManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         client: client.as_str().to_owned(),
-        client_dir_sha256: canonical_dir_sha256(&client_dir)?,
+        client_dir_sha256: canonical_dir_sha256(client_dir)?,
         created_at_unix: now_unix_secs(),
         files: entries,
     };
@@ -146,7 +162,7 @@ pub(crate) fn run_backup(flags: &[OsString]) -> Result<(), RsvuError> {
     let manifest_sha256 = sha256_parts(&[&manifest_bytes]);
     write_atomic_file(&manifest_path, &manifest_bytes, Some(0o600))?;
 
-    write_json_stdout(&CutoverBackupReport {
+    Ok(CutoverBackupReport {
         client: client.as_str().to_owned(),
         files_backed_up,
         files_absent,
@@ -356,8 +372,13 @@ pub(crate) fn parse_existing_real_dir(
         field,
         reason: format!("missing required {field} <DIR> argument"),
     })?;
-    reject_user_symlinks_in_path(field, &raw)?;
-    let meta = fs::symlink_metadata(&raw).map_err(|e| RsvuError::Storage {
+    ensure_existing_real_dir(field, &raw)?;
+    Ok(raw)
+}
+
+pub(crate) fn ensure_existing_real_dir(field: &'static str, raw: &Path) -> Result<(), RsvuError> {
+    reject_user_symlinks_in_path(field, raw)?;
+    let meta = fs::symlink_metadata(raw).map_err(|e| RsvuError::Storage {
         category: "client_dir_stat",
         detail: e.kind().to_string(),
     })?;
@@ -367,7 +388,7 @@ pub(crate) fn parse_existing_real_dir(
             reason: format!("{field} must be a real directory, not a symlink"),
         });
     }
-    Ok(raw)
+    Ok(())
 }
 
 pub(crate) fn ensure_relative_path_no_symlinks(base: &Path, rel: &Path) -> Result<(), RsvuError> {

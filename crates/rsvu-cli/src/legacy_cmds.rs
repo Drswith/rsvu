@@ -14,11 +14,13 @@ use rsvu_experience::{
     migrate_legacy_privacy_and_purge,
 };
 use rsvu_ingest::{
-    Redactor, collect_legacy_privacy_bundle, inventory_legacy_clone,
+    ExclusionPolicy, Redactor, collect_legacy_privacy_bundle, inventory_legacy_clone,
     load_effective_exclusion_policy,
 };
 use rsvu_ipc::RuntimePaths;
-use rsvu_storage::{ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule};
+use rsvu_storage::{
+    ExclusionRuleKind, ForgottenSessionRecord, PersistedExclusionRule, StoragePool,
+};
 
 use crate::path_guard::resolve_path_strict;
 use crate::query_cmds::{
@@ -37,27 +39,27 @@ pub(crate) struct IsolationConflict {
 #[derive(Debug, Serialize)]
 pub(crate) struct IsolationReport {
     pub isolated: bool,
-    targets: Vec<(String, String)>,
-    legacy_roots: Vec<(String, String)>,
-    conflicts: Vec<IsolationConflict>,
+    pub targets: Vec<(String, String)>,
+    pub legacy_roots: Vec<(String, String)>,
+    pub conflicts: Vec<IsolationConflict>,
 }
 
 #[derive(Debug, Serialize)]
-struct MigratePolicyReport {
-    policy_migrated: bool,
-    migrated_at: i64,
-    legacy_config_sha256: String,
-    rules_persisted: usize,
-    tombstones_persisted: usize,
-    purged_existing_messages: usize,
-    exclude_projects: Vec<String>,
-    exclude_harnesses: Vec<String>,
+pub(crate) struct MigratePolicyReport {
+    pub policy_migrated: bool,
+    pub migrated_at: i64,
+    pub legacy_config_sha256: String,
+    pub rules_persisted: usize,
+    pub tombstones_persisted: usize,
+    pub purged_existing_messages: usize,
+    pub exclude_projects: Vec<String>,
+    pub exclude_harnesses: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
-struct ImportAssetsCliReport {
-    notes_report: LegacyAssetImportReport,
-    repo_memory_report: LegacyAssetImportReport,
+pub(crate) struct ImportAssetsCliReport {
+    pub notes_report: LegacyAssetImportReport,
+    pub repo_memory_report: LegacyAssetImportReport,
 }
 
 pub(crate) fn run_check_isolation(flags: &[OsString]) -> Result<(), RsvuError> {
@@ -207,15 +209,32 @@ pub(crate) fn run_migrate_legacy_policy(
     } else {
         raw_idx
     };
+    let extra_prefixes = parse_repeated_path_flags(flags, "--extra-exclude-prefix");
+    let extra_harnesses = parse_repeated_str_flags(flags, "--extra-exclude-harness");
+    let extra_forget = parse_repeated_str_flags(flags, "--extra-forget");
+    let rep = execute_migrate_legacy_policy(
+        &pool,
+        cfg_dir.as_deref(),
+        idx_dir.as_deref(),
+        &extra_prefixes,
+        &extra_harnesses,
+        &extra_forget,
+    )?;
+    write_json_stdout(&rep)
+}
+
+pub(crate) fn execute_migrate_legacy_policy(
+    pool: &StoragePool,
+    cfg_dir: Option<&Path>,
+    idx_dir: Option<&Path>,
+    extra_prefixes: &[PathBuf],
+    extra_harnesses: &[String],
+    extra_forget: &[String],
+) -> Result<MigratePolicyReport, RsvuError> {
     let now_unix = now_unix_secs();
+    let (mut bundle, cfg_summary) = collect_legacy_privacy_bundle(cfg_dir, idx_dir, now_unix)?;
 
-    let (mut bundle, cfg_summary) =
-        collect_legacy_privacy_bundle(cfg_dir.as_deref(), idx_dir.as_deref(), now_unix)?;
-
-    for (idx, p) in parse_repeated_path_flags(flags, "--extra-exclude-prefix")
-        .into_iter()
-        .enumerate()
-    {
+    for (idx, p) in extra_prefixes.iter().enumerate() {
         let pat = p.to_string_lossy().into_owned();
         if !pat.trim().is_empty() {
             bundle.exclusion_rules.push(PersistedExclusionRule {
@@ -227,10 +246,7 @@ pub(crate) fn run_migrate_legacy_policy(
             });
         }
     }
-    for (idx, h) in parse_repeated_str_flags(flags, "--extra-exclude-harness")
-        .into_iter()
-        .enumerate()
-    {
+    for (idx, h) in extra_harnesses.iter().enumerate() {
         let pat = h.trim().to_ascii_lowercase();
         if !pat.is_empty() {
             bundle.exclusion_rules.push(PersistedExclusionRule {
@@ -242,7 +258,7 @@ pub(crate) fn run_migrate_legacy_policy(
             });
         }
     }
-    for spec in parse_repeated_str_flags(flags, "--extra-forget") {
+    for spec in extra_forget {
         let (host, sid) = match spec.split_once(':') {
             Some((h, s)) if !h.trim().is_empty() && !s.trim().is_empty() => {
                 (h.trim().to_ascii_lowercase(), s.trim().to_owned())
@@ -266,14 +282,14 @@ pub(crate) fn run_migrate_legacy_policy(
         &bundle.tombstones,
     );
     let (state, purged) = migrate_legacy_privacy_and_purge(
-        &pool,
+        pool,
         &bundle.exclusion_rules,
         &bundle.tombstones,
         &final_sha,
         now_unix,
     )?;
 
-    write_json_stdout(&MigratePolicyReport {
+    Ok(MigratePolicyReport {
         policy_migrated: state.policy_migrated,
         migrated_at: state.migrated_at,
         legacy_config_sha256: state.legacy_config_sha256,
@@ -294,36 +310,48 @@ pub(crate) fn run_import_legacy_assets(
     let require_migrated = has_flag(flags, "--require-migrated-policy");
     let exclusion = load_effective_exclusion_policy(&pool, require_migrated)?;
     let redactor = Redactor::new_default()?;
-    let now_unix = now_unix_secs();
 
     let notes_path = parse_path_flag(flags, "--notes-file")
         .or_else(|| parse_path_flag(flags, "--legacy-data-dir").map(|dir| dir.join("notes.jsonl")));
+    let repos = parse_repeated_path_flags(flags, "--repo");
+    let rep =
+        execute_import_legacy_assets(&pool, &exclusion, &redactor, notes_path.as_deref(), &repos)?;
+    write_json_stdout(&rep)
+}
+
+pub(crate) fn execute_import_legacy_assets(
+    pool: &StoragePool,
+    exclusion: &ExclusionPolicy,
+    redactor: &Redactor,
+    notes_path: Option<&Path>,
+    repos: &[PathBuf],
+) -> Result<ImportAssetsCliReport, RsvuError> {
+    let now_unix = now_unix_secs();
     let notes_report = match notes_path {
-        Some(p) => import_legacy_notes_jsonl(&pool, &p, &exclusion, &redactor, now_unix)?,
+        Some(p) => import_legacy_notes_jsonl(pool, p, exclusion, redactor, now_unix)?,
         None => LegacyAssetImportReport::default(),
     };
 
-    let repos = parse_repeated_path_flags(flags, "--repo");
     let repo_memory_report = if repos.is_empty() {
         LegacyAssetImportReport::default()
     } else {
-        import_legacy_repo_memory_jsonl(&pool, &repos, &exclusion, &redactor, now_unix)?
+        import_legacy_repo_memory_jsonl(pool, repos, exclusion, redactor, now_unix)?
     };
 
-    write_json_stdout(&ImportAssetsCliReport {
+    Ok(ImportAssetsCliReport {
         notes_report,
         repo_memory_report,
     })
 }
 
-fn parse_repeated_path_flags(args: &[OsString], target: &str) -> Vec<PathBuf> {
+pub(crate) fn parse_repeated_path_flags(args: &[OsString], target: &str) -> Vec<PathBuf> {
     parse_repeated_os_flags(args, target)
         .into_iter()
         .map(PathBuf::from)
         .collect()
 }
 
-fn parse_repeated_str_flags(args: &[OsString], target: &str) -> Vec<String> {
+pub(crate) fn parse_repeated_str_flags(args: &[OsString], target: &str) -> Vec<String> {
     parse_repeated_os_flags(args, target)
         .into_iter()
         .filter_map(|v| v.to_str().map(str::to_owned))
@@ -359,21 +387,21 @@ fn parse_repeated_os_flags(args: &[OsString], target: &str) -> Vec<OsString> {
     out
 }
 
-fn default_legacy_config_dir() -> Option<PathBuf> {
+pub(crate) fn default_legacy_config_dir() -> Option<PathBuf> {
     if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("deja"));
     }
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("deja"))
 }
 
-fn default_legacy_data_dir() -> Option<PathBuf> {
+pub(crate) fn default_legacy_data_dir() -> Option<PathBuf> {
     if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("deja"));
     }
     env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share").join("deja"))
 }
 
-fn default_legacy_index_dirs() -> Vec<PathBuf> {
+pub(crate) fn default_legacy_index_dirs() -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {

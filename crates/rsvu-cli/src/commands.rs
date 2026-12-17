@@ -187,6 +187,12 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
     if subcmd == "cutover" {
         return crate::cutover_cmds::run_cutover(flags);
     }
+    if subcmd == "doctor" {
+        return crate::doctor_cmd::run_doctor(flags);
+    }
+    if subcmd == "setup" {
+        return crate::setup_cmd::run_setup(flags);
+    }
     if subcmd == "recall" {
         return crate::recall_cmd::run_recall(flags);
     }

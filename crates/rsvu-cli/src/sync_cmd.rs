@@ -45,15 +45,22 @@ pub(crate) struct SyncCliOptions {
 }
 
 pub(crate) fn run_sync(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuError> {
-    let started = Instant::now();
     let opts = parse_sync_options(flags)?;
+    let report = execute_sync_options(db_path, &opts)?;
+    write_json_stdout(&report)
+}
+
+pub(crate) fn execute_sync_options(
+    db_path: &Path,
+    opts: &SyncCliOptions,
+) -> Result<SyncReport, RsvuError> {
+    let started = Instant::now();
     let discovered = discover_host_sources(&opts.roots, Some(&opts.hosts));
 
     if opts.dry_run {
         let (exclusion, covered_cursor) =
             load_dry_run_context(db_path, opts.require_migrated_policy)?;
-        let report = execute_dry_run(started, &opts, &discovered, &exclusion, &covered_cursor)?;
-        return write_json_stdout(&report);
+        return execute_dry_run(started, opts, &discovered, &exclusion, &covered_cursor);
     }
 
     let pool = open_pool_with_budget(db_path, opts.memory_profile.budget())?;
@@ -66,16 +73,15 @@ pub(crate) fn run_sync(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuErr
     )
     .unwrap_or(0);
 
-    let report = execute_sync(
+    execute_sync(
         started,
         &pool,
         &exclusion,
         &redactor,
         now_unix,
-        &opts,
+        opts,
         &discovered,
-    )?;
-    write_json_stdout(&report)
+    )
 }
 
 fn execute_sync(
@@ -351,7 +357,7 @@ fn hash_source_id(prefix: &str, canonical_path: &Path) -> Result<SourceId, RsvuE
     SourceId::parse(&format!("{prefix}-{}", &digest[..16]))
 }
 
-fn parse_sync_options(flags: &[OsString]) -> Result<SyncCliOptions, RsvuError> {
+pub(crate) fn parse_sync_options(flags: &[OsString]) -> Result<SyncCliOptions, RsvuError> {
     let dry_run = has_flag(flags, "--dry-run");
     let require_migrated_policy = has_flag(flags, "--require-migrated-policy");
     let hosts = parse_host_filter_flags(flags)?;

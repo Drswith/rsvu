@@ -1,0 +1,798 @@
+//! End-to-end sandbox acceptance tests for `DRS-216`:
+//! `rsvu doctor`, `rsvu setup --from-deja` (`--dry-run`, idempotency, mid-cutover rollback),
+//! 4-host real sync/search/hook/recall, legacy zero-mutation verification, and `--rollback`.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rsvu_core::sha256_parts;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+fn rsvu_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_rsvu")
+}
+
+struct DaemonGuard {
+    child: Child,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_daemon_for_home(
+    db: &Path,
+    rt: &Path,
+    home: &Path,
+) -> Result<DaemonGuard, Box<dyn std::error::Error>> {
+    let sock = rt.join("rsvu.sock");
+    let child = Command::new(rsvu_bin())
+        .args([
+            "daemon",
+            "--db",
+            &db.to_string_lossy(),
+            "--runtime-dir",
+            &rt.to_string_lossy(),
+            "--home-dir",
+            &home.to_string_lossy(),
+            "--auto-discover-sources",
+            "--require-migrated-policy",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut guard = DaemonGuard { child };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(status) = guard.child.try_wait()? {
+            return Err(format!("daemon exited prematurely with {status}").into());
+        }
+        if sock.exists() {
+            return Ok(guard);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err("daemon socket readiness timed out".into())
+}
+
+fn run_ok_raw(args: &[&str]) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let out = Command::new(rsvu_bin()).args(args).output()?;
+    assert!(
+        out.status.success(),
+        "rsvu {args:?} failed ({}): stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out)
+}
+
+fn run_ok_json(args: &[&str]) -> Result<Value, Box<dyn std::error::Error>> {
+    let out = run_ok_raw(args)?;
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn run_hook_stdin(
+    args: &[&str],
+    stdin_payload: &Value,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut child = Command::new(rsvu_bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(serde_json::to_string(stdin_payload)?.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "hook {args:?} failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out)
+}
+
+fn snapshot_tree(root: &Path) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if !dir.exists() {
+            continue;
+        }
+        for ent in fs::read_dir(&dir)? {
+            let ent = ent?;
+            let p = ent.path();
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned();
+            let meta = fs::symlink_metadata(&p)?;
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                let bytes = fs::read(&p)?;
+                out.insert(rel, sha256_parts(&[&bytes]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn init_git_repo(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(dir)?;
+    let st = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()?;
+    assert!(st.success(), "git init failed at {}", dir.display());
+    Ok(())
+}
+
+fn seed_four_host_sources(
+    home: &Path,
+    repo_ok: &Path,
+    repo_excl: &Path,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let repo_ok_s = repo_ok.to_string_lossy();
+    let repo_excl_s = repo_excl.to_string_lossy();
+
+    // 1. Codex CLI JSONL (live + excluded repo)
+    let codex_dir = home.join(".codex/sessions/2026/12");
+    fs::create_dir_all(&codex_dir)?;
+    let codex_live = codex_dir.join("rollout-live.jsonl");
+    let codex_turn1 = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-10T01:00:00Z",
+            "payload": { "id": "codex-e2e-live", "cwd": repo_ok_s.as_ref() }
+        }),
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-10T01:00:05Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Confirmed decision: always keep zxqcodexe2e wal checkpoint isolated." }]
+            }
+        }),
+    );
+    fs::write(&codex_live, &codex_turn1)?;
+    fs::write(
+        codex_dir.join("rollout-excl.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-10T01:01:00Z",
+                "payload": { "id": "codex-e2e-excl", "cwd": repo_excl_s.as_ref() }
+            }),
+            json!({
+                "type": "response_item",
+                "timestamp": "2026-12-10T01:01:05Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "zxqexclmarker999 private note" }]
+                }
+            }),
+        ),
+    )?;
+
+    // 2. Claude Code JSONL
+    let claude_dir = home.join(".claude/projects/demo-proj");
+    fs::create_dir_all(&claude_dir)?;
+    fs::write(
+        claude_dir.join("claude-e2e.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "sessionId": "claude-e2e-live",
+                "cwd": repo_ok_s.as_ref(),
+                "timestamp": "2026-12-10T02:00:00Z",
+                "uuid": "cm-1",
+                "message": { "role": "user", "content": "Decided: use zxqclaudee2e sandbox pool cleanly." }
+            })
+        ),
+    )?;
+
+    // 3. Cursor SQLite state.vscdb
+    let cursor_db = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+    } else {
+        home.join(".config/Cursor/User/globalStorage/state.vscdb")
+    };
+    if let Some(p) = cursor_db.parent() {
+        fs::create_dir_all(p)?;
+    }
+    {
+        let c = Connection::open(&cursor_db)?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL; CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+        )?;
+        c.execute(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+            params![
+                "composerData:cur-e2e",
+                json!({ "workspacePath": repo_ok_s.as_ref() }).to_string()
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+            params![
+                "bubbleId:cur-e2e:b1",
+                json!({ "type": 1, "text": "Confirmed rule: zxqcursore2e single hook active", "createdAt": 1_765_500_000_000_i64 }).to_string()
+            ],
+        )?;
+    }
+
+    // 4. OpenCode v2 SQLite
+    let oc_db = home.join(".local/share/opencode/opencode.db");
+    if let Some(p) = oc_db.parent() {
+        fs::create_dir_all(p)?;
+    }
+    {
+        let c = Connection::open(&oc_db)?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL);
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT NOT NULL, path TEXT, time_created INTEGER NOT NULL);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(message_id, ordinal));",
+        )?;
+        c.execute(
+            "INSERT INTO project (id, worktree) VALUES ('p-e2e', ?1)",
+            params![repo_ok_s.as_ref()],
+        )?;
+        c.execute(
+            "INSERT INTO session_v2 (id, project_id, directory, path, time_created) VALUES ('oc-e2e-live', 'p-e2e', ?1, NULL, 1765600000000)",
+            params![repo_ok_s.as_ref()],
+        )?;
+        c.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, data) VALUES ('om-1', 'oc-e2e-live', 'user', 1, 1765600001000, ?1)",
+            params![json!({ "text": "Decided: zxqopencodev2e2e short readonly poll" }).to_string()],
+        )?;
+        c.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, data) VALUES ('om-1', 'oc-e2e-live', 0, 'text', NULL, 1765600001000, ?1)",
+            params![json!({ "text": "Decided: zxqopencodev2e2e short readonly poll" }).to_string()],
+        )?;
+    }
+
+    Ok(codex_live)
+}
+
+fn seed_legacy_deja_and_clients(
+    home: &Path,
+    repo_ok: &Path,
+    repo_excl: &Path,
+) -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>> {
+    let leg_cfg = home.join(".config/deja");
+    let leg_data = home.join(".local/share/deja");
+    let leg_idx = home.join(".cache/deja");
+    for d in [&leg_cfg, &leg_data, &leg_idx] {
+        fs::create_dir_all(d)?;
+    }
+    fs::write(
+        leg_cfg.join("config.toml"),
+        format!("exclude_projects = [\"{}\"]\n", repo_excl.to_string_lossy()),
+    )?;
+    fs::write(
+        leg_data.join("notes.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "ts": "2026-12-01",
+                "project": repo_ok.to_string_lossy(),
+                "title": "LegacySetupNote",
+                "text": "Always keep zxqlegacynotee2e secret Bearer sk-openaiLegacyToken1234567890abcdef rotated",
+                "kind": "decision",
+                "state": "active"
+            })
+        ),
+    )?;
+    fs::write(leg_idx.join("sentinel.bin"), b"DEJA_CACHE_IMMUTABLE_V0255")?;
+
+    fs::create_dir_all(repo_ok.join(".deja"))?;
+    fs::write(
+        repo_ok.join(".deja/memory.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "id": "rm-e2e-1",
+                "kind": "decision",
+                "text": "LegacyRepoRule zxqrepomeme2e prefer explicit scopes",
+                "files": ["src/main.rs"],
+                "date": "2026-12-02"
+            })
+        ),
+    )?;
+
+    let codex_dir = home.join(".codex");
+    let cursor_dir = home.join(".cursor");
+    let claude_dir = home.join(".claude");
+    let oc_dir = home.join(".config/opencode");
+    fs::create_dir_all(&codex_dir)?;
+    fs::create_dir_all(&cursor_dir)?;
+    fs::create_dir_all(&claude_dir)?;
+    fs::create_dir_all(oc_dir.join("plugins"))?;
+
+    let mut orig_files = BTreeMap::new();
+    let files: Vec<(&str, std::path::PathBuf, Vec<u8>)> = vec![
+        (
+            "codex/config.toml",
+            codex_dir.join("config.toml"),
+            concat!(
+                "model = \"gpt-5\"\n\n",
+                "[mcp_servers.other_tool]\ncommand = \"/usr/local/bin/other\"\n\n",
+                "[mcp_servers.deja]\ncommand = \"/Users/example/.local/bin/deja\"\nargs = [\"mcp\"]\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+        (
+            "codex/hooks.json",
+            codex_dir.join("hooks.json"),
+            serde_json::to_vec_pretty(&json!({
+                "hooks": {
+                    "UserPromptSubmit": [{
+                        "hooks": [
+                            { "type": "command", "command": "/usr/local/bin/thirdparty-hook", "timeout": 3 },
+                            { "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook hook-prompt", "timeout": 5 }
+                        ]
+                    }]
+                }
+            }))?,
+        ),
+        (
+            "cursor/mcp.json",
+            cursor_dir.join("mcp.json"),
+            serde_json::to_vec_pretty(&json!({
+                "mcpServers": {
+                    "keep_mcp": { "command": "/usr/bin/true", "args": [] },
+                    "deja": { "command": "/Users/example/.local/bin/deja", "args": ["mcp"] }
+                }
+            }))?,
+        ),
+        (
+            "cursor/hooks.json",
+            cursor_dir.join("hooks.json"),
+            serde_json::to_vec_pretty(&json!({
+                "version": 1,
+                "hooks": {
+                    "beforeSubmitPrompt": [
+                        { "command": "/usr/local/bin/cursor-keep" },
+                        { "command": "/Users/example/.config/deja/bin/deja-hook cursor-prompt" }
+                    ]
+                }
+            }))?,
+        ),
+        (
+            "claude/settings.json",
+            claude_dir.join("settings.json"),
+            serde_json::to_vec_pretty(&json!({
+                "env": { "CUSTOM_KEEP": "yes" },
+                "hooks": {
+                    "UserPromptSubmit": [
+                        { "hooks": [{ "type": "command", "command": "/usr/local/bin/claude-keep", "timeout": 3 }] },
+                        { "hooks": [{ "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook claude-prompt", "timeout": 5 }] }
+                    ]
+                }
+            }))?,
+        ),
+        (
+            "opencode/opencode.json",
+            oc_dir.join("opencode.json"),
+            serde_json::to_vec_pretty(&json!({
+                "theme": "default",
+                "mcp": {
+                    "keep_oc": { "type": "local", "command": ["/usr/bin/true"] },
+                    "deja": { "type": "local", "command": ["/Users/example/.local/bin/deja", "mcp"] }
+                }
+            }))?,
+        ),
+        (
+            "opencode/plugins/deja.js",
+            oc_dir.join("plugins/deja.js"),
+            b"// legacy deja plugin bytes\n".to_vec(),
+        ),
+    ];
+
+    for (k, path, content) in files {
+        fs::write(&path, &content)?;
+        orig_files.insert(k.to_owned(), content);
+    }
+    Ok(orig_files)
+}
+
+#[test]
+fn full_deja_setup_from_migration_four_hosts_doctor_and_byte_exact_rollback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    let home = base.join("fake-home");
+    let repo_ok = base.join("repo-ok");
+    let repo_excl = base.join("secret-excl-repo");
+    fs::create_dir_all(&home)?;
+    init_git_repo(&repo_ok)?;
+    init_git_repo(&repo_excl)?;
+
+    let codex_live = seed_four_host_sources(&home, &repo_ok, &repo_excl)?;
+    let orig_clients = seed_legacy_deja_and_clients(&home, &repo_ok, &repo_excl)?;
+
+    let home_s = home.to_string_lossy().into_owned();
+    let repo_ok_s = repo_ok.to_string_lossy().into_owned();
+    let legacy_cfg_before = snapshot_tree(&home.join(".config/deja"))?;
+    let legacy_data_before = snapshot_tree(&home.join(".local/share/deja"))?;
+    let legacy_idx_before = snapshot_tree(&home.join(".cache/deja"))?;
+
+    // 1. Pre-migration `rsvu doctor`.
+    let pre_doc = run_ok_json(&[
+        "doctor",
+        "--home-dir",
+        &home_s,
+        "--repo",
+        &repo_ok_s,
+        "--json",
+    ])?;
+    assert_eq!(pre_doc["overall_ok"], true);
+    assert_eq!(pre_doc["storage_isolation"]["isolated"], true);
+    assert_eq!(pre_doc["privacy_migration"]["db_exists"], false);
+    assert_eq!(pre_doc["daemon"]["reachable"], false);
+    assert_eq!(pre_doc["sqlite_guard"]["heap_guard_verified"], true);
+    assert!(
+        pre_doc["host_sources"]["total_sources"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 4
+    );
+    for c in pre_doc["clients"].as_array().ok_or("clients")? {
+        assert_eq!(c["status"], "legacy_only");
+    }
+
+    // 2. Dry-run preview must perform ZERO disk writes.
+    let dry = run_ok_json(&[
+        "setup",
+        "--from-deja",
+        "--dry-run",
+        "--home-dir",
+        &home_s,
+        "--repo",
+        &repo_ok_s,
+        "--json",
+    ])?;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["isolation"]["isolated"], true);
+    assert_eq!(dry["legacy_preview"]["config_found"], true);
+    assert_eq!(dry["clients"].as_array().ok_or("clients")?.len(), 4);
+    let db_path = Path::new(dry["db_path"].as_str().ok_or("db_path")?).to_path_buf();
+    let rt_path = Path::new(dry["runtime_dir"].as_str().ok_or("runtime_dir")?).to_path_buf();
+    let backup_root = Path::new(dry["backup_root"].as_str().ok_or("backup_root")?).to_path_buf();
+    assert!(!db_path.exists());
+
+    // 3. Apply `rsvu setup --from-deja` and verify idempotency on second run.
+    let applied = run_ok_json(&[
+        "setup",
+        "--from-deja",
+        "--home-dir",
+        &home_s,
+        "--repo",
+        &repo_ok_s,
+        "--json",
+    ])?;
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(applied["migrate_policy"]["policy_migrated"], true);
+    assert_eq!(applied["clients"].as_array().ok_or("clients")?.len(), 4);
+    assert!(applied["sync"]["messages_upserted"].as_u64().unwrap_or(0) >= 4);
+
+    let mf_before = snapshot_tree(&backup_root)?;
+    let rerun = run_ok_json(&[
+        "setup",
+        "--from-deja",
+        "--home-dir",
+        &home_s,
+        "--repo",
+        &repo_ok_s,
+        "--json",
+    ])?;
+    for c in rerun["clients"].as_array().ok_or("clients")? {
+        assert_eq!(c["idempotent_reapply"], true);
+        assert_eq!(c["single_hook_verified"], true);
+    }
+    assert_eq!(snapshot_tree(&backup_root)?, mf_before);
+
+    // 4. Start isolated daemon + run strict `doctor --require-daemon --verify-nomem-guard`.
+    let db_s = db_path.to_string_lossy().into_owned();
+    let rt_s = rt_path.to_string_lossy().into_owned();
+    let daemon = spawn_daemon_for_home(&db_path, &rt_path, &home)?;
+
+    let live_doc = run_ok_raw(&[
+        "doctor",
+        "--home-dir",
+        &home_s,
+        "--require-daemon",
+        "--verify-nomem-guard",
+        "--strict",
+        "--json",
+    ])?;
+    let live_doc_txt = String::from_utf8_lossy(&live_doc.stdout);
+    assert!(!live_doc_txt.contains("zxqlegacynotee2e"));
+    assert!(!live_doc_txt.contains("sk-openaiLegacyToken1234567890abcdef"));
+    let live_doc_j: Value = serde_json::from_slice(&live_doc.stdout)?;
+    assert_eq!(live_doc_j["overall_ok"], true);
+    assert_eq!(live_doc_j["daemon"]["reachable"], true);
+    assert_eq!(live_doc_j["daemon"]["db_path_matches"], true);
+    assert_eq!(live_doc_j["daemon"]["policy_migrated"], true);
+    assert!(live_doc_j["daemon"]["rss_bytes"].as_u64().unwrap_or(0) > 0);
+    if cfg!(target_os = "macos") {
+        assert!(
+            live_doc_j["daemon"]["physical_footprint_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+    }
+    assert_eq!(live_doc_j["sqlite_guard"]["nomem_probe_verified"], true);
+    for c in live_doc_j["clients"].as_array().ok_or("clients")? {
+        assert_eq!(c["status"], "rsvu_only");
+    }
+
+    // 5. Verify recall, search, incremental sync, hooks across four hosts, and redaction.
+    for kw in [
+        "zxqlegacynotee2e",
+        "zxqrepomeme2e",
+        "zxqcodexe2e",
+        "zxqclaudee2e",
+        "zxqcursore2e",
+        "zxqopencodev2e2e",
+    ] {
+        let out = run_ok_raw(&[
+            "recall",
+            "--runtime-dir",
+            &rt_s,
+            "--cwd",
+            &repo_ok_s,
+            "--framed",
+            kw,
+        ])?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("=== RSVU MEMORY RECALL"),
+            "missing frame for {kw}"
+        );
+        assert!(text.contains(kw), "recall missing {kw}: {text}");
+        assert!(!text.contains("sk-openaiLegacyToken1234567890abcdef"));
+    }
+    let excl_check = run_ok_json(&[
+        "recall",
+        "--runtime-dir",
+        &rt_s,
+        "--cwd",
+        &repo_ok_s,
+        "--json",
+        "zxqexclmarker999",
+    ])?;
+    assert_eq!(excl_check["hits"].as_array().ok_or("hits")?.len(), 0);
+    let ro_conn = Connection::open(&db_path)?;
+    let excl_db_rows: i64 = ro_conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE redacted_content LIKE '%zxqexclmarker999%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(excl_db_rows, 0);
+
+    let search_hit = run_ok_json(&[
+        "search",
+        "--runtime-dir",
+        &rt_s,
+        "--cwd",
+        &repo_ok_s,
+        "--host",
+        "codex",
+        "--session",
+        "e2e-cli",
+        "--query",
+        "zxqopencodev2e2e",
+    ])?;
+    assert!(!search_hit["hits"].as_array().ok_or("hits")?.is_empty());
+
+    // Invoke all 4 host hooks against live daemon.
+    let h_codex = run_hook_stdin(
+        &["hook-codex", "--runtime-dir", &rt_s],
+        &json!({ "cwd": repo_ok_s.as_str(), "session_id": "hc-1", "prompt": "zxqcodexe2e" }),
+    )?;
+    assert!(!h_codex.stdout.is_empty());
+    let h_cursor = run_hook_stdin(
+        &["hook-cursor", "--runtime-dir", &rt_s],
+        &json!({ "workspace_roots": [repo_ok_s.as_str()], "conversation_id": "hcur-1", "prompt": "zxqcursore2e" }),
+    )?;
+    assert!(!h_cursor.stdout.is_empty());
+    let h_claude = run_hook_stdin(
+        &["hook-claude", "--runtime-dir", &rt_s],
+        &json!({ "cwd": repo_ok_s.as_str(), "session_id": "hcl-1", "prompt": "zxqclaudee2e" }),
+    )?;
+    assert!(!h_claude.stdout.is_empty());
+    let h_oc = run_hook_stdin(
+        &[
+            "hook-opencode",
+            "--runtime-dir",
+            &rt_s,
+            "--cwd",
+            &repo_ok_s,
+            "--session",
+            "hoc-1",
+            "--prompt",
+            "zxqopencodev2e2e",
+        ],
+        &json!({}),
+    )?;
+    assert!(!h_oc.stdout.is_empty());
+
+    // Append new turn -> incremental sync -> recall.
+    let mut f = fs::OpenOptions::new().append(true).open(&codex_live)?;
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "type": "response_item",
+            "timestamp": "2026-12-10T01:02:00Z",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "Confirmed: zxqincrsyncnew216 works immediately." }]
+            }
+        })
+    )?;
+    let inc = run_ok_json(&[
+        "sync",
+        "--db",
+        &db_s,
+        "--home-dir",
+        &home_s,
+        "--require-migrated-policy",
+    ])?;
+    assert!(inc["messages_upserted"].as_u64().unwrap_or(0) >= 1);
+    let recalled_inc = run_ok_raw(&[
+        "recall",
+        "--runtime-dir",
+        &rt_s,
+        "--cwd",
+        &repo_ok_s,
+        "--framed",
+        "zxqincrsyncnew216",
+    ])?;
+    assert!(String::from_utf8_lossy(&recalled_inc.stdout).contains("zxqincrsyncnew216"));
+
+    // 6. Legacy deja storage must remain 100% untouched byte-for-byte.
+    assert_eq!(
+        snapshot_tree(&home.join(".config/deja"))?,
+        legacy_cfg_before
+    );
+    assert_eq!(
+        snapshot_tree(&home.join(".local/share/deja"))?,
+        legacy_data_before
+    );
+    assert_eq!(snapshot_tree(&home.join(".cache/deja"))?, legacy_idx_before);
+
+    // 7. One-command rollback & byte-for-byte client restoration check.
+    let rb = run_ok_json(&["setup", "--rollback", "--home-dir", &home_s, "--json"])?;
+    assert_eq!(rb["rollback"], true);
+    assert_eq!(rb["rollbacks"].as_array().ok_or("rollbacks")?.len(), 4);
+    for item in rb["rollbacks"].as_array().ok_or("rollbacks")? {
+        assert_eq!(item["all_sha256_matched"], true);
+    }
+
+    let check_paths = [
+        ("codex/config.toml", home.join(".codex/config.toml")),
+        ("codex/hooks.json", home.join(".codex/hooks.json")),
+        ("cursor/mcp.json", home.join(".cursor/mcp.json")),
+        ("cursor/hooks.json", home.join(".cursor/hooks.json")),
+        ("claude/settings.json", home.join(".claude/settings.json")),
+        (
+            "opencode/opencode.json",
+            home.join(".config/opencode/opencode.json"),
+        ),
+        (
+            "opencode/plugins/deja.js",
+            home.join(".config/opencode/plugins/deja.js"),
+        ),
+    ];
+    for (k, p) in check_paths {
+        let actual = fs::read(&p)?;
+        let expected = orig_clients.get(k).ok_or(k)?;
+        assert_eq!(&actual, expected, "restored bytes mismatch for {k}");
+    }
+    assert_eq!(
+        snapshot_tree(&home.join(".config/deja"))?,
+        legacy_cfg_before
+    );
+    assert_eq!(
+        snapshot_tree(&home.join(".local/share/deja"))?,
+        legacy_data_before
+    );
+    assert_eq!(snapshot_tree(&home.join(".cache/deja"))?, legacy_idx_before);
+    drop(daemon);
+    let _ = fs::remove_dir_all(&rt_path);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_mid_cutover_failure_auto_rolls_back_prior_clients()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("rollback-home");
+    let outside = tmp.path().join("outside-secret-settings.json");
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::create_dir_all(home.join(".cursor"))?;
+    fs::create_dir_all(home.join(".claude"))?;
+
+    let orig_codex_toml = b"[mcp_servers.deja]\ncommand = \"/usr/local/bin/deja\"\n";
+    let orig_codex_hooks = serde_json::to_vec_pretty(&json!({
+        "hooks": {
+            "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/deja-hook", "timeout": 5 }] }]
+        }
+    }))?;
+    let orig_cursor_mcp = serde_json::to_vec_pretty(&json!({
+        "mcpServers": { "deja": { "command": "/usr/local/bin/deja" } }
+    }))?;
+    let orig_cursor_hooks = serde_json::to_vec_pretty(&json!({
+        "version": 1,
+        "hooks": { "beforeSubmitPrompt": [{ "command": "/usr/local/bin/deja-hook" }] }
+    }))?;
+
+    fs::write(home.join(".codex/config.toml"), orig_codex_toml)?;
+    fs::write(home.join(".codex/hooks.json"), &orig_codex_hooks)?;
+    fs::write(home.join(".cursor/mcp.json"), &orig_cursor_mcp)?;
+    fs::write(home.join(".cursor/hooks.json"), &orig_cursor_hooks)?;
+
+    // Symlinked settings.json inside third client (`claude-code`) triggers mid-cutover failure
+    // during backup AFTER codex and cursor have already been applied cleanly.
+    fs::write(&outside, b"{}")?;
+    symlink(&outside, home.join(".claude/settings.json"))?;
+
+    let home_s = home.to_string_lossy().into_owned();
+    let res = Command::new(rsvu_bin())
+        .args([
+            "setup",
+            "--clients",
+            "codex,cursor,claude-code",
+            "--skip-sync",
+            "--home-dir",
+            &home_s,
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        !res.status.success(),
+        "expected failure on symlinked claude settings.json"
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(stderr.contains("auto_rolled_back"), "stderr={stderr}");
+    assert!(stderr.contains("codex"), "stderr={stderr}");
+    assert!(stderr.contains("cursor"), "stderr={stderr}");
+
+    assert_eq!(fs::read(home.join(".codex/config.toml"))?, orig_codex_toml);
+    assert_eq!(fs::read(home.join(".codex/hooks.json"))?, orig_codex_hooks);
+    assert_eq!(fs::read(home.join(".cursor/mcp.json"))?, orig_cursor_mcp);
+    assert_eq!(
+        fs::read(home.join(".cursor/hooks.json"))?,
+        orig_cursor_hooks
+    );
+    Ok(())
+}

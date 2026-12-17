@@ -323,6 +323,11 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--list"
             | "--no-global"
             | "--project"
+            | "--from-deja"
+            | "--rollback"
+            | "--skip-sync"
+            | "--strict"
+            | "--require-daemon"
     )
 }
 
