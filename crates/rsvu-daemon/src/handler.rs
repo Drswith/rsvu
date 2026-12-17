@@ -412,15 +412,13 @@ impl HandlerState {
                 });
             }
         };
-        match self.writer.enqueue_ingest_sync(IngestJob {
-            path: file_path,
-            host: ctx.host,
+        match self.writer.enqueue_ingest_sync(IngestJob::hint(
+            file_path,
+            ctx.host,
             source_id,
-            default_workdir: Some(ctx.cwd),
-            path_prefix_remap: None,
+            ctx.cwd,
             extract_mode,
-            reply: None,
-        }) {
+        )) {
             Ok((committed_messages, committed_offset)) => IpcResponse::IngestAck {
                 committed_messages,
                 committed_offset,

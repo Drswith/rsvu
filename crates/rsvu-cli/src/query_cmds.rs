@@ -310,6 +310,7 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--require-migrated-policy"
             | "--overwrite-backup"
             | "--dry-run"
+            | "--auto-discover-sources"
     )
 }
 

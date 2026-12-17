@@ -305,6 +305,7 @@ fn build_mcp_args(target: &CutoverTargetConfig, host: &str) -> Vec<String> {
         "--spawn-db".to_owned(),
         target.db_path.to_string_lossy().into_owned(),
         "--require-migrated-policy".to_owned(),
+        "--auto-discover-sources".to_owned(),
         "--session-auto".to_owned(),
     ];
     if let Some(ref cwd) = target.project_cwd {
