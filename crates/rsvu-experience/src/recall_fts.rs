@@ -11,12 +11,10 @@ use rsvu_core::{ResolvedScope, RsvuError};
 use rsvu_ingest::tokenize_code_zh;
 use rsvu_sqlite_ffi::Fts5TokenizeMode;
 
-use crate::recall_sql::{MsgRowTuple, decode_msg_tuple};
 use crate::search_fts::{
     FTS_BOUNDED_WINDOW, FTS_RESULT_LIMIT, MsgDedupKey, SCOPE_FALLBACK_WINDOW, ScopedFtsRow,
-    collect_rows, decode_fts_row, extract_fts_query_terms, is_high_df_fts_query,
-    is_search_stop_term, map_fts_sql_err, merge_unique_rows, query_scoped_fts_candidates,
-    quote_fts_term,
+    collect_rows, decode_fts_row, extract_fts_query_terms, is_high_df_fts_query, map_fts_sql_err,
+    merge_unique_rows, query_scoped_fts_candidates, quote_fts_term,
 };
 
 macro_rules! filtered_active_sql {
@@ -352,140 +350,6 @@ fn run_recent_fallback(
             out.push(row);
             if out.len() >= FTS_RESULT_LIMIT {
                 break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub(crate) fn query_cross_project_fts_bounded(
-    conn: &Connection,
-    raw_query: &str,
-    harness_norm: Option<&str>,
-    since_unix: Option<i64>,
-) -> Result<Vec<MsgRowTuple>, RsvuError> {
-    let all_toks: Vec<String> =
-        tokenize_code_zh(raw_query, Fts5TokenizeMode::Query { is_prefix: false })
-            .into_iter()
-            .map(|t| t.term)
-            .filter(|t| !t.is_empty() && !is_search_stop_term(t))
-            .collect();
-    let long_terms: Vec<String> = all_toks
-        .iter()
-        .filter(|t| t.chars().count() >= 2)
-        .take(12)
-        .map(|t| quote_fts_term(t))
-        .collect();
-    let terms = if long_terms.is_empty() {
-        all_toks.iter().take(8).map(|t| quote_fts_term(t)).collect()
-    } else {
-        long_terms
-    };
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    let fts_expr = terms.join(" OR ");
-    let is_high_df = is_high_df_fts_query(conn, &fts_expr)?;
-    let sql = if !is_high_df {
-        "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-                m.created_at, m.redacted_content, m.role, s.subpath, m.repo_id, m.worktree_id
-         FROM fts_messages f
-         JOIN messages m ON m.id = f.rowid
-         LEFT JOIN sessions s
-           ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
-         WHERE fts_messages MATCH ?1
-           AND (?2 IS NULL OR LOWER(m.host) = ?2)
-           AND (?3 IS NULL OR m.created_at >= ?3)
-           AND NOT EXISTS (
-               SELECT 1 FROM decision_evidence de2
-               JOIN decisions d2 ON d2.decision_id = de2.decision_id
-               WHERE de2.host = m.host AND de2.source_id = m.source_id
-                 AND de2.session_id = m.session_id AND de2.message_id = m.message_id
-                 AND d2.status != 'active'
-           )
-         ORDER BY bm25(fts_messages) ASC
-         LIMIT 64"
-    } else {
-        "WITH fts_window AS MATERIALIZED (
-             SELECT f.rowid AS id, bm25(fts_messages) AS bm
-             FROM fts_messages f
-             WHERE fts_messages MATCH ?1
-             ORDER BY f.rowid DESC
-             LIMIT ?2
-         )
-         SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-                m.created_at, m.redacted_content, m.role, s.subpath, m.repo_id, m.worktree_id
-         FROM fts_window fw
-         CROSS JOIN messages m ON m.id = fw.id
-         LEFT JOIN sessions s
-           ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
-         WHERE (?3 IS NULL OR LOWER(m.host) = ?3)
-           AND (?4 IS NULL OR m.created_at >= ?4)
-           AND NOT EXISTS (
-               SELECT 1 FROM decision_evidence de2
-               JOIN decisions d2 ON d2.decision_id = de2.decision_id
-               WHERE de2.host = m.host AND de2.source_id = m.source_id
-                 AND de2.session_id = m.session_id AND de2.message_id = m.message_id
-                 AND d2.status != 'active'
-           )
-         ORDER BY fw.bm ASC
-         LIMIT 64"
-    };
-    let mut st = conn
-        .prepare(sql)
-        .map_err(|e| map_fts_sql_err("recall_xproj_fts_prep", e))?;
-    let rows = if !is_high_df {
-        st.query_map(
-            params![fts_expr, harness_norm, since_unix],
-            decode_msg_tuple,
-        )
-    } else {
-        st.query_map(
-            params![fts_expr, FTS_BOUNDED_WINDOW, harness_norm, since_unix],
-            decode_msg_tuple,
-        )
-    }
-    .map_err(|e| map_fts_sql_err("recall_xproj_fts_query", e))?;
-    let mut out = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| map_fts_sql_err("recall_xproj_fts_row", e))?;
-
-    if out.is_empty() && (harness_norm.is_some() || since_unix.is_some()) {
-        let mut fb = conn
-            .prepare(
-                "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-                        m.created_at, m.redacted_content, m.role, s.subpath, m.repo_id, m.worktree_id
-                 FROM messages m
-                 LEFT JOIN sessions s
-                   ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
-                 WHERE (?1 IS NULL OR LOWER(m.host) = ?1)
-                   AND (?2 IS NULL OR m.created_at >= ?2)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM decision_evidence de2
-                       JOIN decisions d2 ON d2.decision_id = de2.decision_id
-                       WHERE de2.host = m.host AND de2.source_id = m.source_id
-                         AND de2.session_id = m.session_id AND de2.message_id = m.message_id
-                         AND d2.status != 'active'
-                   )
-                 ORDER BY m.id DESC
-                 LIMIT ?3",
-            )
-            .map_err(|e| map_fts_sql_err("recall_xproj_fb_prep", e))?;
-        let fb_rows = fb
-            .query_map(
-                params![harness_norm, since_unix, SCOPE_FALLBACK_WINDOW],
-                decode_msg_tuple,
-            )
-            .map_err(|e| map_fts_sql_err("recall_xproj_fb_query", e))?;
-        let tok_set: HashSet<String> = all_toks.into_iter().collect();
-        for item in fb_rows {
-            let row = item.map_err(|e| map_fts_sql_err("recall_xproj_fb_row", e))?;
-            let msg_toks = tokenize_code_zh(&row.6, Fts5TokenizeMode::Document);
-            if msg_toks.iter().any(|t| tok_set.contains(&t.term)) {
-                out.push(row);
-                if out.len() >= FTS_RESULT_LIMIT {
-                    break;
-                }
             }
         }
     }

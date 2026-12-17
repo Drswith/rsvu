@@ -10,8 +10,9 @@ use rsvu_core::{
 use crate::model::EvidencePointer;
 use crate::recall::{RecallHit, RecallQueryRequest, extract_recall_tokens};
 use crate::recall_format::normalize_harness_alias;
-use crate::recall_fts::{query_cross_project_fts_bounded, query_scoped_fts_candidates_filtered};
+use crate::recall_fts::query_scoped_fts_candidates_filtered;
 use crate::recall_sql::{MsgRowTuple, query_recent_messages};
+use crate::recall_xproj::query_cross_project_fts_bounded;
 use crate::search::SearchHitKind;
 use crate::search_fts::MsgDedupKey;
 use crate::search_rank::{CandidateSignalMeta, lookup_action_matched_messages};
@@ -36,6 +37,7 @@ pub(crate) fn append_message_candidates(
             conn,
             scope,
             req.allow_cross_project,
+            req.include_global_rules,
             harness_norm,
             req.since_unix,
         )?;
@@ -53,8 +55,13 @@ pub(crate) fn append_message_candidates(
         return Ok(());
     }
     if req.allow_cross_project {
-        let rows =
-            query_cross_project_fts_bounded(conn, query_trimmed, harness_norm, req.since_unix)?;
+        let rows = query_cross_project_fts_bounded(
+            conn,
+            query_trimmed,
+            req.include_global_rules,
+            harness_norm,
+            req.since_unix,
+        )?;
         push_msg_rows(
             rows,
             forgotten,

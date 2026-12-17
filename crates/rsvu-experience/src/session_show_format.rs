@@ -88,8 +88,7 @@ fn format_session_body(out: &mut String, resp: &SessionShowResponse, escape_fram
         && let Some(last) = resp.messages.last()
     {
         out.push_str(&format!(
-            "more: pass --turn {} or --offset {} to continue\n",
-            last.turn_seq.saturating_add(1),
+            "more: pass --offset {} to continue\n",
             last.evidence_offset.saturating_add(1),
         ));
     }
@@ -205,6 +204,33 @@ mod tests {
         let framed = format_session_show_framed(&resp);
         assert_eq!(framed.matches("=== END RSVU SESSION SHOW ===").count(), 1);
         assert!(framed.matches("[frame-marker-escaped]").count() >= 4);
+
+        let mid_turn_resp = SessionShowResponse {
+            repo_id: RepoId::parse("repo-1")?,
+            worktree_id: WorktreeId::parse("wt-1")?,
+            host: "codex".to_owned(),
+            source_id: SourceId::parse("src-1")?,
+            session_id: SessionId::parse("sess-mid")?,
+            subpath: None,
+            started_at: 1_767_225_600,
+            updated_at: 1_767_225_600,
+            total_messages: 2,
+            messages: vec![crate::EvidenceMessageEntry {
+                message_id: "m1".to_owned(),
+                turn_seq: 1,
+                role: "user".to_owned(),
+                created_at: 1_767_225_600,
+                evidence_offset: 128,
+                is_target: false,
+                redacted_content: "first part of turn 1".to_owned(),
+            }],
+            actions: Vec::new(),
+            linked_decisions: Vec::new(),
+            truncated: true,
+        };
+        let hint_out = format_session_show_human(&mid_turn_resp);
+        assert!(hint_out.contains("pass --offset 129 to continue"));
+        assert!(!hint_out.contains("--turn"));
         Ok(())
     }
 }

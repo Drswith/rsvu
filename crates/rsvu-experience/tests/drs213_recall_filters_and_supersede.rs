@@ -293,3 +293,53 @@ fn show_prefix_filters_scope_and_harness_before_limit() -> Result<(), Box<dyn st
     assert_eq!(shown.messages[0].redacted_content, "target turn body");
     Ok(())
 }
+
+#[test]
+fn cross_project_no_global_excludes_global_note_backing_messages()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo-ng");
+    std::fs::create_dir_all(&repo)?;
+    let db_path = tmp.path().join("no-global.db");
+    let (pool, ro) = open_test_pool(&db_path)?;
+
+    let exclusion = ExclusionPolicy::with_standard_defaults();
+    let redactor = Redactor::new_default()?;
+    let _ = write_confirmed_note(
+        &pool,
+        &exclusion,
+        &redactor,
+        &NoteWriteRequest {
+            cwd: repo.clone(),
+            scope_kind: NoteScopeKind::Global,
+            title: None,
+            text: "GLOBAL_SECRET_TOKEN_XYZ never run force push".to_owned(),
+            topic_key: None,
+        },
+        1_767_220_000,
+    )?;
+
+    for query in ["GLOBAL_SECRET_TOKEN_XYZ", ""] {
+        let excluded = recall_with_conn(
+            &ro,
+            &RecallQueryRequest {
+                cwd: repo.clone(),
+                host: "cli".to_owned(),
+                session_id: SessionId::parse("cli-ng")?,
+                query: query.to_owned(),
+                limit: 10,
+                offset: 0,
+                include_global_rules: false,
+                allow_cross_project: true,
+                harness_filter: None,
+                since_unix: None,
+            },
+        )?;
+        assert!(
+            excluded.hits.is_empty(),
+            "global note leaked under --all --no-global for query '{query}': {:?}",
+            excluded.hits
+        );
+    }
+    Ok(())
+}

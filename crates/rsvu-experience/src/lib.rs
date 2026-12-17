@@ -32,6 +32,7 @@ pub(crate) mod recall_candidates;
 pub mod recall_format;
 pub(crate) mod recall_fts;
 pub(crate) mod recall_sql;
+pub(crate) mod recall_xproj;
 pub mod search;
 pub(crate) mod search_fts;
 pub(crate) mod search_rank;

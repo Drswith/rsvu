@@ -172,9 +172,11 @@ pub(crate) fn query_recent_messages(
     conn: &Connection,
     scope: &ResolvedScope,
     allow_cross_project: bool,
+    include_global_rules: bool,
     harness_norm: Option<&str>,
     since_unix: Option<i64>,
 ) -> Result<Vec<MsgRowTuple>, RsvuError> {
+    let include_global_int = i64::from(include_global_rules);
     if allow_cross_project {
         let mut st = conn
             .prepare(
@@ -185,6 +187,19 @@ pub(crate) fn query_recent_messages(
                    ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
                  WHERE (?1 IS NULL OR LOWER(m.host) = ?1)
                    AND (?2 IS NULL OR m.created_at >= ?2)
+                   AND (?3 = 1 OR (
+                       m.repo_id NOT IN ('rsvu-global', 'legacy-global')
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM decision_evidence de_g
+                           JOIN decisions d_g ON d_g.decision_id = de_g.decision_id
+                           WHERE de_g.host = m.host
+                             AND de_g.source_id = m.source_id
+                             AND de_g.session_id = m.session_id
+                             AND de_g.message_id = m.message_id
+                             AND d_g.scope_kind = 'global'
+                       )
+                   ))
                    AND NOT EXISTS (
                        SELECT 1
                        FROM decision_evidence de2
@@ -195,12 +210,17 @@ pub(crate) fn query_recent_messages(
                          AND de2.message_id = m.message_id
                          AND d2.status != 'active'
                    )
-                 ORDER BY m.id DESC LIMIT ?3",
+                 ORDER BY m.id DESC LIMIT ?4",
             )
             .map_err(|e| map_fts_sql_err("recall_recent_xproj_prep", e))?;
         let rows = st
             .query_map(
-                params![harness_norm, since_unix, EMPTY_QUERY_RECENT_LIMIT],
+                params![
+                    harness_norm,
+                    since_unix,
+                    include_global_int,
+                    EMPTY_QUERY_RECENT_LIMIT
+                ],
                 decode_msg_tuple,
             )
             .map_err(|e| map_fts_sql_err("recall_recent_xproj_query", e))?;
