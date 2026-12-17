@@ -83,15 +83,15 @@ fn extract_encoded_project_dir_name(
         JsonlDirHost::CursorTranscript => {
             let mut cur = jsonl_path.parent();
             while let Some(dir) = cur {
-                if dir == canon_root {
-                    break;
-                }
                 if dir.file_name().and_then(|n| n.to_str()) == Some("agent-transcripts") {
                     let encoded = dir.parent()?.file_name()?.to_str()?;
                     if !encoded.is_empty() {
                         return Some(encoded.to_owned());
                     }
                     return None;
+                }
+                if dir == canon_root {
+                    break;
                 }
                 cur = dir.parent();
             }
@@ -284,7 +284,20 @@ mod tests {
             &mut encoded_cache,
         );
         let expected_scope = resolve_scope(&repo)?;
-        assert_eq!(got, Some((expected_scope, repo)));
+        assert_eq!(got, Some((expected_scope.clone(), repo.clone())));
+
+        // Also support `--cursor-dir` pointing directly at `.../agent-transcripts`.
+        let direct_root = cursor_root.join(&encoded).join("agent-transcripts");
+        let got_direct = resolve_file_scope_for_host(
+            &transcript,
+            &direct_root,
+            JsonlDirHost::CursorTranscript,
+            None,
+            None,
+            &mut cache,
+            &mut encoded_cache,
+        );
+        assert_eq!(got_direct, Some((expected_scope, repo)));
         Ok(())
     }
 }

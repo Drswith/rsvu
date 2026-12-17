@@ -31,6 +31,7 @@ pub fn decode_encoded_project_dir_existing(
 
     let mut matches = Vec::new();
     let mut visits = 0_usize;
+    let mut exhausted = false;
     let mut cur = PathBuf::from("/");
     dfs_existing_segments(
         &tokens,
@@ -39,8 +40,12 @@ pub fn decode_encoded_project_dir_existing(
         remap,
         &mut visits,
         &mut matches,
+        &mut exhausted,
         false,
     );
+    if exhausted {
+        return None;
+    }
     if matches.len() == 1 {
         return matches.pop();
     }
@@ -51,6 +56,7 @@ pub fn decode_encoded_project_dir_existing(
     {
         let mut remap_matches = Vec::new();
         let mut remap_visits = 0_usize;
+        let mut remap_exhausted = false;
         let mut remapped_cur = to.clone();
         if rel_idx == tokens.len() {
             if is_real_dir(&remapped_cur) {
@@ -65,15 +71,17 @@ pub fn decode_encoded_project_dir_existing(
             None,
             &mut remap_visits,
             &mut remap_matches,
+            &mut remap_exhausted,
             true,
         );
-        if remap_matches.len() == 1 {
+        if !remap_exhausted && remap_matches.len() == 1 {
             return remap_matches.pop();
         }
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dfs_existing_segments(
     tokens: &[&str],
     idx: usize,
@@ -81,9 +89,14 @@ fn dfs_existing_segments(
     remap: Option<&(PathBuf, PathBuf)>,
     visits: &mut usize,
     matches: &mut Vec<PathBuf>,
+    exhausted: &mut bool,
     already_remapped: bool,
 ) {
-    if matches.len() >= 2 || *visits >= MAX_DECODE_VISITS {
+    if matches.len() >= 2 || *exhausted {
+        return;
+    }
+    if *visits >= MAX_DECODE_VISITS {
+        *exhausted = true;
         return;
     }
     *visits += 1;
@@ -112,10 +125,19 @@ fn dfs_existing_segments(
             apply_remap_path(cur, remap)
         };
         if is_real_dir(&probe) {
-            dfs_existing_segments(tokens, end, cur, remap, visits, matches, already_remapped);
+            dfs_existing_segments(
+                tokens,
+                end,
+                cur,
+                remap,
+                visits,
+                matches,
+                exhausted,
+                already_remapped,
+            );
         }
         cur.pop();
-        if matches.len() >= 2 || *visits >= MAX_DECODE_VISITS {
+        if matches.len() >= 2 || *exhausted {
             return;
         }
     }
@@ -191,6 +213,26 @@ mod tests {
             decode_encoded_project_dir_existing(&ambig_encoded, None),
             None
         );
+
+        // Exhaust MAX_DECODE_VISITS (256) AFTER finding one full match, without triggering matches >= 2.
+        let mut queue = vec![(base.join("ex"), 14_usize)];
+        let mut first_leaf = base.join("ex");
+        for _ in 0..14 {
+            first_leaf = first_leaf.join("k");
+        }
+        fs::create_dir_all(&first_leaf)?;
+        while let Some((dir, rem)) = queue.pop() {
+            if rem >= 4 {
+                let d1 = dir.join("k");
+                let d2 = dir.join("k-k");
+                fs::create_dir_all(&d1)?;
+                fs::create_dir_all(&d2)?;
+                queue.push((d1, rem - 1));
+                queue.push((d2, rem - 2));
+            }
+        }
+        let ex_encoded = format!("{}-ex-{}", encode(&base), vec!["k"; 14].join("-"));
+        assert_eq!(decode_encoded_project_dir_existing(&ex_encoded, None), None);
         Ok(())
     }
 }
