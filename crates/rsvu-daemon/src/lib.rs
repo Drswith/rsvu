@@ -7,6 +7,7 @@ pub(crate) mod conn;
 pub(crate) mod daemon_scope;
 pub(crate) mod external_poll;
 pub mod handler;
+pub(crate) mod handler_cli;
 pub(crate) mod handler_evidence;
 pub(crate) mod handler_helpers;
 pub mod inflight;

@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::cli_types::{
+    NoteListIpcRequest, NoteWriteIpcRequest, RecallIpcRequest, ShowSessionIpcRequest,
+};
 use rsvu_core::{ProjectVersion, RsvuError, SessionId};
 
 /// Current internal IPC protocol version shared between clients, forwarders, and daemon.
@@ -248,6 +251,22 @@ pub enum IpcRequest {
     },
     /// Queries daemon database identity and live privacy migration enforcement status.
     ServerPolicyInfo,
+    /// Scoped `rsvu recall` execution over daemon read pool (`DRS-213`).
+    Recall(RecallIpcRequest),
+    /// Scoped `rsvu show <session_id>` execution over daemon read pool (`DRS-213`).
+    ShowSession(ShowSessionIpcRequest),
+    /// Aggregate content-free `rsvu stats` query (`DRS-213`).
+    Stats {
+        /// Explicit caller context.
+        ctx: RequestContext,
+        /// Limit counts to caller's current `(RepoId, WorktreeId)`.
+        #[serde(default)]
+        project_only: bool,
+    },
+    /// Write a redacted user-confirmed note through the serial writer queue (`DRS-213`).
+    NoteWrite(NoteWriteIpcRequest),
+    /// List active confirmed notes visible in caller scope (`DRS-213`).
+    NoteList(NoteListIpcRequest),
 }
 
 /// IPC response payloads returned by the daemon.
@@ -331,6 +350,34 @@ pub enum IpcResponse {
         require_migrated_policy: bool,
         /// Live `privacy_migration_state.policy_migrated` value in SQLite.
         policy_migrated: bool,
+    },
+    /// Serialized `RecallResponse` JSON payload (`DRS-213`).
+    Recall {
+        /// Structured response JSON (`rsvu_experience::RecallResponse`).
+        data: serde_json::Value,
+        /// Per-request daemon read/reload audit snapshot (`rsvu_experience::AuditSnapshot`).
+        #[serde(default)]
+        audit: Option<serde_json::Value>,
+    },
+    /// Serialized `SessionShowResponse` JSON payload (`DRS-213`).
+    SessionShow {
+        /// Structured session transcript & actions JSON (`rsvu_experience::SessionShowResponse`).
+        data: serde_json::Value,
+    },
+    /// Serialized content-free `IndexStatsReport` JSON payload (`DRS-213`).
+    Stats {
+        /// Structured aggregate stats JSON (`rsvu_experience::IndexStatsReport`).
+        data: serde_json::Value,
+    },
+    /// Serialized `NoteRecord` JSON payload (`DRS-213`).
+    NoteWrite {
+        /// Persisted note record JSON (`rsvu_experience::NoteRecord`).
+        data: serde_json::Value,
+    },
+    /// Serialized `Vec<NoteRecord>` JSON payload (`DRS-213`).
+    NoteList {
+        /// Listed confirmed notes JSON (`Vec<rsvu_experience::NoteRecord>`).
+        data: serde_json::Value,
     },
     /// Discriminable IPC error.
     Error(IpcError),

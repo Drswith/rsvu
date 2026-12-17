@@ -347,6 +347,11 @@ fn response_kind_tag(resp: &IpcResponse) -> &'static str {
         IpcResponse::McpProxyResult { .. } => "mcp_proxy_result",
         IpcResponse::McpSessionAttached { .. } => "mcp_session_attached",
         IpcResponse::ServerPolicyInfo { .. } => "server_policy_info",
+        IpcResponse::Recall { .. } => "recall",
+        IpcResponse::SessionShow { .. } => "session_show",
+        IpcResponse::Stats { .. } => "stats",
+        IpcResponse::NoteWrite { .. } => "note_write",
+        IpcResponse::NoteList { .. } => "note_list",
         IpcResponse::Error(_) => "error",
     }
 }

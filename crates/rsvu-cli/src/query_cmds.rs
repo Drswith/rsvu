@@ -273,6 +273,9 @@ pub(crate) fn parse_memory_profile_flag(
             i += 1;
             continue;
         };
+        if tok == "--" {
+            break;
+        }
         if is_boolean_flag(tok) {
             i += 1;
             continue;
@@ -311,6 +314,15 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--overwrite-backup"
             | "--dry-run"
             | "--auto-discover-sources"
+            | "--framed"
+            | "--all"
+            | "--cross-project"
+            | "--json"
+            | "--global"
+            | "--worktree"
+            | "--list"
+            | "--no-global"
+            | "--project"
     )
 }
 
@@ -321,6 +333,9 @@ pub(crate) fn parse_path_flag(args: &[OsString], target: &str) -> Option<PathBuf
             i += 1;
             continue;
         };
+        if tok == "--" {
+            break;
+        }
         if is_boolean_flag(tok) {
             i += 1;
             continue;
@@ -344,6 +359,9 @@ pub(crate) fn parse_str_flag(args: &[OsString], target: &str) -> Option<String> 
             i += 1;
             continue;
         };
+        if tok == "--" {
+            break;
+        }
         if is_boolean_flag(tok) {
             i += 1;
             continue;
@@ -371,6 +389,9 @@ pub(crate) fn has_flag(args: &[OsString], target: &str) -> bool {
             i += 1;
             continue;
         };
+        if tok == "--" {
+            break;
+        }
         if is_boolean_flag(tok) {
             if tok == target {
                 return true;

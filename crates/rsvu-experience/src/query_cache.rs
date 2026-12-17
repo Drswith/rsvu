@@ -16,6 +16,8 @@ use crate::model::{
     EvidencePointer, HookPromptResponse, ProjectQueryRequest, RecalledDecision,
 };
 use crate::rank_format::rank_and_format_decisions;
+use crate::recall::{RecallQueryRequest, RecallResponse};
+use crate::recall_cache::{CachedRecallEntry, recall_cached_with_conn};
 
 const MAX_CACHE_ENTRIES: usize = 256;
 
@@ -54,11 +56,11 @@ pub const fn scoped_active_decisions_sql(include_global: bool) -> &'static str {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    repo_id: RepoId,
-    worktree_id: WorktreeId,
-    project_version: ProjectVersion,
-    query_fingerprint: QueryFingerprint,
+pub(crate) struct CacheKey {
+    pub(crate) repo_id: RepoId,
+    pub(crate) worktree_id: WorktreeId,
+    pub(crate) project_version: ProjectVersion,
+    pub(crate) query_fingerprint: QueryFingerprint,
 }
 
 #[derive(Debug, Clone)]
@@ -70,7 +72,9 @@ struct CachedEntry {
 /// Stateful project experience engine wrapping `StoragePool` or a read-only `Connection`.
 pub struct ProjectExperienceEngine {
     cache: Mutex<HashMap<CacheKey, CachedEntry>>,
+    recall_cache: Mutex<HashMap<CacheKey, CachedRecallEntry>>,
     last_privacy_version: Mutex<u64>,
+    last_recall_privacy_version: Mutex<u64>,
     audit: AuditMetrics,
 }
 
@@ -86,7 +90,9 @@ impl ProjectExperienceEngine {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            recall_cache: Mutex::new(HashMap::new()),
             last_privacy_version: Mutex::new(0),
+            last_recall_privacy_version: Mutex::new(0),
             audit: AuditMetrics::default(),
         }
     }
@@ -158,6 +164,21 @@ impl ProjectExperienceEngine {
     ) -> Result<HookPromptResponse, RsvuError> {
         self.query_project_with_conn_audited(conn, req)
             .map(|(resp, _)| resp)
+    }
+
+    /// Executes `rsvu recall` on a read-only `Connection` with composite version cache validation.
+    pub fn recall_with_conn_audited(
+        &self,
+        conn: &Connection,
+        req: &RecallQueryRequest,
+    ) -> Result<(RecallResponse, AuditSnapshot), RsvuError> {
+        recall_cached_with_conn(
+            &self.recall_cache,
+            &self.last_recall_privacy_version,
+            &self.audit,
+            conn,
+            req,
+        )
     }
 
     /// Queries active decisions on a read-only `Connection` and returns the exact per-request

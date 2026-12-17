@@ -187,6 +187,18 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
     if subcmd == "cutover" {
         return crate::cutover_cmds::run_cutover(flags);
     }
+    if subcmd == "recall" {
+        return crate::recall_cmd::run_recall(flags);
+    }
+    if subcmd == "show" {
+        return crate::show_cmd::run_show(flags);
+    }
+    if subcmd == "stats" {
+        return crate::stats_note_cmd::run_stats(flags);
+    }
+    if subcmd == "note" {
+        return crate::stats_note_cmd::run_note(flags);
+    }
     let has_ipc_flag = parse_path_flag(flags, "--socket").is_some()
         || parse_path_flag(flags, "--runtime-dir").is_some();
     let maybe_db = parse_path_flag(flags, "--db");

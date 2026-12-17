@@ -1,6 +1,7 @@
 //! Zero-Tokio IPC protocol frames, private runtime directories, and `flock(2)` locks (`DRS-200`).
 #![forbid(unsafe_code)]
 
+pub mod cli_types;
 pub mod client;
 mod client_connect;
 mod frame_io;
@@ -10,6 +11,9 @@ pub mod protocol;
 pub mod runtime_paths;
 pub mod upgrade;
 
+pub use cli_types::{
+    NoteListIpcRequest, NoteWriteIpcRequest, RecallIpcRequest, ShowSessionIpcRequest,
+};
 pub use client::{IpcCancelSender, IpcClient, connect_or_spawn_daemon};
 pub use frame_io::{
     read_frame_bounded, read_frame_bounded_until, write_frame_bounded, write_frame_bounded_until,

@@ -251,6 +251,9 @@ pub(crate) fn parse_host_filter_flags(flags: &[OsString]) -> Result<BTreeSet<Hos
             i += 1;
             continue;
         };
+        if tok == "--" {
+            break;
+        }
         if is_boolean_flag(tok) {
             i += 1;
             continue;

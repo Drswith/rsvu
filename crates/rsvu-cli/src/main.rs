@@ -3,6 +3,7 @@
 
 mod claude_hook;
 mod claude_opencode_cmds;
+mod cli_context;
 mod commands;
 mod cursor_cmds;
 mod cursor_hook;
@@ -22,6 +23,9 @@ mod nomem_probe;
 mod opencode_hook;
 mod path_guard;
 mod query_cmds;
+mod recall_cmd;
+mod show_cmd;
+mod stats_note_cmd;
 mod sync_cmd;
 mod sync_report;
 
@@ -35,7 +39,7 @@ fn main() -> ExitCode {
     let Some(first) = args.first() else {
         let _ = writeln!(
             io::stderr(),
-            "usage: rsvu <init-db|self-check|bench-fts|check-isolation|inventory-legacy|migrate-legacy-policy|import-legacy-assets|cutover|ingest-codex|ingest-codex-dir|ingest-claude-dir|ingest-cursor|ingest-claude|ingest-opencode|sync|query-project|search|read-evidence|forget-session|hook-prompt|hook-codex|hook-cursor|hook-claude|hook-opencode|daemon|mcp-stdio> [options]"
+            "usage: rsvu <init-db|self-check|bench-fts|check-isolation|inventory-legacy|migrate-legacy-policy|import-legacy-assets|cutover|ingest-codex|ingest-codex-dir|ingest-claude-dir|ingest-cursor|ingest-claude|ingest-opencode|sync|recall|show|stats|note|query-project|search|read-evidence|forget-session|hook-prompt|hook-codex|hook-cursor|hook-claude|hook-opencode|daemon|mcp-stdio> [options]"
         );
         return ExitCode::from(2);
     };
