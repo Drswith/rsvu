@@ -16,7 +16,7 @@ use crate::doctor_probes::{
     ClientHookDiagnostic, DaemonDiagnostic, SqliteGuardDiagnostic, inspect_daemon_health,
     inspect_single_client_health, inspect_sqlite_guard,
 };
-use crate::legacy_cmds::collect_isolation_report;
+use crate::legacy_cmds::collect_isolation_report_with_extras;
 use crate::query_cmds::{has_flag, parse_memory_profile_flag, write_json_stdout};
 use crate::setup_paths::{SetupResolvedPaths, resolve_setup_paths};
 
@@ -126,12 +126,13 @@ pub(crate) fn collect_doctor_report(
     };
 
     // 2. Physical storage isolation check against legacy deja directories.
-    let iso = collect_isolation_report(
+    let iso = collect_isolation_report_with_extras(
         &paths.db_path,
         Some(&paths.runtime_dir),
         paths.legacy_cfg_dir.as_deref(),
         paths.legacy_data_dir.as_deref(),
         paths.legacy_idx_dir.as_deref(),
+        &[("rsvu_backup_root", &paths.backup_root)],
     )?;
     if !iso.isolated {
         critical_issues.push(format!(

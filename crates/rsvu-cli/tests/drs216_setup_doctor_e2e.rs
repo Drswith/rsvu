@@ -796,3 +796,52 @@ fn setup_mid_cutover_failure_auto_rolls_back_prior_clients()
     );
     Ok(())
 }
+
+#[test]
+fn setup_and_doctor_reject_backup_root_overlapping_legacy_dirs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("iso-home");
+    let leg_idx = home.join(".cache/deja");
+    fs::create_dir_all(&leg_idx)?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::write(home.join(".codex/config.toml"), b"model = \"gpt-5\"\n")?;
+
+    let bad_backup = leg_idx.join("cutover-backups");
+    let home_s = home.to_string_lossy().into_owned();
+    let bad_bak_s = bad_backup.to_string_lossy().into_owned();
+
+    let setup_res = Command::new(rsvu_bin())
+        .args([
+            "setup",
+            "--from-deja",
+            "--skip-sync",
+            "--home-dir",
+            &home_s,
+            "--backup-root",
+            &bad_bak_s,
+            "--json",
+        ])
+        .output()?;
+    assert!(!setup_res.status.success());
+    assert!(
+        !bad_backup.exists(),
+        "backup_root must not be created on isolation rejection"
+    );
+
+    let doc_res = Command::new(rsvu_bin())
+        .args([
+            "doctor",
+            "--home-dir",
+            &home_s,
+            "--backup-root",
+            &bad_bak_s,
+            "--json",
+        ])
+        .output()?;
+    assert!(!doc_res.status.success());
+    let doc_j: Value = serde_json::from_slice(&doc_res.stdout)?;
+    assert_eq!(doc_j["overall_ok"], false);
+    assert_eq!(doc_j["storage_isolation"]["isolated"], false);
+    Ok(())
+}

@@ -91,6 +91,24 @@ pub(crate) fn collect_isolation_report(
     legacy_data: Option<&Path>,
     legacy_idx: Option<&Path>,
 ) -> Result<IsolationReport, RsvuError> {
+    collect_isolation_report_with_extras(
+        raw_db,
+        rt_override,
+        legacy_cfg,
+        legacy_data,
+        legacy_idx,
+        &[],
+    )
+}
+
+pub(crate) fn collect_isolation_report_with_extras(
+    raw_db: &Path,
+    rt_override: Option<&Path>,
+    legacy_cfg: Option<&Path>,
+    legacy_data: Option<&Path>,
+    legacy_idx: Option<&Path>,
+    extra_targets: &[(&str, &Path)],
+) -> Result<IsolationReport, RsvuError> {
     let db_resolved = resolve_path_strict("--db", raw_db)?;
     let db_dir = db_resolved
         .parent()
@@ -105,6 +123,10 @@ pub(crate) fn collect_isolation_report(
         ("rsvu_db_dir".to_owned(), db_dir),
         ("rsvu_runtime_dir".to_owned(), rt_resolved),
     ];
+    for (role, raw_path) in extra_targets {
+        let resolved = resolve_path_strict("--backup-root", raw_path)?;
+        targets.push(((*role).to_owned(), resolved));
+    }
 
     let mut legacy_candidates: Vec<(String, PathBuf)> = Vec::new();
     if let Some(p) = legacy_cfg {

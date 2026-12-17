@@ -23,7 +23,14 @@ BASE_URL="${RSVU_RELEASE_BASE_URL:-https://github.com/Drswith/rsvu/releases/down
 ARCHIVE_NAME="rsvu-${VERSION}-${TARGET}.tar.gz"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGE_TARGET=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [[ -n "$STAGE_TARGET" && -e "$STAGE_TARGET" ]]; then
+    rm -f "$STAGE_TARGET"
+  fi
+}
+trap cleanup EXIT
 
 echo "[rsvu-install] downloading ${ARCHIVE_NAME} from ${BASE_URL}"
 curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "${TMP_DIR}/${ARCHIVE_NAME}"
@@ -51,13 +58,16 @@ if [[ ! -f "${TMP_DIR}/rsvu" ]]; then
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR"
-install -m 0755 "${TMP_DIR}/rsvu" "${INSTALL_DIR}/rsvu"
-
 mkdir -p "${TMP_DIR}/smoke"
-"${INSTALL_DIR}/rsvu" self-check \
+chmod 0755 "${TMP_DIR}/rsvu"
+"${TMP_DIR}/rsvu" self-check \
   --db "${TMP_DIR}/smoke/selfcheck.db" \
   --verify-nomem-guard >/dev/null
+
+mkdir -p "$INSTALL_DIR"
+STAGE_TARGET="${INSTALL_DIR}/.rsvu.tmp.$$"
+install -m 0755 "${TMP_DIR}/rsvu" "$STAGE_TARGET"
+mv -f "$STAGE_TARGET" "${INSTALL_DIR}/rsvu"
 
 echo "[rsvu-install] installed to ${INSTALL_DIR}/rsvu"
 echo "Next steps:"

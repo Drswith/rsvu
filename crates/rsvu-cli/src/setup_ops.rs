@@ -26,8 +26,9 @@ use crate::cutover_transform::{
     render_client_cutover,
 };
 use crate::legacy_cmds::{
-    ImportAssetsCliReport, IsolationReport, MigratePolicyReport, collect_isolation_report,
-    execute_import_legacy_assets, execute_migrate_legacy_policy,
+    ImportAssetsCliReport, IsolationReport, MigratePolicyReport,
+    collect_isolation_report_with_extras, execute_import_legacy_assets,
+    execute_migrate_legacy_policy,
 };
 use crate::path_guard::ensure_dir_chain_no_symlinks;
 use crate::query_cmds::open_pool_with_budget;
@@ -96,12 +97,13 @@ pub(crate) struct SetupRunConfig {
 pub(crate) fn run_isolation_preflight(
     paths: &SetupResolvedPaths,
 ) -> Result<IsolationReport, RsvuError> {
-    let iso = collect_isolation_report(
+    let iso = collect_isolation_report_with_extras(
         &paths.db_path,
         Some(&paths.runtime_dir),
         paths.legacy_cfg_dir.as_deref(),
         paths.legacy_data_dir.as_deref(),
         paths.legacy_idx_dir.as_deref(),
+        &[("rsvu_backup_root", &paths.backup_root)],
     )?;
     if !iso.isolated {
         return Err(RsvuError::InvalidDomainValue {
