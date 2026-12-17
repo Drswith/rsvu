@@ -6,10 +6,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rsvu_core::{
-    ByteOffset, MessageId, RepoId, RsvuError, SessionId, SourceId, TopicKey, WorktreeId,
-    resolve_scope,
-};
+use rsvu_core::{RepoId, RsvuError, SessionId, TopicKey, WorktreeId, resolve_scope};
 use rsvu_ingest::tokenize_code_zh;
 use rsvu_sqlite_ffi::Fts5TokenizeMode;
 
@@ -17,8 +14,8 @@ use crate::model::{ConfirmationState, EvidencePointer};
 use crate::query_cache::load_scoped_active_decisions;
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
 use crate::search_fts::{
-    SCOPED_FTS_BOUNDED_ANCHORED_SQL, SCOPED_FTS_BOUNDED_SQL, SCOPED_FTS_SEARCH_SQL,
-    is_search_stop_term, query_scoped_fts_candidates,
+    SCOPE_ANCHOR_ROWID_SQL, SCOPED_FTS_BOUNDED_ANCHORED_SQL, SCOPED_FTS_BOUNDED_SQL,
+    SCOPED_FTS_SEARCH_SQL, is_search_stop_term, query_scoped_fts_candidates,
 };
 use crate::search_rank::{
     CandidateSignalMeta, exact_literal_bonus, extract_exact_literals,
@@ -98,6 +95,12 @@ pub const fn scoped_fts_bounded_sql() -> &'static str {
 #[must_use]
 pub const fn scoped_fts_bounded_anchored_sql() -> &'static str {
     SCOPED_FTS_BOUNDED_ANCHORED_SQL
+}
+
+/// Returns the scope max-rowid anchor lookup SQL used before anchored FTS5 scans (`DRS-219`).
+#[must_use]
+pub const fn scoped_fts_anchor_rowid_sql() -> &'static str {
+    SCOPE_ANCHOR_ROWID_SQL
 }
 
 /// Executes a read-only project-scoped search over active decisions and `fts_messages`.
@@ -215,23 +218,10 @@ pub fn search_project_with_conn(
     let fts_rows =
         query_scoped_fts_candidates(conn, &scope, &req.query, &query_terms, req.limit.max(1))?;
     for row in fts_rows {
-        let msg_key = (
-            row.host.clone(),
-            row.source_id.clone(),
-            row.session_id.clone(),
-            row.message_id.clone(),
-        );
+        let msg_key = row.key();
         if covered_msgs.contains(&msg_key) {
             continue;
         }
-        let (Ok(source_id), Ok(session_id), Ok(message_id), Ok(evidence_offset)) = (
-            SourceId::parse(&row.source_id),
-            SessionId::parse(&row.session_id),
-            MessageId::parse(&row.message_id),
-            ByteOffset::from_sqlite_i64(row.byte_offset),
-        ) else {
-            continue;
-        };
         covered_msgs.insert(msg_key);
         let msg_terms = extract_search_tokens(&row.redacted_content);
         let overlap = query_terms.intersection(&msg_terms).count();
@@ -246,10 +236,10 @@ pub fn search_project_with_conn(
                 relevance_score: score,
                 evidence: vec![EvidencePointer {
                     host: row.host,
-                    source_id,
-                    session_id,
-                    message_id,
-                    evidence_offset,
+                    source_id: row.source_id,
+                    session_id: row.session_id,
+                    message_id: row.message_id,
+                    evidence_offset: row.byte_offset,
                     created_at: row.created_at,
                 }],
             },

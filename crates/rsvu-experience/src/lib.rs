@@ -60,8 +60,8 @@ pub use privacy_purge::{migrate_legacy_privacy_and_purge, purge_excluded_and_for
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use search::{
     ScopedSearchRequest, ScopedSearchResponse, SearchHit, SearchHitKind,
-    scoped_fts_bounded_anchored_sql, scoped_fts_bounded_sql, scoped_fts_search_sql,
-    search_project_with_conn,
+    scoped_fts_anchor_rowid_sql, scoped_fts_bounded_anchored_sql, scoped_fts_bounded_sql,
+    scoped_fts_search_sql, search_project_with_conn,
 };
 pub use window_tx::{
     EXTRACTOR_RULE_VERSION, commit_ingest_and_experience_atomic, recompute_session_experience_in_tx,

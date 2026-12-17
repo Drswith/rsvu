@@ -5,8 +5,8 @@ use std::path::Path;
 
 use rsvu_core::{ResolvedScope, RsvuError, SessionId, resolve_scope};
 use rsvu_experience::{
-    ScopedSearchRequest, scoped_fts_bounded_anchored_sql, scoped_fts_bounded_sql,
-    search_project_with_conn,
+    ScopedSearchRequest, scoped_fts_anchor_rowid_sql, scoped_fts_bounded_anchored_sql,
+    scoped_fts_bounded_sql, search_project_with_conn,
 };
 use rsvu_ingest::fts5_code_zh_callback;
 use rsvu_storage::{
@@ -146,6 +146,22 @@ fn bounded_and_anchored_eqp_avoid_full_messages_and_evidence_scans()
         "VIRTUAL TABLE INDEX 192:M1<",
         true,
     )?;
+
+    let anchor_eqp = format!("EXPLAIN QUERY PLAN {}", scoped_fts_anchor_rowid_sql());
+    let mut st = ro.prepare(&anchor_eqp)?;
+    let anchor_details: Vec<String> = st
+        .query_map(params!["r1", "w1"], |r| r.get::<_, String>(3))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let anchor_joined = anchor_details.join("\n");
+    assert!(
+        anchor_joined.contains("COVERING INDEX idx_messages_scope_id"),
+        "expected covering idx_messages_scope_id in EQP:\n{anchor_joined}"
+    );
+    assert!(
+        !anchor_joined.contains("USE TEMP B-TREE"),
+        "unexpected TEMP B-TREE in anchor rowid EQP:\n{anchor_joined}"
+    );
+
     drop(pool);
     Ok(())
 }
@@ -344,6 +360,95 @@ fn highfreq_cross_threshold_recall_drowned_repo_sparse_fallback_and_zero_writes(
     assert_eq!(
         before, after,
         "read-only high-freq searches must write 0 bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn late_imported_older_timestamp_session_is_not_truncated_by_created_at_anchor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let base = fs::canonicalize(tmp.path())?;
+    let repo_target = base.join("repo-late-import");
+    let repo_noise = base.join("repo-late-noise");
+    fs::create_dir_all(&repo_target)?;
+    fs::create_dir_all(&repo_noise)?;
+    let scope_target = resolve_scope(&repo_target)?;
+    let scope_noise = resolve_scope(&repo_noise)?;
+
+    let db_path = base.join("late219.db");
+    let pool = open_pool(&db_path)?;
+    pool.with_writer(|conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+
+        // 1. First ingest 520 newer-dated unrelated messages in target scope (smaller rowids, higher created_at).
+        for i in 1..=520_i64 {
+            insert_msg(
+                &tx,
+                &scope_target,
+                "s-newer",
+                &format!("m-newer-{i}"),
+                i,
+                1_750_000_000 + i,
+                "assistant",
+                &format!("unrelated newer status note {i}"),
+            )?;
+        }
+        // 2. Then backfill an older-timestamped session matching `error` (higher rowid, lower created_at).
+        insert_msg(
+            &tx,
+            &scope_target,
+            "s-backfill",
+            "m-backfill-1",
+            1,
+            1_600_000_001,
+            "user",
+            "error late_backfill_marker older timestamp ingested after newer rows",
+        )?;
+        // 3. Then ingest 2,500 matching `error` noise messages in another repository (> 2,048 budget).
+        for i in 1..=2_500_i64 {
+            insert_msg(
+                &tx,
+                &scope_noise,
+                "s-noise",
+                &format!("m-noise-{i}"),
+                i,
+                1_760_000_000 + i,
+                "assistant",
+                &format!("error cross repo noise {i}"),
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO fts_messages(fts_messages) VALUES('rebuild')",
+            [],
+        )
+        .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+        Ok(())
+    })?;
+    drop(pool);
+
+    let ro = open_ro(&db_path)?;
+    let res = search_project_with_conn(
+        &ro,
+        &ScopedSearchRequest {
+            cwd: repo_target,
+            host: "codex".to_owned(),
+            session_id: SessionId::parse("q-late-219")?,
+            query: "error".to_owned(),
+            limit: 5,
+            include_global_rules: false,
+        },
+    )?;
+    assert!(
+        res.hits
+            .iter()
+            .any(|h| h.summary_text.contains("late_backfill_marker")),
+        "max-rowid anchor must find backfilled old-timestamp row with higher rowid: {:?}",
+        res.hits
     );
     Ok(())
 }

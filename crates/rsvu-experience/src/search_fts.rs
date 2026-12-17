@@ -4,7 +4,7 @@
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::collections::HashSet;
 
-use rsvu_core::{ResolvedScope, RsvuError};
+use rsvu_core::{ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, SourceId};
 use rsvu_ingest::tokenize_code_zh;
 use rsvu_sqlite_ffi::Fts5TokenizeMode;
 
@@ -125,13 +125,16 @@ const SCOPE_RECENT_FALLBACK_SQL: &str =
      ORDER BY m.created_at DESC
      LIMIT ?3";
 
+pub(crate) const SCOPE_ANCHOR_ROWID_SQL: &str =
+    "SELECT id FROM messages WHERE repo_id = ?1 AND worktree_id = ?2 ORDER BY id DESC LIMIT 1";
+
 #[derive(Debug, Clone)]
 pub(crate) struct ScopedFtsRow {
     pub(crate) host: String,
-    pub(crate) source_id: String,
-    pub(crate) session_id: String,
-    pub(crate) message_id: String,
-    pub(crate) byte_offset: i64,
+    pub(crate) source_id: SourceId,
+    pub(crate) session_id: SessionId,
+    pub(crate) message_id: MessageId,
+    pub(crate) byte_offset: ByteOffset,
     pub(crate) created_at: i64,
     pub(crate) redacted_content: String,
     pub(crate) role: String,
@@ -139,12 +142,12 @@ pub(crate) struct ScopedFtsRow {
 }
 
 impl ScopedFtsRow {
-    fn key(&self) -> (String, String, String, String) {
+    pub(crate) fn key(&self) -> (String, String, String, String) {
         (
             self.host.clone(),
-            self.source_id.clone(),
-            self.session_id.clone(),
-            self.message_id.clone(),
+            self.source_id.as_str().to_owned(),
+            self.session_id.as_str().to_owned(),
+            self.message_id.as_str().to_owned(),
         )
     }
 }
@@ -356,7 +359,7 @@ fn load_scope_newest_rowid(
     scope: &ResolvedScope,
 ) -> Result<Option<i64>, RsvuError> {
     conn.query_row(
-        "SELECT id FROM messages WHERE repo_id = ?1 AND worktree_id = ?2 ORDER BY created_at DESC LIMIT 1",
+        SCOPE_ANCHOR_ROWID_SQL,
         params![scope.repo_id.as_str(), scope.worktree_id.as_str()],
         |r| r.get(0),
     )
@@ -390,7 +393,9 @@ fn run_scope_recent_fallback(
         .collect();
     let mut out = Vec::new();
     for item in mapped {
-        let row = item.map_err(|e| map_fts_sql_err("search_scope_fallback_row", e))?;
+        let Some(row) = item.map_err(|e| map_fts_sql_err("search_scope_fallback_row", e))? else {
+            continue;
+        };
         let msg_tokens = tokenize_code_zh(&row.redacted_content, Fts5TokenizeMode::Document);
         if msg_tokens
             .iter()
@@ -405,27 +410,48 @@ fn run_scope_recent_fallback(
     Ok(out)
 }
 
-fn decode_fts_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScopedFtsRow> {
-    Ok(ScopedFtsRow {
-        host: r.get(0)?,
-        source_id: r.get(1)?,
-        session_id: r.get(2)?,
-        message_id: r.get(3)?,
-        byte_offset: r.get(4)?,
-        created_at: r.get(5)?,
-        redacted_content: r.get(6)?,
-        role: r.get(7)?,
-        subpath: r.get(8)?,
-    })
+fn decode_fts_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ScopedFtsRow>> {
+    let host: String = r.get(0)?;
+    let sid_raw: String = r.get(1)?;
+    let sess_raw: String = r.get(2)?;
+    let mid_raw: String = r.get(3)?;
+    let off_raw: i64 = r.get(4)?;
+    let created_at: i64 = r.get(5)?;
+    let redacted_content: String = r.get(6)?;
+    let role: String = r.get(7)?;
+    let subpath: Option<String> = r.get(8)?;
+
+    let (Ok(source_id), Ok(session_id), Ok(message_id), Ok(byte_offset)) = (
+        SourceId::parse(&sid_raw),
+        SessionId::parse(&sess_raw),
+        MessageId::parse(&mid_raw),
+        ByteOffset::from_sqlite_i64(off_raw),
+    ) else {
+        return Ok(None);
+    };
+
+    Ok(Some(ScopedFtsRow {
+        host,
+        source_id,
+        session_id,
+        message_id,
+        byte_offset,
+        created_at,
+        redacted_content,
+        role,
+        subpath,
+    }))
 }
 
 fn collect_rows<I>(iter: I) -> Result<Vec<ScopedFtsRow>, RsvuError>
 where
-    I: Iterator<Item = rusqlite::Result<ScopedFtsRow>>,
+    I: Iterator<Item = rusqlite::Result<Option<ScopedFtsRow>>>,
 {
     let mut out = Vec::new();
     for item in iter {
-        out.push(item.map_err(|e| map_fts_sql_err("search_fts_row", e))?);
+        if let Some(row) = item.map_err(|e| map_fts_sql_err("search_fts_row", e))? {
+            out.push(row);
+        }
     }
     Ok(out)
 }
