@@ -12,7 +12,9 @@ use crate::cutover_hooks::{
     json_flat_event_has_rsvu, json_nested_event_has_rsvu, parse_json_doc, parse_optional_json_map,
     read_optional_utf8, transform_flat_cursor_hooks, transform_nested_hooks,
 };
-use crate::cutover_toml::{inspect_codex_toml_mcp, transform_codex_toml_to_rsvu};
+use crate::cutover_toml::{
+    inspect_codex_toml_mcp, split_shell_tokens, transform_codex_toml_to_rsvu,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientKind {
@@ -47,6 +49,19 @@ impl ClientKind {
         }
     }
 
+    pub(crate) const fn all() -> [Self; 4] {
+        [Self::Codex, Self::Cursor, Self::ClaudeCode, Self::Opencode]
+    }
+
+    pub(crate) const fn isolation_role(self) -> &'static str {
+        match self {
+            Self::Codex => "rsvu_client_codex",
+            Self::Cursor => "rsvu_client_cursor",
+            Self::ClaudeCode => "rsvu_client_claude_code",
+            Self::Opencode => "rsvu_client_opencode",
+        }
+    }
+
     pub(crate) fn managed_relative_files(self) -> &'static [&'static str] {
         match self {
             Self::Codex => &["config.toml", "hooks.json"],
@@ -63,6 +78,8 @@ pub(crate) struct CutoverTargetConfig {
     pub runtime_dir: PathBuf,
     pub db_path: PathBuf,
     pub project_cwd: Option<PathBuf>,
+    pub discovery_home: Option<PathBuf>,
+    pub source_overrides: Vec<(&'static str, PathBuf)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -308,6 +325,14 @@ fn build_mcp_args(target: &CutoverTargetConfig, host: &str) -> Vec<String> {
         "--auto-discover-sources".to_owned(),
         "--session-auto".to_owned(),
     ];
+    if let Some(ref home) = target.discovery_home {
+        args.push("--home-dir".to_owned());
+        args.push(home.to_string_lossy().into_owned());
+    }
+    for (flag, path) in &target.source_overrides {
+        args.push((*flag).to_owned());
+        args.push(path.to_string_lossy().into_owned());
+    }
     if let Some(ref cwd) = target.project_cwd {
         args.push("--cwd".to_owned());
         args.push(cwd.to_string_lossy().into_owned());
@@ -425,54 +450,6 @@ fn command_tokens_match_bin_depth(cmd: &str, targets: &[&str], depth: usize) -> 
         }
     }
     false
-}
-
-pub(crate) fn split_shell_tokens(cmd: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in cmd.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            } else {
-                cur.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            c if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    tokens
 }
 
 #[cfg(test)]

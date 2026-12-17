@@ -167,10 +167,25 @@ impl DaemonServer {
         let mut watch_sources = config_arc.watch_sources.clone();
         let mut external_sources = config_arc.external_sqlite_sources.clone();
         let auto_roots = if config_arc.auto_discover_sources {
-            let roots = match config_arc.auto_discover_home.as_ref() {
+            let mut roots = match config_arc.auto_discover_home.as_ref() {
                 Some(home) => HostDiscoveryRoots::from_home(home.clone()),
                 None => HostDiscoveryRoots::from_env(),
             };
+            for src in &watch_sources {
+                match src.host.as_str() {
+                    "codex" => roots.codex_dir = None,
+                    "claude-code" => roots.claude_dir = None,
+                    "cursor" => roots.cursor_transcript_dirs.clear(),
+                    _ => {}
+                }
+            }
+            for src in &external_sources {
+                match src.host.as_str() {
+                    "cursor" => roots.cursor_db = None,
+                    "opencode" => roots.opencode_db = None,
+                    _ => {}
+                }
+            }
             let known_roots: BTreeSet<_> = watch_sources
                 .iter()
                 .map(|w| normalize_watch_path(&w.root_dir))

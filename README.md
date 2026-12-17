@@ -134,19 +134,38 @@ flowchart LR
 
 ## 快速开始（新用户）
 
-### 1. 环境要求与源码编译
+### 1. 环境要求、预编译安装与源码编译
 
 * **系统**：macOS（arm64 已全套实测；其他类 Unix 平台可编译但 FSEvents 与 `footprint` 遥测针对 macOS）
 * **Rust 工具链**：`1.100.1`（见 [`rust-toolchain.toml`](rust-toolchain.toml)，2024 edition）
 
 ```bash
+# 方式 A：使用预编译安装脚本（校验 SHA256SUMS 后原子安装到 ~/.local/bin/rsvu 并自检）
+./scripts/release/install.sh
+
+# 方式 B：本地构建可验证 GitHub Release 产物与 SHA256SUMS（macOS arm64）
+./scripts/release/build_macos_release.sh --out-dir ./dist
+# 同时提供 Homebrew Formula 骨架：packaging/homebrew/rsvu.rb
+
+# 方式 C：直接从源码构建安装
 cargo build --release --locked
 # 产出单二进制：./target/release/rsvu（约 6.0 MiB）
-# 可选安装到 PATH：
 install -m 0755 target/release/rsvu ~/.local/bin/rsvu
 ```
 
-### 2. 初始化独立数据库与入库
+### 2. 一键体检与零配置初始化（推荐）
+
+```bash
+# 运行 6 项全面诊断体检（宿主源、存储隔离、隐私迁移锁、Daemon footprint、四端单钩子、SQLite 堆上限）
+rsvu doctor
+
+# 预览或执行全新安装一键初始化（--skip-sync 可跳过首次四宿主同步；--clients 指定端）
+rsvu setup --dry-run
+rsvu setup
+```
+
+<details>
+<summary>手动分步初始化参考（可选，适合自定义目录与调优）</summary>
 
 ```bash
 DB=~/.local/share/rsvu/rsvu.db
@@ -159,12 +178,14 @@ rsvu self-check --db "$DB" --verify-nomem-guard
 # 如无旧版 deja 规则，可显式迁移空规则集以解锁写入门禁
 rsvu migrate-legacy-policy --db "$DB"
 
-# 导入 Codex 历史会话目录（离线分段模式）
-rsvu ingest-codex-dir --db "$DB" --dir ~/.codex/sessions --mode offline --require-migrated-policy
+# 导入四宿主历史会话（或单独使用 ingest-codex-dir / ingest-claude-dir）
+rsvu sync --db "$DB" --require-migrated-policy
 
-# 启动共享守护进程（baseline 内存档：16 MiB 页缓存 / 32 MiB 硬上限）
-rsvu daemon --db "$DB" --runtime-dir "$RT" --require-migrated-policy --watch-codex-dir ~/.codex/sessions
+# 启动共享守护进程（支持 --auto-discover-sources 四宿主 FSEvents + 外部 WAL 轮询）
+rsvu daemon --db "$DB" --runtime-dir "$RT" --require-migrated-policy --auto-discover-sources
 ```
+
+</details>
 
 ### 3. 本地检索、交互浏览与笔记管理
 
@@ -197,36 +218,47 @@ rsvu read-evidence --runtime-dir "$RT" --cwd "$(pwd)" --host codex --session dev
 
 `rsvu` **强制隔离数据目录**，绝不修改、覆盖或反写 `~/.config/deja`、`~/.local/share/deja` 或 `~/.cache/deja*`。
 
+### 一键迁移向导（推荐）
+
+```bash
+# 1. 先运行体检与迁移预演（--dry-run 零磁盘写入）
+rsvu doctor
+rsvu setup --from-deja --dry-run
+
+# 2. 一键完成隔离校验 → 建库 → 迁移隐私策略 → 导入旧版笔记 → 四宿主同步 → 客户端原子切流
+rsvu setup --from-deja
+
+# 3. 切流后健康体检（含运行中 Daemon 内存占用核验）
+rsvu doctor --require-daemon
+
+# 4. 随时一键逐字节无损回退至 déjà vu（保留原始 SHA-256 校验）
+rsvu setup --rollback
+```
+
+<details>
+<summary>分步底层命令参考（适合单端微调与脚本编排）</summary>
+
 ```bash
 DB=~/.local/share/rsvu/rsvu.db
 RT=~/.local/state/rsvu
 BIN="$(command -v rsvu)"
 
-# 1. 核验存储物理隔离（若路径重叠会 fail-closed 拒绝继续）
 rsvu check-isolation --db "$DB" --runtime-dir "$RT"
-
-# 2. 只读盘点旧库资产（可恢复会话、无源文件的孤儿会话、个人笔记与排除规则）
 rsvu inventory-legacy
-
-# 3. 先行迁移排除规则与已遗忘会话墓碑（未迁移前拒绝入库和切换）
 rsvu migrate-legacy-policy --db "$DB"
-
-# 4. 导入旧版 notes.jsonl 与仓库记忆文件（存在时导入）
 rsvu import-legacy-assets --db "$DB" --legacy-data-dir ~/.local/share/deja --require-migrated-policy
+rsvu sync --db "$DB" --require-migrated-policy
 
-# 5. 构建 rsvu 本地索引（1 GiB 级 `synth_v2` 语料按上述全量解析基准约耗时 `~3 分钟`、SQLite DB 约占原日志 `45%` 磁盘空间；支持按需导入 Codex / Cursor / Claude / OpenCode）
-rsvu ingest-codex-dir --db "$DB" --dir ~/.codex/sessions --require-migrated-policy
-
-# 6. 单客户端备份 → 切换 → 单钩子互斥核验（支持 codex | cursor | claude-code | opencode）
 rsvu cutover backup --client codex --client-dir ~/.codex --backup-dir "$RT/backups/codex"
 rsvu cutover apply  --client codex --client-dir ~/.codex --backup-dir "$RT/backups/codex" \
   --db "$DB" --runtime-dir "$RT" --rsvu-bin "$BIN"
 rsvu cutover check-single-hook --client codex --client-dir ~/.codex --expect-mode rsvu
 
-# 7. 随时一键逐字节回退至 déjà vu
 rsvu cutover rollback --client codex --client-dir ~/.codex --backup-dir "$RT/backups/codex"
 rsvu cutover check-single-hook --client codex --client-dir ~/.codex --expect-mode legacy
 ```
+
+</details>
 
 * **孤儿历史只读兜底**：针对原始日志已删除、仅存留在旧版 `sessions.bin` 中的会话，可使用 [`scripts/migration/legacy_readonly_query.sh`](scripts/migration/legacy_readonly_query.sh) 在 APFS CoW 临时沙箱中只读查询旧版 `deja`，零污染风险。
 
