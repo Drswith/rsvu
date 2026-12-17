@@ -18,10 +18,12 @@ use crate::search_fts::{
     SCOPED_FTS_SEARCH_SQL, is_search_stop_term, query_scoped_fts_candidates,
 };
 use crate::search_rank::{
-    CandidateSignalMeta, exact_literal_bonus, extract_exact_literals,
-    lookup_action_matched_messages, recency_decay_bonus, role_weight, subpackage_bonus,
+    CandidateSignalMeta, lookup_action_matched_messages, recency_decay_bonus, role_weight,
+    subpackage_bonus,
 };
-use crate::search_summary::{MAX_SEARCH_SUMMARY_BYTES, bound_search_summary};
+use crate::search_summary::{
+    MAX_SEARCH_SUMMARY_BYTES, bound_search_summary, exact_literal_bonus, extract_exact_literals,
+};
 
 /// Explicit request context for project-scoped `search` (`AGENTS.md` §1.2: never infer `cwd`).
 #[derive(Debug, Clone)]

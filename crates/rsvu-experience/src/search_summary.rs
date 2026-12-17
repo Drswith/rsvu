@@ -1,6 +1,124 @@
-//! UTF-8 boundary-preserving search summary truncation helper (`DRS-221`).
+//! UTF-8 boundary-preserving search summary truncation and exact literal extraction (`DRS-205`, `DRS-221`).
 
 use std::collections::HashSet;
+
+#[derive(Debug, Default)]
+pub(crate) struct ExactQueryLiterals {
+    pub paths: Vec<String>,
+    pub symbols: Vec<String>,
+    pub commands: Vec<String>,
+}
+
+pub(crate) fn extract_exact_literals(raw_query: &str) -> ExactQueryLiterals {
+    let mut out = ExactQueryLiterals::default();
+    let mut seen = HashSet::new();
+
+    // Capture backticked literal command/path spans first (e.g. `cargo test --locked`).
+    let mut rest = raw_query;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let span = after[..end].trim();
+        if span.len() >= 3 && seen.insert(span.to_owned()) {
+            classify_literal_token(span, &mut out);
+        }
+        rest = &after[end + 1..];
+    }
+
+    for raw in raw_query.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '，' | '。' | '（' | '）' | ',' | ';')
+    }) {
+        let tok = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | '.'));
+        if tok.len() < 3 || !seen.insert(tok.to_owned()) {
+            continue;
+        }
+        classify_literal_token(tok, &mut out);
+    }
+
+    out
+}
+
+fn classify_literal_token(tok: &str, out: &mut ExactQueryLiterals) {
+    let is_path = tok.contains('/') || has_source_extension(tok);
+    if is_path {
+        out.paths.push(tok.to_owned());
+        return;
+    }
+    let has_camel = tok.len() >= 4
+        && tok.chars().any(|c| c.is_ascii_lowercase())
+        && tok.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2;
+    let has_snake = tok.len() >= 4
+        && tok.contains('_')
+        && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if has_camel || has_snake {
+        out.symbols.push(tok.to_owned());
+        return;
+    }
+    if tok.contains(' ')
+        || matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "cargo"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "pytest"
+                | "rustc"
+                | "git"
+                | "uv"
+                | "make"
+                | "docker"
+        )
+    {
+        out.commands.push(tok.to_owned());
+    }
+}
+
+fn has_source_extension(tok: &str) -> bool {
+    let Some((_, ext)) = tok.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "sql"
+            | "json"
+            | "toml"
+            | "md"
+            | "yaml"
+            | "yml"
+    )
+}
+
+pub(crate) fn exact_literal_bonus(text: &str, lits: &ExactQueryLiterals) -> i32 {
+    let mut bonus = 0_i32;
+    let text_lower = text.to_lowercase();
+    for p in &lits.paths {
+        if text_lower.contains(&p.to_lowercase()) {
+            bonus = bonus.saturating_add(32);
+            break;
+        }
+    }
+    for sym in &lits.symbols {
+        if text.contains(sym) {
+            bonus = bonus.saturating_add(32);
+            break;
+        }
+    }
+    for cmd in &lits.commands {
+        if text_lower.contains(&cmd.to_lowercase()) {
+            bonus = bonus.saturating_add(24);
+            break;
+        }
+    }
+    bonus
+}
 
 /// Maximum UTF-8 byte length kept inline in [`crate::search::SearchHit::summary_text`] (`DRS-221`).
 pub(crate) const MAX_SEARCH_SUMMARY_BYTES: usize = 2_048;

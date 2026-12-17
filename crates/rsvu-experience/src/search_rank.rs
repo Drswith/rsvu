@@ -8,13 +8,9 @@ use rsvu_core::{ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, Sour
 
 use crate::model::EvidencePointer;
 use crate::search::{SearchHit, SearchHitKind};
-
-#[derive(Debug, Default)]
-pub(crate) struct ExactQueryLiterals {
-    pub paths: Vec<String>,
-    pub symbols: Vec<String>,
-    pub commands: Vec<String>,
-}
+use crate::search_summary::ExactQueryLiterals;
+#[cfg(test)]
+use crate::search_summary::extract_exact_literals;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CandidateSignalMeta {
@@ -23,93 +19,6 @@ pub(crate) struct CandidateSignalMeta {
     pub subpath: Option<String>,
     pub worktree_id: Option<String>,
     pub has_action_match: bool,
-}
-
-pub(crate) fn extract_exact_literals(raw_query: &str) -> ExactQueryLiterals {
-    let mut out = ExactQueryLiterals::default();
-    let mut seen = HashSet::new();
-
-    // Capture backticked literal command/path spans first (e.g. `cargo test --locked`).
-    let mut rest = raw_query;
-    while let Some(start) = rest.find('`') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('`') else {
-            break;
-        };
-        let span = after[..end].trim();
-        if span.len() >= 3 && seen.insert(span.to_owned()) {
-            classify_literal_token(span, &mut out);
-        }
-        rest = &after[end + 1..];
-    }
-
-    for raw in raw_query.split(|c: char| {
-        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '，' | '。' | '（' | '）' | ',' | ';')
-    }) {
-        let tok = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | '.'));
-        if tok.len() < 3 || !seen.insert(tok.to_owned()) {
-            continue;
-        }
-        classify_literal_token(tok, &mut out);
-    }
-
-    out
-}
-
-fn classify_literal_token(tok: &str, out: &mut ExactQueryLiterals) {
-    let is_path = tok.contains('/') || has_source_extension(tok);
-    if is_path {
-        out.paths.push(tok.to_owned());
-        return;
-    }
-    let has_camel = tok.len() >= 4
-        && tok.chars().any(|c| c.is_ascii_lowercase())
-        && tok.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2;
-    let has_snake = tok.len() >= 4
-        && tok.contains('_')
-        && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if has_camel || has_snake {
-        out.symbols.push(tok.to_owned());
-        return;
-    }
-    if tok.contains(' ')
-        || matches!(
-            tok.to_ascii_lowercase().as_str(),
-            "cargo"
-                | "npm"
-                | "pnpm"
-                | "yarn"
-                | "pytest"
-                | "rustc"
-                | "git"
-                | "uv"
-                | "make"
-                | "docker"
-        )
-    {
-        out.commands.push(tok.to_owned());
-    }
-}
-
-fn has_source_extension(tok: &str) -> bool {
-    let Some((_, ext)) = tok.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "rs" | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "py"
-            | "go"
-            | "sql"
-            | "json"
-            | "toml"
-            | "md"
-            | "yaml"
-            | "yml"
-    )
 }
 
 pub(crate) fn role_weight(role: &str) -> i32 {
@@ -149,30 +58,6 @@ pub(crate) fn subpackage_bonus(caller_sub: Option<&str>, target_sub: Option<&str
     }
 }
 
-pub(crate) fn exact_literal_bonus(text: &str, lits: &ExactQueryLiterals) -> i32 {
-    let mut bonus = 0_i32;
-    let text_lower = text.to_lowercase();
-    for p in &lits.paths {
-        if text_lower.contains(&p.to_lowercase()) {
-            bonus = bonus.saturating_add(32);
-            break;
-        }
-    }
-    for sym in &lits.symbols {
-        if text.contains(sym) {
-            bonus = bonus.saturating_add(32);
-            break;
-        }
-    }
-    for cmd in &lits.commands {
-        if text_lower.contains(&cmd.to_lowercase()) {
-            bonus = bonus.saturating_add(24);
-            break;
-        }
-    }
-    bonus
-}
-
 const ACTION_LOOKUP_SQL: &str =
     "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
                     m.created_at, m.redacted_content, m.role, s.subpath, m.worktree_id
@@ -196,31 +81,26 @@ const ACTION_LOOKUP_SQL: &str =
              ORDER BY m.created_at DESC
              LIMIT 16";
 
-const ACTION_CMD_LOOKUP_SQL: &str = "WITH cand_actions AS (
-         SELECT a.host, a.source_id, a.session_id, a.turn_seq, a.repo_id, a.worktree_id
-         FROM actions a
-         WHERE a.repo_id = ?1 AND a.worktree_id = ?2
-           AND a.command_name LIKE ?3
-         ORDER BY a.created_at DESC
-         LIMIT 64
-     )
-     SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
+const ACTION_CMD_LOOKUP_SQL: &str =
+    "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
             m.created_at, m.redacted_content, m.role, s.subpath, m.worktree_id
-     FROM cand_actions a
+     FROM actions a INDEXED BY idx_actions_scope_created
      CROSS JOIN messages m
        ON m.host = a.host AND m.source_id = a.source_id
       AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
       AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
      LEFT JOIN sessions s
        ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
-     WHERE NOT EXISTS (
-         SELECT 1 FROM decision_evidence de2
-         JOIN decisions d2 ON d2.decision_id = de2.decision_id
-         WHERE de2.host = m.host AND de2.source_id = m.source_id
-           AND de2.session_id = m.session_id AND de2.message_id = m.message_id
-           AND d2.status != 'active'
-     )
-     ORDER BY m.created_at DESC
+     WHERE a.repo_id = ?1 AND a.worktree_id = ?2
+       AND a.command_name LIKE ?3
+       AND NOT EXISTS (
+           SELECT 1 FROM decision_evidence de2
+           JOIN decisions d2 ON d2.decision_id = de2.decision_id
+           WHERE de2.host = m.host AND de2.source_id = m.source_id
+             AND de2.session_id = m.session_id AND de2.message_id = m.message_id
+             AND d2.status != 'active'
+       )
+     ORDER BY a.created_at DESC
      LIMIT 16";
 
 /// Performs a bounded indexed lookup on `actions` (`LIMIT 16`) for exact file paths or commands,
@@ -420,8 +300,101 @@ mod tests {
                     .any(|d| d.contains("idx_actions_scope_created")),
                 "expected idx_actions_scope_created in EQP: {details:?}"
             );
+            assert!(
+                !details.iter().any(|d| d.contains("USE TEMP B-TREE")),
+                "unexpected TEMP B-TREE in streamed action cmd EQP: {details:?}"
+            );
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn action_cmd_lookup_keeps_streaming_past_64_newer_superseded_actions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let scope_dir = std::fs::canonicalize(tmp.path())?.join("repo");
+        std::fs::create_dir_all(&scope_dir)?;
+        let scope = rsvu_core::resolve_scope(&scope_dir)?;
+        let pool = StoragePool::open(&tmp.path().join("cmd_sup.db"), MemoryBudget::default())?;
+        pool.with_writer(|conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO sessions (
+                    host, source_id, session_id, repo_id, worktree_id, subpath, started_at, updated_at, pending_recompute
+                 ) VALUES ('codex', 's1', 'sess-cmd', ?1, ?2, NULL, 1700000000, 1700000000, 0)",
+                params![scope.repo_id.as_str(), scope.worktree_id.as_str()],
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO decisions (
+                    decision_id, scope_kind, repo_id, worktree_id, topic_key,
+                    confirmation_state, status, superseded_by, valid_from, valid_until, rule_version, summary_text
+                 ) VALUES ('dec-sup-cmd', 'repo', ?1, ?2, NULL, 'inferred', 'superseded', NULL, 1700000000, NULL, 1, 'old')",
+                params![scope.repo_id.as_str(), scope.worktree_id.as_str()],
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+
+            // Older eligible message + command action at turn 1 (command NOT mentioned in body).
+            tx.execute(
+                "INSERT INTO messages (
+                    host, source_id, session_id, message_id, repo_id, worktree_id,
+                    turn_seq, role, created_at, byte_offset, byte_len, content_hash, redacted_content, summary
+                 ) VALUES ('codex', 's1', 'sess-cmd', 'm-eligible', ?1, ?2, 1, 'user', 1700000001, 100, 16, 'h', 'eligible_cmd_hit', 'eligible_cmd_hit')",
+                params![scope.repo_id.as_str(), scope.worktree_id.as_str()],
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO actions (
+                    host, source_id, session_id, action_id, repo_id, worktree_id,
+                    turn_seq, action_kind, rel_path, command_name, exit_code, reverted, evidence_offset, created_at
+                 ) VALUES ('codex', 's1', 'sess-cmd', 'a-eligible', ?1, ?2, 1, 'exec', NULL, 'cargo test --locked', 0, 0, 100, 1700000001)",
+                params![scope.repo_id.as_str(), scope.worktree_id.as_str()],
+            )
+            .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+
+            // 70 newer superseded command actions (turns 2..=71).
+            for t in 2..=71_i64 {
+                let mid = format!("m-sup-{t}");
+                let aid = format!("a-sup-{t}");
+                let ts = 1_700_000_000 + t;
+                tx.execute(
+                    "INSERT INTO messages (
+                        host, source_id, session_id, message_id, repo_id, worktree_id,
+                        turn_seq, role, created_at, byte_offset, byte_len, content_hash, redacted_content, summary
+                     ) VALUES ('codex', 's1', 'sess-cmd', ?1, ?2, ?3, ?4, 'assistant', ?5, ?6, 10, 'h', 'superseded', 'superseded')",
+                    params![mid, scope.repo_id.as_str(), scope.worktree_id.as_str(), t, ts, t * 100],
+                )
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO actions (
+                        host, source_id, session_id, action_id, repo_id, worktree_id,
+                        turn_seq, action_kind, rel_path, command_name, exit_code, reverted, evidence_offset, created_at
+                     ) VALUES ('codex', 's1', 'sess-cmd', ?1, ?2, ?3, ?4, 'exec', NULL, 'cargo test --locked', 0, 0, ?5, ?6)",
+                    params![aid, scope.repo_id.as_str(), scope.worktree_id.as_str(), t, t * 100, ts],
+                )
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO decision_evidence (
+                        decision_id, host, source_id, session_id, message_id, evidence_offset, created_at
+                     ) VALUES ('dec-sup-cmd', 'codex', 's1', 'sess-cmd', ?1, ?2, ?3)",
+                    params![mid, t * 100, ts],
+                )
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            }
+            tx.commit()
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            Ok(())
+        })?;
+
+        let hits = pool.with_reader(|conn| {
+            let lits = extract_exact_literals("`cargo`");
+            lookup_action_matched_messages(conn, &scope, &lits, &HashSet::new())
+        })?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0.summary_text, "eligible_cmd_hit");
         Ok(())
     }
 }
