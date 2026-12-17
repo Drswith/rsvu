@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use rsvu_core::{ByteOffset, SessionId};
+use rsvu_core::{ByteOffset, MessageId, SessionId};
 
 use crate::cursor_parser::{ParsedCursorAction, cursor_evidence_offset, decode_workspace_path};
 use crate::opencode_v2::extract_opencode_tool_output_text;
@@ -168,10 +168,11 @@ pub fn parse_opencode_part_json(
     session_workdir: Option<&Path>,
     now_unix: i64,
 ) -> Option<ParsedOpencodePart> {
-    parse_opencode_part_json_with_hints(
+    let session_id = SessionId::parse(session_id_raw).ok()?;
+    parse_opencode_part_json_inner(
         part_id,
         message_id,
-        session_id_raw,
+        session_id,
         time_created_raw,
         data_json,
         msg_meta,
@@ -182,14 +183,14 @@ pub fn parse_opencode_part_json(
     )
 }
 
-/// Parses an OpenCode v1 `part` or v2 `session_part` JSON payload using optional schema column hints
-/// (`part_type_hint`, `call_id_hint`), enforcing strict `session_id` ownership on `msg_meta`.
+/// Parses an OpenCode v1 `part` or v2 `session_part` JSON payload using typed identifiers and
+/// optional schema column hints (`part_type_hint`, `call_id_hint`).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn parse_opencode_part_json_with_hints(
-    part_id: &str,
-    message_id: &str,
-    session_id_raw: &str,
+    part_id: &MessageId,
+    message_id: &MessageId,
+    session_id: &SessionId,
     time_created_raw: Option<i64>,
     data_json: &str,
     msg_meta: Option<&OpencodeMessageMeta>,
@@ -198,7 +199,33 @@ pub fn parse_opencode_part_json_with_hints(
     part_type_hint: Option<&str>,
     call_id_hint: Option<&str>,
 ) -> Option<ParsedOpencodePart> {
-    let session_id = SessionId::parse(session_id_raw).ok()?;
+    parse_opencode_part_json_inner(
+        part_id.as_str(),
+        message_id.as_str(),
+        session_id.clone(),
+        time_created_raw,
+        data_json,
+        msg_meta,
+        session_workdir,
+        now_unix,
+        part_type_hint,
+        call_id_hint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_opencode_part_json_inner(
+    part_id: &str,
+    message_id: &str,
+    session_id: SessionId,
+    time_created_raw: Option<i64>,
+    data_json: &str,
+    msg_meta: Option<&OpencodeMessageMeta>,
+    session_workdir: Option<&Path>,
+    now_unix: i64,
+    part_type_hint: Option<&str>,
+    call_id_hint: Option<&str>,
+) -> Option<ParsedOpencodePart> {
     let val: Value = serde_json::from_str(data_json).ok()?;
     let obj = val.as_object()?;
     let part_type = obj
@@ -211,7 +238,7 @@ pub fn parse_opencode_part_json_with_hints(
 
     // P1-2: Never trust message metadata whose session_id disagrees with this part's session_id.
     let owned_msg =
-        msg_meta.filter(|m| m.session_id == session_id_raw && m.message_id == message_id);
+        msg_meta.filter(|m| m.session_id == session_id.as_str() && m.message_id == message_id);
     let workdir_hint = owned_msg
         .and_then(|m| m.workdir.as_deref())
         .or(session_workdir)

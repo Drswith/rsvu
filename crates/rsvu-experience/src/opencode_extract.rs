@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
-use rsvu_core::{RsvuError, RuleVersion, SourceId};
+use rsvu_core::{RsvuError, RuleVersion, SessionId, SourceId};
 use rsvu_ingest::{
     ExclusionPolicy, OPENCODE_HOST, OpencodeDetectedSchema, OpencodeIngestOptions,
     OpencodeSchemaVersion, OpencodeV2PageCursor, Redactor, detect_opencode_schema_short_tx,
@@ -274,12 +274,13 @@ fn drain_pending_sessions(
             SessionReconcileState::Active(fp) => fp,
         };
 
+        let sess_id = SessionId::parse(&sid)?;
         let outcome = stream_opencode_session_parts_for_schema_short_tx(
             pool,
             opencode_db_path,
             &ctx.opts.open_config,
             schema,
-            &sid,
+            &sess_id,
             |page| {
                 let stats = pool.with_writer(|w| {
                     let tx = w

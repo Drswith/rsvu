@@ -4,6 +4,7 @@
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
+use rsvu_core::SessionId;
 use rsvu_storage::{
     ExternalRow, ExternalSqlErr, SqlKeyValue, classify_external_sql_err, hash_external_row_fields,
 };
@@ -14,7 +15,7 @@ use crate::opencode_v2::OpencodeDetectedSchema;
 /// bounded short read-only transactions.
 #[derive(Debug, Clone, Default)]
 pub struct OpencodeV2PageCursor {
-    session_filter: Option<String>,
+    session_filter: Option<SessionId>,
     after_msg: Option<(String, i64, String)>,
     resume_msg: Option<ResumeV2Message>,
     eof: bool,
@@ -23,7 +24,7 @@ pub struct OpencodeV2PageCursor {
 impl OpencodeV2PageCursor {
     /// Creates a new cursor for scanning either all sessions (`None`) or a single session (`Some`).
     #[must_use]
-    pub fn new(session_filter: Option<String>) -> Self {
+    pub fn new(session_filter: Option<SessionId>) -> Self {
         Self {
             session_filter,
             after_msg: None,
@@ -34,7 +35,7 @@ impl OpencodeV2PageCursor {
 
     /// Creates a cursor scoped to one OpenCode session identifier.
     #[must_use]
-    pub fn for_session(session_id: String) -> Self {
+    pub fn for_session(session_id: SessionId) -> Self {
         Self::new(Some(session_id))
     }
 }
@@ -99,8 +100,10 @@ pub fn read_opencode_v2_next_page(
         }
     }
 
-    let msg_batch_limit = max_rows.clamp(1, 256);
-    let msgs = fetch_v2_message_batch(conn, schema, cursor, msg_batch_limit)?;
+    let msg_batch_limit = max_rows.saturating_sub(out.len()).clamp(1, 256);
+    let remaining_bytes = max_bytes.saturating_sub(approx_bytes);
+    let (msgs, stopped_by_budget) =
+        fetch_v2_message_batch(conn, schema, cursor, msg_batch_limit, remaining_bytes)?;
     if msgs.is_empty() {
         cursor.eof = true;
         return Ok(if out.is_empty() { None } else { Some(out) });
@@ -170,7 +173,11 @@ pub fn read_opencode_v2_next_page(
         }
     }
 
-    if consumed == fetched_len && fetched_len < msg_batch_limit && cursor.resume_msg.is_none() {
+    if !stopped_by_budget
+        && consumed == fetched_len
+        && fetched_len < msg_batch_limit
+        && cursor.resume_msg.is_none()
+    {
         cursor.eof = true;
         if out.is_empty() {
             return Ok(None);
@@ -184,7 +191,8 @@ fn fetch_v2_message_batch(
     schema: &OpencodeDetectedSchema,
     cursor: &OpencodeV2PageCursor,
     batch_limit: usize,
-) -> Result<Vec<FetchedV2Msg>, ExternalSqlErr> {
+    remaining_bytes: usize,
+) -> Result<(Vec<FetchedV2Msg>, bool), ExternalSqlErr> {
     let ord_col = if schema.message_has_seq_col {
         "seq"
     } else {
@@ -203,7 +211,7 @@ fn fetch_v2_message_batch(
     let limit_i64 = i64::try_from(batch_limit).unwrap_or(256);
 
     let mut out = Vec::new();
-    match (&cursor.session_filter, &cursor.after_msg) {
+    let stopped = match (&cursor.session_filter, &cursor.after_msg) {
         (Some(target_sid), None) => {
             let sql = format!(
                 "SELECT id, session_id, {type_expr}, {ord_col}, time_created, data
@@ -213,9 +221,14 @@ fn fetch_v2_message_batch(
             );
             let mut st = conn.prepare(&sql).map_err(classify_external_sql_err)?;
             let mut rows = st
-                .query(params![target_sid, limit_i64])
+                .query(params![target_sid.as_str(), limit_i64])
                 .map_err(classify_external_sql_err)?;
-            collect_fetched_msgs(&mut rows, schema.message_has_type_col, &mut out)?;
+            collect_fetched_msgs(
+                &mut rows,
+                schema.message_has_type_col,
+                remaining_bytes,
+                &mut out,
+            )?
         }
         (Some(target_sid), Some((_, prev_ord, prev_id))) => {
             let sql = format!(
@@ -227,9 +240,14 @@ fn fetch_v2_message_batch(
             );
             let mut st = conn.prepare(&sql).map_err(classify_external_sql_err)?;
             let mut rows = st
-                .query(params![target_sid, *prev_ord, prev_id, limit_i64])
+                .query(params![target_sid.as_str(), *prev_ord, prev_id, limit_i64])
                 .map_err(classify_external_sql_err)?;
-            collect_fetched_msgs(&mut rows, schema.message_has_type_col, &mut out)?;
+            collect_fetched_msgs(
+                &mut rows,
+                schema.message_has_type_col,
+                remaining_bytes,
+                &mut out,
+            )?
         }
         (None, None) => {
             let sql = format!(
@@ -242,7 +260,12 @@ fn fetch_v2_message_batch(
             let mut rows = st
                 .query(params![limit_i64])
                 .map_err(classify_external_sql_err)?;
-            collect_fetched_msgs(&mut rows, schema.message_has_type_col, &mut out)?;
+            collect_fetched_msgs(
+                &mut rows,
+                schema.message_has_type_col,
+                remaining_bytes,
+                &mut out,
+            )?
         }
         (None, Some((prev_sid, prev_ord, prev_id))) => {
             let sql = format!(
@@ -256,24 +279,35 @@ fn fetch_v2_message_batch(
             let mut rows = st
                 .query(params![prev_sid, *prev_ord, prev_id, limit_i64])
                 .map_err(classify_external_sql_err)?;
-            collect_fetched_msgs(&mut rows, schema.message_has_type_col, &mut out)?;
+            collect_fetched_msgs(
+                &mut rows,
+                schema.message_has_type_col,
+                remaining_bytes,
+                &mut out,
+            )?
         }
-    }
-    Ok(out)
+    };
+    Ok((out, stopped))
 }
 
 fn collect_fetched_msgs(
     rows: &mut rusqlite::Rows<'_>,
     has_type_col: bool,
+    remaining_bytes: usize,
     out: &mut Vec<FetchedV2Msg>,
-) -> Result<(), ExternalSqlErr> {
+) -> Result<bool, ExternalSqlErr> {
+    let mut fetched_bytes = 0_usize;
     while let Some(r) = rows.next().map_err(classify_external_sql_err)? {
+        if !out.is_empty() && fetched_bytes >= remaining_bytes {
+            return Ok(true);
+        }
         let mid: String = r.get(0).map_err(classify_external_sql_err)?;
         let sid: String = r.get(1).map_err(classify_external_sql_err)?;
         let raw_type: String = r.get(2).map_err(classify_external_sql_err)?;
         let order_key: i64 = r.get(3).map_err(classify_external_sql_err)?;
         let time_created: i64 = r.get(4).map_err(classify_external_sql_err)?;
         let data: String = r.get(5).map_err(classify_external_sql_err)?;
+        fetched_bytes = fetched_bytes.saturating_add(64).saturating_add(data.len());
         let msg_type = if has_type_col {
             raw_type.trim().to_ascii_lowercase()
         } else {
@@ -296,7 +330,7 @@ fn collect_fetched_msgs(
             data,
         });
     }
-    Ok(())
+    Ok(false)
 }
 
 fn drain_resume_message(

@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use rsvu_core::{RsvuError, SessionId};
+use rsvu_core::{MessageId, RsvuError, SessionId};
 use rsvu_storage::{
     ExternalOpenConfig, ExternalRow, ExternalSyncDeferReason, ExternalSyncOutcome,
     ExternalTableReadQuery, SqlKeyValue, StoragePool, probe_external_schema_short_tx,
@@ -237,6 +237,12 @@ where
                 else {
                     continue;
                 };
+                let Ok(msg_id) = MessageId::parse(&mid) else {
+                    continue;
+                };
+                let Ok(sess_id) = SessionId::parse(sid) else {
+                    continue;
+                };
                 let (msg_type, time_idx, data_idx) = if has_type {
                     (
                         row.fields.get(1).and_then(|v| v.as_deref()),
@@ -257,11 +263,7 @@ where
                     .and_then(|v| v.as_deref())
                     .unwrap_or("{}");
                 page.push(parse_opencode_v2_message_meta(
-                    mid,
-                    sid.to_owned(),
-                    msg_type,
-                    time_raw,
-                    data,
+                    &msg_id, &sess_id, msg_type, time_raw, data,
                 ));
             }
             on_page(page)
@@ -275,16 +277,22 @@ pub fn stream_opencode_session_parts_for_schema_short_tx<F>(
     ext_db_path: &Path,
     cfg: &ExternalOpenConfig,
     schema: &OpencodeDetectedSchema,
-    session_id: &str,
+    session_id: &SessionId,
     on_page: F,
 ) -> Result<ExternalSyncOutcome, RsvuError>
 where
     F: FnMut(Vec<ExternalRow>) -> Result<(), RsvuError>,
 {
     if schema.version == OpencodeSchemaVersion::V1 {
-        return stream_opencode_session_parts_short_tx(pool, ext_db_path, cfg, session_id, on_page);
+        return stream_opencode_session_parts_short_tx(
+            pool,
+            ext_db_path,
+            cfg,
+            session_id.as_str(),
+            on_page,
+        );
     }
-    let mut cursor = OpencodeV2PageCursor::for_session(session_id.to_owned());
+    let mut cursor = OpencodeV2PageCursor::for_session(session_id.clone());
     stream_external_rows_short_tx(
         pool,
         ext_db_path,
@@ -299,15 +307,15 @@ where
 /// Parses OpenCode v2 `session_message` metadata (`type`, `time_created`, `data`) into [`OpencodeMessageMeta`].
 #[must_use]
 pub fn parse_opencode_v2_message_meta(
-    message_id: String,
-    session_id: String,
+    message_id: &MessageId,
+    session_id: &SessionId,
     msg_type: Option<&str>,
     time_created_raw: Option<i64>,
     data_json: &str,
 ) -> OpencodeMessageMeta {
     parse_opencode_message_meta_with_type(
-        message_id,
-        session_id,
+        message_id.as_str().to_owned(),
+        session_id.as_str().to_owned(),
         msg_type,
         time_created_raw,
         data_json,
@@ -319,20 +327,19 @@ pub fn parse_opencode_v2_message_meta(
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn parse_opencode_v2_user_message_json(
-    part_id: &str,
-    message_id: &str,
-    session_id_raw: &str,
+    part_id: &MessageId,
+    message_id: &MessageId,
+    session_id: &SessionId,
     time_created_raw: Option<i64>,
     data_json: &str,
     msg_meta: Option<&OpencodeMessageMeta>,
     session_workdir: Option<&Path>,
     now_unix: i64,
 ) -> Option<ParsedOpencodePart> {
-    let session_id = SessionId::parse(session_id_raw).ok()?;
     let val: Value = serde_json::from_str(data_json).ok()?;
     let obj = val.as_object()?;
-    let owned_msg =
-        msg_meta.filter(|m| m.session_id == session_id_raw && m.message_id == message_id);
+    let owned_msg = msg_meta
+        .filter(|m| m.session_id == session_id.as_str() && m.message_id == message_id.as_str());
     let raw_text = obj
         .get("text")
         .and_then(Value::as_str)
@@ -366,9 +373,9 @@ pub fn parse_opencode_v2_user_message_json(
         }
     }
     Some(ParsedOpencodePart {
-        part_id: part_id.to_owned(),
-        message_id: message_id.to_owned(),
-        session_id,
+        part_id: part_id.as_str().to_owned(),
+        message_id: message_id.as_str().to_owned(),
+        session_id: session_id.clone(),
         role: "user".to_owned(),
         created_at,
         raw_text,

@@ -292,11 +292,21 @@ fn evaluate_upsert_row(
     let sess_wd = lookup_session_effective_workdir(conn, source_id, session_id_raw)?;
     let part_type_hint = fields.get(4).and_then(|v| v.as_deref());
     let call_id_hint = fields.get(5).and_then(|v| v.as_deref());
+    let (Ok(part_mid), Ok(msg_mid), Some(sess_id)) = (
+        MessageId::parse(part_id),
+        MessageId::parse(message_id),
+        sid_opt.as_ref(),
+    ) else {
+        return Ok(RowOutcome::Purge {
+            sid: sid_opt,
+            excluded: false,
+        });
+    };
     let parsed_opt = if part_type_hint == Some("user_message") {
         parse_opencode_v2_user_message_json(
-            part_id,
-            message_id,
-            session_id_raw,
+            &part_mid,
+            &msg_mid,
+            sess_id,
             time_raw,
             data_json,
             owned_msg.as_ref(),
@@ -305,9 +315,9 @@ fn evaluate_upsert_row(
         )
     } else {
         parse_opencode_part_json_with_hints(
-            part_id,
-            message_id,
-            session_id_raw,
+            &part_mid,
+            &msg_mid,
+            sess_id,
             time_raw,
             data_json,
             owned_msg.as_ref(),

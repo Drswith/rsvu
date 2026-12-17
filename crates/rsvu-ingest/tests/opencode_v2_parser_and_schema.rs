@@ -6,7 +6,7 @@ use std::path::Path;
 use rusqlite::{Connection, params};
 use serde_json::json;
 
-use rsvu_core::{RsvuError, SessionId};
+use rsvu_core::{MessageId, RsvuError, SessionId};
 use rsvu_ingest::{
     ExclusionPolicy, OpencodeIngestOptions, OpencodeMessageMeta, OpencodeSchemaVersion,
     OpencodeV2PageCursor, Redactor, detect_opencode_schema_short_tx,
@@ -117,10 +117,13 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
         workdir: Some(Path::new("/wrong").to_path_buf()),
         created_at: Some(999),
     };
+    let part_u1 = MessageId::parse("v2m:msg-u1")?;
+    let msg_u1 = MessageId::parse("msg-u1")?;
+    let sess_1 = SessionId::parse("sess-1")?;
     let parsed_user = parse_opencode_v2_user_message_json(
-        "v2m:msg-u1",
-        "msg-u1",
-        "sess-1",
+        &part_u1,
+        &msg_u1,
+        &sess_1,
         Some(1_765_600_000_000),
         &json!({
             "text": "Decided: use keyset pagination.",
@@ -145,9 +148,9 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
 
     assert!(
         parse_opencode_v2_user_message_json(
-            "v2m:msg-empty",
-            "msg-empty",
-            "sess-1",
+            &MessageId::parse("v2m:msg-empty")?,
+            &MessageId::parse("msg-empty")?,
+            &sess_1,
             Some(100),
             r#"{"text":"   "}"#,
             None,
@@ -157,9 +160,10 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
         .is_none()
     );
 
+    let msg_a1 = MessageId::parse("msg-a1")?;
     let msg_meta = parse_opencode_v2_message_meta(
-        "msg-a1".to_owned(),
-        "sess-1".to_owned(),
+        &msg_a1,
+        &sess_1,
         Some("assistant"),
         Some(1_765_600_010_000),
         r#"{"agent":"build"}"#,
@@ -182,9 +186,9 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
     })
     .to_string();
     let parsed_tool = parse_opencode_part_json_with_hints(
-        "v2p:msg-a1:0",
-        "msg-a1",
-        "sess-1",
+        &MessageId::parse("v2p:msg-a1:0")?,
+        &msg_a1,
+        &sess_1,
         Some(1_765_600_010_000),
         &tool_json,
         Some(&msg_meta),
@@ -203,9 +207,9 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
     assert_eq!(parsed_tool.actions[0].exit_code, Some(0));
 
     let err_tool = parse_opencode_part_json_with_hints(
-        "v2p:msg-a1:1",
-        "msg-a1",
-        "sess-1",
+        &MessageId::parse("v2p:msg-a1:1")?,
+        &msg_a1,
+        &sess_1,
         Some(1_765_600_011_000),
         &json!({
             "name": "edit",
@@ -236,9 +240,9 @@ fn v2_user_message_and_tool_part_parsers_handle_v2_shapes_and_bounding()
         "日志输出片段".repeat(8000)
     );
     let big_tool = parse_opencode_part_json_with_hints(
-        "v2p:msg-a1:2",
-        "msg-a1",
-        "sess-1",
+        &MessageId::parse("v2p:msg-a1:2")?,
+        &msg_a1,
+        &sess_1,
         Some(1_765_600_012),
         &json!({
             "type": "tool",
@@ -351,5 +355,54 @@ fn v2_cursor_tiny_batch_pagination_matches_full_scan() -> Result<(), Box<dyn std
     assert_eq!(full.len(), 7);
     assert_eq!(step1, full);
     assert_eq!(step2, full);
+    Ok(())
+}
+
+#[test]
+fn v2_cursor_enforces_byte_budget_while_fetching_large_messages()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let pool = open_test_pool(tmp.path())?;
+    let db = tmp.path().join("v2_big_msgs.db");
+    let conn = Connection::open(&db)?;
+    conn.execute_batch(
+        "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, path TEXT, time_created INTEGER);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+         CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));",
+    )?;
+    conn.execute(
+        "INSERT INTO session_v2 VALUES ('s1', 'p1', '/tmp/r1', NULL, 100)",
+        [],
+    )?;
+    let big_text = "x".repeat(128 * 1024);
+    for seq in 1..=6_i64 {
+        let mid = format!("big-m-{seq}");
+        let payload = json!({"content": [{"type": "text", "text": big_text}]}).to_string();
+        conn.execute(
+            "INSERT INTO session_message VALUES (?1, 's1', 'assistant', ?2, ?3, ?4)",
+            params![mid, seq, 100 + seq, payload],
+        )?;
+    }
+
+    let schema = detect_opencode_schema_short_tx(&pool, &db, &ExternalOpenConfig::default())?
+        .map_err(|r| r.to_string())?;
+    let mut cursor = OpencodeV2PageCursor::new(None);
+    let mut pages = Vec::new();
+    while let Some(page) = read_opencode_v2_next_page(&conn, &schema, &mut cursor, 256, 64 * 1024)
+        .map_err(RsvuError::from)?
+    {
+        assert_eq!(
+            page.len(),
+            1,
+            "each oversized message must flush as its own 1-row page"
+        );
+        pages.push(page);
+    }
+    assert_eq!(
+        pages.len(),
+        6,
+        "stopped_by_budget must not trigger early EOF"
+    );
     Ok(())
 }
