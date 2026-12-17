@@ -82,7 +82,7 @@ pub(crate) fn resolve_fallback_db_path(flags: &[OsString]) -> Option<PathBuf> {
         }
     }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(home).join("Library/Application Support/rsvu/rsvu.db");
+        let p = crate::setup_paths::default_rsvu_db_under_home(&PathBuf::from(home));
         if p.is_file() {
             return Some(p);
         }

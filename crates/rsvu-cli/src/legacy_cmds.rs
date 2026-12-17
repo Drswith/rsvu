@@ -91,12 +91,13 @@ pub(crate) fn collect_isolation_report(
     legacy_data: Option<&Path>,
     legacy_idx: Option<&Path>,
 ) -> Result<IsolationReport, RsvuError> {
+    let idx_roots: Vec<PathBuf> = legacy_idx.into_iter().map(Path::to_path_buf).collect();
     collect_isolation_report_with_extras(
         raw_db,
         rt_override,
         legacy_cfg,
         legacy_data,
-        legacy_idx,
+        &idx_roots,
         &[],
     )
 }
@@ -106,7 +107,7 @@ pub(crate) fn collect_isolation_report_with_extras(
     rt_override: Option<&Path>,
     legacy_cfg: Option<&Path>,
     legacy_data: Option<&Path>,
-    legacy_idx: Option<&Path>,
+    legacy_idx_roots: &[PathBuf],
     extra_targets: &[(&str, &Path)],
 ) -> Result<IsolationReport, RsvuError> {
     let db_resolved = resolve_path_strict("--db", raw_db)?;
@@ -139,8 +140,10 @@ pub(crate) fn collect_isolation_report_with_extras(
     } else if let Some(p) = default_legacy_data_dir() {
         legacy_candidates.push(("legacy_data".to_owned(), p));
     }
-    if let Some(p) = legacy_idx {
-        legacy_candidates.push(("legacy_index".to_owned(), p.to_path_buf()));
+    if !legacy_idx_roots.is_empty() {
+        for (idx, p) in legacy_idx_roots.iter().enumerate() {
+            legacy_candidates.push((format!("legacy_index_{idx}"), p.clone()));
+        }
     } else {
         for (idx, p) in default_legacy_index_dirs().into_iter().enumerate() {
             legacy_candidates.push((format!("legacy_index_{idx}"), p));

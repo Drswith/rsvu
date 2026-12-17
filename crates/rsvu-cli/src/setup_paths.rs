@@ -20,6 +20,7 @@ use crate::query_cmds::{parse_path_flag, parse_str_flag};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SetupResolvedPaths {
+    pub explicit_home_dir: Option<PathBuf>,
     pub db_path: PathBuf,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
@@ -29,6 +30,7 @@ pub(crate) struct SetupResolvedPaths {
     pub legacy_cfg_dir: Option<PathBuf>,
     pub legacy_data_dir: Option<PathBuf>,
     pub legacy_idx_dir: Option<PathBuf>,
+    pub legacy_idx_roots: Vec<PathBuf>,
     pub client_dirs: Vec<(ClientKind, PathBuf)>,
     pub extra_repos: Vec<PathBuf>,
 }
@@ -136,8 +138,7 @@ pub(crate) fn resolve_setup_paths(
         discovery_roots.opencode_db = Some(p);
     }
 
-    let (legacy_cfg_dir, legacy_data_dir, legacy_idx_dir) = resolve_legacy_dirs(
-        flags,
+    let (legacy_cfg_dir, legacy_data_dir, legacy_idx_dir, legacy_idx_roots) = resolve_legacy_dirs(
         explicit_home.as_deref(),
         parse_abs_opt(flags, "--legacy-config-dir")?,
         parse_abs_opt(flags, "--legacy-data-dir")?,
@@ -156,6 +157,7 @@ pub(crate) fn resolve_setup_paths(
     }
 
     Ok(SetupResolvedPaths {
+        explicit_home_dir: explicit_home,
         db_path,
         runtime_dir,
         socket_path,
@@ -165,6 +167,7 @@ pub(crate) fn resolve_setup_paths(
         legacy_cfg_dir,
         legacy_data_dir,
         legacy_idx_dir,
+        legacy_idx_roots,
         client_dirs,
         extra_repos,
     })
@@ -252,36 +255,56 @@ pub(crate) fn default_rsvu_runtime_under_home(home: &Path) -> PathBuf {
 }
 
 fn resolve_legacy_dirs(
-    _flags: &[OsString],
     explicit_home: Option<&Path>,
     raw_cfg: Option<PathBuf>,
     raw_data: Option<PathBuf>,
     raw_idx: Option<PathBuf>,
-) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+) -> (
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Vec<PathBuf>,
+) {
+    let mut iso_roots = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_root = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            iso_roots.push(p);
+        }
+    };
+    if let Some(ref explicit) = raw_idx {
+        push_root(explicit.clone());
+    }
     if let Some(home) = explicit_home {
         let cfg = raw_cfg.unwrap_or_else(|| home.join(".config/deja"));
         let data = raw_data.unwrap_or_else(|| home.join(".local/share/deja"));
+        let candidates = [home.join(".cache/deja"), home.join(".cache/deja-vu")];
+        for c in &candidates {
+            push_root(c.clone());
+        }
         let idx = raw_idx.unwrap_or_else(|| {
-            let candidates = [home.join(".cache/deja"), home.join(".cache/deja-vu")];
             candidates
                 .iter()
                 .find(|p| p.exists())
                 .cloned()
                 .unwrap_or_else(|| home.join(".cache/deja"))
         });
-        return (Some(cfg), Some(data), Some(idx));
+        return (Some(cfg), Some(data), Some(idx), iso_roots);
     }
     let cfg = raw_cfg.or_else(default_legacy_config_dir);
     let data = raw_data.or_else(default_legacy_data_dir);
+    let candidates = default_legacy_index_dirs();
+    for c in &candidates {
+        push_root(c.clone());
+    }
     let idx = raw_idx.or_else(|| {
-        let candidates = default_legacy_index_dirs();
         candidates
             .iter()
             .find(|p| p.exists())
             .cloned()
             .or_else(|| candidates.into_iter().next())
     });
-    (cfg, data, idx)
+    (cfg, data, idx, iso_roots)
 }
 
 fn resolve_client_dirs(

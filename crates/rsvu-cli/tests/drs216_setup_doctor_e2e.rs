@@ -499,6 +499,19 @@ fn full_deja_setup_from_migration_four_hosts_doctor_and_byte_exact_rollback()
     assert!(applied["sync"]["messages_upserted"].as_u64().unwrap_or(0) >= 4);
 
     let mf_before = snapshot_tree(&backup_root)?;
+    let codex_cfg_txt = fs::read_to_string(home.join(".codex/config.toml"))?;
+    let cursor_mcp_txt = fs::read_to_string(home.join(".cursor/mcp.json"))?;
+    let oc_cfg_txt = fs::read_to_string(home.join(".config/opencode/opencode.json"))?;
+    for rendered in [&codex_cfg_txt, &cursor_mcp_txt, &oc_cfg_txt] {
+        assert!(
+            rendered.contains("--home-dir"),
+            "missing --home-dir in {rendered}"
+        );
+        assert!(
+            rendered.contains(&home_s),
+            "missing sandbox home in {rendered}"
+        );
+    }
     let rerun = run_ok_json(&[
         "setup",
         "--from-deja",
@@ -803,45 +816,67 @@ fn setup_and_doctor_reject_backup_root_overlapping_legacy_dirs()
     let tmp = tempfile::tempdir()?;
     let home = tmp.path().join("iso-home");
     let leg_idx = home.join(".cache/deja");
+    let leg_idx_vu = home.join(".cache/deja-vu");
     fs::create_dir_all(&leg_idx)?;
+    fs::create_dir_all(&leg_idx_vu)?;
     fs::create_dir_all(home.join(".codex"))?;
     fs::write(home.join(".codex/config.toml"), b"model = \"gpt-5\"\n")?;
 
-    let bad_backup = leg_idx.join("cutover-backups");
     let home_s = home.to_string_lossy().into_owned();
-    let bad_bak_s = bad_backup.to_string_lossy().into_owned();
+    for bad_backup in [
+        leg_idx.join("cutover-backups"),
+        leg_idx_vu.join("cutover-backups"),
+    ] {
+        let bad_bak_s = bad_backup.to_string_lossy().into_owned();
+        let setup_res = Command::new(rsvu_bin())
+            .args([
+                "setup",
+                "--from-deja",
+                "--skip-sync",
+                "--home-dir",
+                &home_s,
+                "--backup-root",
+                &bad_bak_s,
+                "--json",
+            ])
+            .output()?;
+        assert!(!setup_res.status.success());
+        assert!(
+            !bad_backup.exists(),
+            "backup_root must not be created on isolation rejection"
+        );
 
-    let setup_res = Command::new(rsvu_bin())
+        let doc_res = Command::new(rsvu_bin())
+            .args([
+                "doctor",
+                "--home-dir",
+                &home_s,
+                "--backup-root",
+                &bad_bak_s,
+                "--json",
+            ])
+            .output()?;
+        assert!(!doc_res.status.success());
+        let doc_j: Value = serde_json::from_slice(&doc_res.stdout)?;
+        assert_eq!(doc_j["overall_ok"], false);
+        assert_eq!(doc_j["storage_isolation"]["isolated"], false);
+    }
+
+    let bad_db = leg_idx_vu.join("rsvu.db");
+    let bad_db_s = bad_db.to_string_lossy().into_owned();
+    let bad_db_setup = Command::new(rsvu_bin())
         .args([
             "setup",
             "--from-deja",
             "--skip-sync",
             "--home-dir",
             &home_s,
-            "--backup-root",
-            &bad_bak_s,
+            "--db",
+            &bad_db_s,
             "--json",
         ])
         .output()?;
-    assert!(!setup_res.status.success());
-    assert!(
-        !bad_backup.exists(),
-        "backup_root must not be created on isolation rejection"
-    );
-
-    let doc_res = Command::new(rsvu_bin())
-        .args([
-            "doctor",
-            "--home-dir",
-            &home_s,
-            "--backup-root",
-            &bad_bak_s,
-            "--json",
-        ])
-        .output()?;
-    assert!(!doc_res.status.success());
-    let doc_j: Value = serde_json::from_slice(&doc_res.stdout)?;
-    assert_eq!(doc_j["overall_ok"], false);
-    assert_eq!(doc_j["storage_isolation"]["isolated"], false);
+    assert!(!bad_db_setup.status.success());
+    assert!(!bad_db.exists());
     Ok(())
 }

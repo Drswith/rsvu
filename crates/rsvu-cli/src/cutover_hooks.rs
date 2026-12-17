@@ -6,9 +6,8 @@ use std::{fs, io};
 
 use rsvu_core::RsvuError;
 
-use crate::cutover_transform::{
-    CutoverTargetConfig, is_legacy_deja_command, is_rsvu_command, split_shell_tokens,
-};
+use crate::cutover_toml::split_shell_tokens;
+use crate::cutover_transform::{CutoverTargetConfig, is_legacy_deja_command, is_rsvu_command};
 
 pub(crate) fn build_hook_command(
     target: &CutoverTargetConfig,

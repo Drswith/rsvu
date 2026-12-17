@@ -102,7 +102,7 @@ pub(crate) fn run_isolation_preflight(
         Some(&paths.runtime_dir),
         paths.legacy_cfg_dir.as_deref(),
         paths.legacy_data_dir.as_deref(),
-        paths.legacy_idx_dir.as_deref(),
+        &paths.legacy_idx_roots,
         &[("rsvu_backup_root", &paths.backup_root)],
     )?;
     if !iso.isolated {
@@ -158,6 +158,7 @@ pub(crate) fn preview_clients_cutover(
         runtime_dir: paths.runtime_dir.clone(),
         db_path: paths.db_path.clone(),
         project_cwd: project_cwd.map(Path::to_path_buf),
+        discovery_home: paths.explicit_home_dir.clone(),
     };
     let mut out = Vec::with_capacity(targets.len());
     for &client in targets {
@@ -349,7 +350,7 @@ fn apply_one_client(
     let manifest_exists = fs::symlink_metadata(backup_dir.join("manifest.sha256.json")).is_ok();
     let legacy_cfg = paths.legacy_cfg_dir.as_deref();
     let legacy_data = paths.legacy_data_dir.as_deref();
-    let legacy_idx = paths.legacy_idx_dir.as_deref();
+    let legacy_idx_roots = &paths.legacy_idx_roots;
 
     let (require_live_match, switched_this_run, idempotent_reapply) = if !manifest_exists {
         let _ = execute_backup(client, client_dir, &backup_dir, false)?;
@@ -386,9 +387,10 @@ fn apply_one_client(
         rt_dir: &paths.runtime_dir,
         rsvu_bin: &paths.rsvu_bin,
         project_cwd: project_cwd.map(Path::to_path_buf),
+        discovery_home: paths.explicit_home_dir.clone(),
         legacy_cfg,
         legacy_data,
-        legacy_idx,
+        legacy_idx_roots,
         require_live_match_manifest: require_live_match,
     }) {
         Ok(r) => r,

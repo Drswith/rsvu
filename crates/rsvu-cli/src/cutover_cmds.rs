@@ -17,7 +17,7 @@ use crate::cutover_transform::{
     ClientKind, CutoverTargetConfig, SingleHookAudit, inspect_client_dir, inspect_rendered_cutover,
     render_client_cutover,
 };
-use crate::legacy_cmds::collect_isolation_report;
+use crate::legacy_cmds::collect_isolation_report_with_extras;
 use crate::path_guard::{reject_user_symlinks_in_path, resolve_path_strict, write_atomic_file};
 use crate::query_cmds::{parse_path_flag, parse_str_flag, write_json_stdout};
 
@@ -47,9 +47,10 @@ pub(crate) struct CutoverApplyParams<'a> {
     pub rt_dir: &'a Path,
     pub rsvu_bin: &'a Path,
     pub project_cwd: Option<PathBuf>,
+    pub discovery_home: Option<PathBuf>,
     pub legacy_cfg: Option<&'a Path>,
     pub legacy_data: Option<&'a Path>,
-    pub legacy_idx: Option<&'a Path>,
+    pub legacy_idx_roots: &'a [PathBuf],
     pub require_live_match_manifest: bool,
 }
 
@@ -152,9 +153,23 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
         }
         None => None,
     };
+    let discovery_home = match parse_path_flag(flags, "--home-dir") {
+        Some(p) => {
+            if !p.is_absolute() {
+                return Err(RsvuError::InvalidDomainValue {
+                    field: "--home-dir",
+                    reason: "--home-dir must be absolute".to_owned(),
+                });
+            }
+            Some(p)
+        }
+        None => None,
+    };
     let legacy_cfg = parse_path_flag(flags, "--legacy-config-dir");
     let legacy_data = parse_path_flag(flags, "--legacy-data-dir");
-    let legacy_idx = parse_path_flag(flags, "--legacy-index-dir");
+    let legacy_idx_roots: Vec<PathBuf> = parse_path_flag(flags, "--legacy-index-dir")
+        .into_iter()
+        .collect();
 
     let rep = execute_apply_for_client(&CutoverApplyParams {
         client,
@@ -164,9 +179,10 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
         rt_dir: &rt_dir,
         rsvu_bin: &raw_bin,
         project_cwd,
+        discovery_home,
         legacy_cfg: legacy_cfg.as_deref(),
         legacy_data: legacy_data.as_deref(),
-        legacy_idx: legacy_idx.as_deref(),
+        legacy_idx_roots: &legacy_idx_roots,
         require_live_match_manifest: true,
     })?;
     write_json_stdout(&rep)
@@ -188,12 +204,13 @@ pub(crate) fn execute_apply_for_client(
     }
 
     // Gate 1: storage isolation against legacy deja paths.
-    let iso = collect_isolation_report(
+    let iso = collect_isolation_report_with_extras(
         params.db_path,
         Some(params.rt_dir),
         params.legacy_cfg,
         params.legacy_data,
-        params.legacy_idx,
+        params.legacy_idx_roots,
+        &[("rsvu_backup_root", params.raw_backup_dir)],
     )?;
     if !iso.isolated {
         return Err(RsvuError::InvalidDomainValue {
@@ -235,6 +252,7 @@ pub(crate) fn execute_apply_for_client(
         runtime_dir: rt_resolved,
         db_path: db_resolved,
         project_cwd: params.project_cwd.clone(),
+        discovery_home: params.discovery_home.clone(),
     };
     let updates = render_client_cutover(client, client_dir, &target)?;
     let pre_audit = inspect_rendered_cutover(client, client_dir, &updates)?;

@@ -131,7 +131,7 @@ pub(crate) fn collect_doctor_report(
         Some(&paths.runtime_dir),
         paths.legacy_cfg_dir.as_deref(),
         paths.legacy_data_dir.as_deref(),
-        paths.legacy_idx_dir.as_deref(),
+        &paths.legacy_idx_roots,
         &[("rsvu_backup_root", &paths.backup_root)],
     )?;
     if !iso.isolated {
