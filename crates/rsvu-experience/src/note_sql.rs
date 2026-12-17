@@ -1,0 +1,142 @@
+//! SQLite topic superseding, version invalidation, and human formatters for `rsvu note` (`DRS-213`).
+
+use rusqlite::params;
+
+use rsvu_core::{RepoId, RsvuError, WorktreeId};
+
+use crate::note_store::{NoteRecord, NoteScopeKind};
+use crate::recall_format::format_unix_utc_timestamp;
+use crate::topic_merge::map_tx_err;
+
+/// Formats note write result for human terminal display.
+#[must_use]
+pub fn format_note_write_human(rec: &NoteRecord) -> String {
+    let topic = rec
+        .topic_key
+        .as_ref()
+        .map_or_else(String::new, |t| format!(" topic={}", t.as_str()));
+    format!(
+        "Saved confirmed note {} [scope={}, repo={}, ts=\"{}\"{topic}{}]: {}\n",
+        rec.decision_id,
+        rec.scope_kind,
+        rec.repo_id.as_str(),
+        format_unix_utc_timestamp(rec.created_at),
+        if rec.redacted { ", redacted=true" } else { "" },
+        rec.summary_text,
+    )
+}
+
+/// Formats listed confirmed notes for human terminal display.
+#[must_use]
+pub fn format_note_list_human(notes: &[NoteRecord]) -> String {
+    if notes.is_empty() {
+        return "No confirmed notes in current scope.\n".to_owned();
+    }
+    let mut out = format!("Confirmed notes ({}):\n", notes.len());
+    for (idx, n) in notes.iter().enumerate() {
+        let topic = n
+            .topic_key
+            .as_ref()
+            .map_or_else(String::new, |t| format!(" topic={}", t.as_str()));
+        out.push_str(&format!(
+            "[{}] [{}] {} ts=\"{}\"{topic}\n    {}\n",
+            idx + 1,
+            n.scope_kind,
+            n.decision_id,
+            format_unix_utc_timestamp(n.created_at),
+            n.summary_text,
+        ));
+    }
+    out
+}
+
+pub(crate) fn supersede_matching_topic_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope_kind: NoteScopeKind,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
+    topic_key: &str,
+    new_decision_id: &str,
+    now_unix: i64,
+) -> Result<(), RsvuError> {
+    match scope_kind {
+        NoteScopeKind::Global => {
+            tx.execute(
+                "UPDATE decisions
+                 SET status = 'superseded', superseded_by = ?1, valid_until = ?2
+                 WHERE scope_kind = 'global' AND topic_key = ?3 AND status = 'active'
+                   AND decision_id != ?1",
+                params![new_decision_id, now_unix, topic_key],
+            )
+            .map_err(map_tx_err)?;
+        }
+        NoteScopeKind::Repo => {
+            tx.execute(
+                "UPDATE decisions
+                 SET status = 'superseded', superseded_by = ?1, valid_until = ?2
+                 WHERE repo_id = ?3 AND scope_kind = 'repo' AND topic_key = ?4
+                   AND status = 'active' AND decision_id != ?1",
+                params![new_decision_id, now_unix, repo_id.as_str(), topic_key],
+            )
+            .map_err(map_tx_err)?;
+        }
+        NoteScopeKind::Worktree => {
+            tx.execute(
+                "UPDATE decisions
+                 SET status = 'superseded', superseded_by = ?1, valid_until = ?2
+                 WHERE repo_id = ?3 AND scope_kind = 'worktree' AND worktree_id = ?4
+                   AND topic_key = ?5 AND status = 'active' AND decision_id != ?1",
+                params![
+                    new_decision_id,
+                    now_unix,
+                    repo_id.as_str(),
+                    worktree_id.as_str(),
+                    topic_key
+                ],
+            )
+            .map_err(map_tx_err)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn bump_note_scope_version(
+    tx: &rusqlite::Transaction<'_>,
+    scope_kind: NoteScopeKind,
+    repo_id: &RepoId,
+    worktree_id: &WorktreeId,
+) -> Result<(), RsvuError> {
+    match scope_kind {
+        NoteScopeKind::Global => {
+            tx.execute(
+                "UPDATE global_meta SET global_rule_version = global_rule_version + 1
+                 WHERE singleton_id = 1",
+                [],
+            )
+            .map_err(map_tx_err)?;
+        }
+        NoteScopeKind::Repo => {
+            tx.execute(
+                "INSERT INTO repo_versions (repo_id, shared_version) VALUES (?1, 1)
+                 ON CONFLICT(repo_id) DO UPDATE SET shared_version = shared_version + 1",
+                params![repo_id.as_str()],
+            )
+            .map_err(map_tx_err)?;
+            tx.execute(
+                "INSERT INTO worktree_versions (repo_id, worktree_id, local_version) VALUES (?1, ?2, 1)
+                 ON CONFLICT(repo_id, worktree_id) DO UPDATE SET local_version = local_version + 1",
+                params![repo_id.as_str(), worktree_id.as_str()],
+            )
+            .map_err(map_tx_err)?;
+        }
+        NoteScopeKind::Worktree => {
+            tx.execute(
+                "INSERT INTO worktree_versions (repo_id, worktree_id, local_version) VALUES (?1, ?2, 1)
+                 ON CONFLICT(repo_id, worktree_id) DO UPDATE SET local_version = local_version + 1",
+                params![repo_id.as_str(), worktree_id.as_str()],
+            )
+            .map_err(map_tx_err)?;
+        }
+    }
+    Ok(())
+}

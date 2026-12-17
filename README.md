@@ -166,16 +166,30 @@ rsvu ingest-codex-dir --db "$DB" --dir ~/.codex/sessions --mode offline --requir
 rsvu daemon --db "$DB" --runtime-dir "$RT" --require-migrated-policy --watch-codex-dir ~/.codex/sessions
 ```
 
-### 3. 本地检索与证据追溯
+### 3. 本地检索、交互浏览与笔记管理
 
 ```bash
-# 搜索当前仓库相关决策与会话（JSON 输出）
-rsvu search --runtime-dir "$RT" --cwd "$(pwd)" --host codex --session dev-1 --query "sqlite wal"
+# Agent Skill 与人类友好检索（--framed 带防注入安全参考帧；--json 输出结构化数据）
+rsvu recall "sqlite wal" --framed --limit 8
+rsvu recall "cargo test" --all --harness codex --since 30d --framed
 
-# 追溯证据原文
+# 按字节偏移或轮次浏览脱敏会话原文与 Coding Actions
+rsvu show <SESSION_ID> --turn 0 --limit 20 --framed
+
+# 统计索引分布与隐私策略状态（零正文与零凭据输出）
+rsvu stats --project
+
+# 写入/列出用户确认的项目或全局备忘（自动脱敏并立即失效缓存）
+rsvu note "合并前必须零警告通过 cargo test --workspace --locked" --topic rule:merge-check
+rsvu note list
+
+# 底层 JSON 检索与证据坐标追溯
+rsvu search --runtime-dir "$RT" --cwd "$(pwd)" --host codex --session dev-1 --query "sqlite wal"
 rsvu read-evidence --runtime-dir "$RT" --cwd "$(pwd)" --host codex --session dev-1 \
   --target-host codex --target-source <SOURCE_ID> --target-session <SESSION_ID> --offset <OFFSET>
 ```
+
+> Agent Skill 从 `deja recall` 切换至 `rsvu recall --framed` 的完整模板与参数映射见 [docs/agent-skill-migration.md](docs/agent-skill-migration.md)。
 
 ---
 

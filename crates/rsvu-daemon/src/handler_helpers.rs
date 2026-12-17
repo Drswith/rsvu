@@ -1,7 +1,7 @@
 //! Protocol version negotiation, sanitized error mapping, and slow-query test hook helpers.
 
 use rsvu_core::RsvuError;
-use rsvu_ipc::{IpcError, IpcErrorCode, IpcResponse};
+use rsvu_ipc::{IpcError, IpcErrorCode, IpcResponse, RequestContext, SearchScopeMode};
 use rsvu_storage::{StoragePool, read_privacy_migration_state};
 
 use crate::config::DaemonConfig;
@@ -135,9 +135,47 @@ pub(crate) fn map_rsvu_error(err: RsvuError) -> IpcError {
             code: IpcErrorCode::ProtocolMismatch,
             message: "IPC protocol version incompatible".to_owned(),
         },
+        RsvuError::Storage {
+            category: "privacy_excluded",
+            ..
+        } => IpcError {
+            code: IpcErrorCode::InvalidRequest,
+            message: "note rejected by active privacy exclusion policy".to_owned(),
+        },
         _ => IpcError {
             code: IpcErrorCode::Internal,
             message: "internal daemon error".to_owned(),
         },
+    }
+}
+
+pub(crate) fn authorize_scope_cwds(
+    allow_cross_project_queries: bool,
+    ctx: &RequestContext,
+    scope_mode: &SearchScopeMode,
+) -> Result<Vec<std::path::PathBuf>, IpcError> {
+    match scope_mode {
+        SearchScopeMode::CurrentProject => Ok(vec![ctx.cwd.clone()]),
+        SearchScopeMode::CrossProject {
+            allow_cross_project,
+            target_cwds,
+        } => {
+            if !allow_cross_project_queries || !*allow_cross_project {
+                return Err(IpcError {
+                    code: IpcErrorCode::UnauthorizedCrossProject,
+                    message:
+                        "cross-project search requires explicit server and request authorization"
+                            .to_owned(),
+                });
+            }
+            if target_cwds.is_empty() || target_cwds.iter().any(|p| !p.is_absolute()) {
+                return Err(IpcError {
+                    code: IpcErrorCode::InvalidRequest,
+                    message: "cross-project search requires non-empty absolute target_cwds"
+                        .to_owned(),
+                });
+            }
+            Ok(target_cwds.clone())
+        }
     }
 }

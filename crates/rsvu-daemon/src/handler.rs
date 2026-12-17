@@ -17,7 +17,9 @@ use rsvu_storage::StoragePool;
 
 use crate::config::{DaemonConfig, DaemonMetrics, SanitizedLogSink};
 use crate::handler_evidence::ReadEvidenceArgs;
-use crate::handler_helpers::{handle_hello, map_rsvu_error, run_slow_query_hook};
+use crate::handler_helpers::{
+    authorize_scope_cwds, handle_hello, map_rsvu_error, run_slow_query_hook,
+};
 use crate::inflight::InFlightEntry;
 use crate::writer_queue::{ForgetOutcome, IngestJob, WriterQueueHandle};
 
@@ -150,6 +152,11 @@ impl HandlerState {
             IpcRequest::ServerPolicyInfo => {
                 crate::handler_helpers::handle_server_policy_info(&self.config, &self.pool)
             }
+            IpcRequest::Recall(recall_req) => self.handle_recall(recall_req, entry),
+            IpcRequest::ShowSession(show_req) => self.handle_show_session(show_req, entry),
+            IpcRequest::Stats { ctx, project_only } => self.handle_stats(ctx, project_only, entry),
+            IpcRequest::NoteWrite(note_req) => self.handle_note_write(note_req),
+            IpcRequest::NoteList(list_req) => self.handle_note_list(list_req, entry),
             IpcRequest::AttachMcpSession { ctx } => {
                 if let Err(err) = ctx.validate() {
                     IpcResponse::Error(err)
@@ -192,7 +199,11 @@ impl HandlerState {
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(err);
         }
-        let target_cwds = match self.authorize_scope_cwds(&ctx, &scope_mode) {
+        let target_cwds = match authorize_scope_cwds(
+            self.config.allow_cross_project_queries,
+            &ctx,
+            &scope_mode,
+        ) {
             Ok(cwds) => cwds,
             Err(err) => {
                 self.metrics
@@ -284,7 +295,11 @@ impl HandlerState {
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(err);
         }
-        let target_cwds = match self.authorize_scope_cwds(&ctx, &scope_mode) {
+        let target_cwds = match authorize_scope_cwds(
+            self.config.allow_cross_project_queries,
+            &ctx,
+            &scope_mode,
+        ) {
             Ok(cwds) => cwds,
             Err(err) => {
                 self.metrics
@@ -464,35 +479,6 @@ impl HandlerState {
                 })
             }
             Err(err) => IpcResponse::Error(map_rsvu_error(err)),
-        }
-    }
-
-    fn authorize_scope_cwds(
-        &self,
-        ctx: &RequestContext,
-        scope_mode: &SearchScopeMode,
-    ) -> Result<Vec<std::path::PathBuf>, IpcError> {
-        match scope_mode {
-            SearchScopeMode::CurrentProject => Ok(vec![ctx.cwd.clone()]),
-            SearchScopeMode::CrossProject {
-                allow_cross_project,
-                target_cwds,
-            } => {
-                if !self.config.allow_cross_project_queries || !*allow_cross_project {
-                    return Err(IpcError {
-                        code: IpcErrorCode::UnauthorizedCrossProject,
-                        message: "cross-project search requires explicit server and request authorization".to_owned(),
-                    });
-                }
-                if target_cwds.is_empty() || target_cwds.iter().any(|p| !p.is_absolute()) {
-                    return Err(IpcError {
-                        code: IpcErrorCode::InvalidRequest,
-                        message: "cross-project search requires non-empty absolute target_cwds"
-                            .to_owned(),
-                    });
-                }
-                Ok(target_cwds.clone())
-            }
         }
     }
 }

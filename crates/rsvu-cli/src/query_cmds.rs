@@ -311,6 +311,15 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--overwrite-backup"
             | "--dry-run"
             | "--auto-discover-sources"
+            | "--framed"
+            | "--all"
+            | "--cross-project"
+            | "--json"
+            | "--global"
+            | "--worktree"
+            | "--list"
+            | "--no-global"
+            | "--project"
     )
 }
 

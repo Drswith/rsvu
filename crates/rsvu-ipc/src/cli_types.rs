@@ -1,0 +1,88 @@
+//! Typed IPC request payloads for human & Agent Skill CLI commands (`recall`, `show`, `stats`, `note`, `DRS-213`).
+
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::RequestContext;
+
+/// IPC payload for `rsvu recall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallIpcRequest {
+    /// Explicit caller context (`cwd`, `host`, `session_id`).
+    pub ctx: RequestContext,
+    /// Query text (may be empty for recent/confirmed overview).
+    pub query: String,
+    /// Page size (`>= 1`).
+    pub limit: usize,
+    /// Pagination offset (`0`-based).
+    #[serde(default)]
+    pub offset: usize,
+    /// Include `scope_kind = 'global'` confirmed rules.
+    #[serde(default)]
+    pub include_global_rules: bool,
+    /// Explicit cross-project recall opt-in (default `false`).
+    #[serde(default)]
+    pub allow_cross_project: bool,
+    /// Optional harness/host filter.
+    #[serde(default)]
+    pub harness_filter: Option<String>,
+    /// Optional inclusive lower-bound Unix timestamp (seconds).
+    #[serde(default)]
+    pub since_unix: Option<i64>,
+}
+
+/// IPC payload for `rsvu show <session_id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowSessionIpcRequest {
+    /// Explicit caller context.
+    pub ctx: RequestContext,
+    /// Exact session ID or unambiguous prefix.
+    pub session_query: String,
+    /// Optional harness/host filter.
+    #[serde(default)]
+    pub harness_filter: Option<String>,
+    /// Optional inclusive starting turn sequence (`--turn`).
+    #[serde(default)]
+    pub from_turn: Option<u32>,
+    /// Optional inclusive starting byte/evidence offset (`--offset`).
+    #[serde(default)]
+    pub from_offset: Option<u64>,
+    /// Maximum messages to return.
+    pub limit: usize,
+    /// Total character budget across message bodies.
+    pub max_chars: usize,
+    /// Explicit cross-project read opt-in (default `false`).
+    #[serde(default)]
+    pub allow_cross_project: bool,
+}
+
+/// IPC payload for writing a confirmed note (`rsvu note`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteWriteIpcRequest {
+    /// Explicit caller context.
+    pub ctx: RequestContext,
+    /// Target tier (`"repo"`, `"worktree"`, or `"global"`).
+    pub scope_kind: String,
+    /// Optional short title prefix.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Note content to redact and persist.
+    pub text: String,
+    /// Optional topic anchor string.
+    #[serde(default)]
+    pub topic_key: Option<String>,
+}
+
+/// IPC payload for listing active confirmed notes (`rsvu note list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteListIpcRequest {
+    /// Explicit caller context.
+    pub ctx: RequestContext,
+    /// Include `global` rules alongside project notes.
+    #[serde(default)]
+    pub include_global: bool,
+    /// Only return `global` rules.
+    #[serde(default)]
+    pub global_only: bool,
+    /// Maximum notes to return.
+    pub limit: usize,
+}

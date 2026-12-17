@@ -10,7 +10,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId};
-use rsvu_experience::{IngestExtractMode, tighten_privacy_forget_session};
+use rsvu_experience::{
+    IngestExtractMode, NoteRecord, NoteWriteRequest, tighten_privacy_forget_session,
+    write_confirmed_note,
+};
 use rsvu_ingest::{Redactor, load_effective_exclusion_policy};
 use rsvu_storage::StoragePool;
 
@@ -73,9 +76,17 @@ pub(crate) struct ForgetJob {
     pub reply: SyncSender<Result<ForgetOutcome, RsvuError>>,
 }
 
+#[derive(Debug)]
+pub(crate) struct NoteWriteJob {
+    pub req: NoteWriteRequest,
+    pub now_unix: i64,
+    pub reply: SyncSender<Result<NoteRecord, RsvuError>>,
+}
+
 enum QueueItem {
     Ingest(IngestJob),
     Forget(ForgetJob),
+    NoteWrite(NoteWriteJob),
 }
 
 struct SharedQueue {
@@ -229,6 +240,32 @@ impl WriterQueueHandle {
         }
         rx.recv().map_err(|_| RsvuError::Cancelled)?
     }
+
+    /// Enqueues a confirmed note write on the serial writer thread (`DRS-213`).
+    pub fn enqueue_note_write_sync(
+        &self,
+        req: NoteWriteRequest,
+        now_unix: i64,
+    ) -> Result<NoteRecord, RsvuError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().map_err(|_| RsvuError::LockPoisoned)?;
+            if guard.closed {
+                return Err(RsvuError::Cancelled);
+            }
+            if guard.items.len() >= guard.max_pending {
+                return Err(RsvuError::SqliteBusy);
+            }
+            guard.items.push_back(QueueItem::NoteWrite(NoteWriteJob {
+                req,
+                now_unix,
+                reply: tx,
+            }));
+            cvar.notify_one();
+        }
+        rx.recv().map_err(|_| RsvuError::Cancelled)?
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -319,6 +356,23 @@ fn run_writer_loop(
                     count: cnt,
                     elapsed_us,
                     error_code: err_tag,
+                });
+                let _ = job.reply.send(res);
+            }
+            QueueItem::NoteWrite(job) => {
+                let res = match load_effective_exclusion_policy(pool, require_migrated_policy) {
+                    Ok(exclusion) => {
+                        write_confirmed_note(pool, &exclusion, redactor, &job.req, job.now_unix)
+                    }
+                    Err(err) => Err(err),
+                };
+                let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                metrics.writes_completed.fetch_add(1, Ordering::Relaxed);
+                logs.record(SanitizedLogRecord {
+                    event: "writer_note",
+                    count: u64::from(res.is_ok()),
+                    elapsed_us,
+                    error_code: res.as_ref().err().map(|_| "note_write_failed"),
                 });
                 let _ = job.reply.send(res);
             }
