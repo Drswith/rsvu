@@ -620,5 +620,85 @@ fn note_rejects_excluded_path_references_before_persistence()
 
     let count: i64 = ro.query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))?;
     assert_eq!(count, 0);
+
+    // Rejected via explicit topic key referencing excluded path (`path:/...`)
+    let topic_path_err = write_confirmed_note(
+        &pool,
+        &exclusion,
+        &redactor,
+        &NoteWriteRequest {
+            cwd: repo.clone(),
+            scope_kind: NoteScopeKind::Repo,
+            title: None,
+            text: "Harmless note body".to_owned(),
+            topic_key: Some(rsvu_core::TopicKey::from_persisted(&format!(
+                "path:{}",
+                secret_file.to_string_lossy()
+            ))?),
+        },
+        1_767_230_002,
+    );
+    assert!(matches!(
+        topic_path_err,
+        Err(rsvu_core::RsvuError::Storage {
+            category: "privacy_excluded",
+            ..
+        })
+    ));
+
+    // Secret in explicit topic key is redacted before persistence and preserves topic supersede
+    let raw_secret = "sk-openaiFakeToken1234567890abcdef";
+    let secret_topic = rsvu_core::TopicKey::from_persisted(&format!("rule:{raw_secret}"))?;
+    let first_note = write_confirmed_note(
+        &pool,
+        &exclusion,
+        &redactor,
+        &NoteWriteRequest {
+            cwd: repo.clone(),
+            scope_kind: NoteScopeKind::Repo,
+            title: None,
+            text: "First rotated token note".to_owned(),
+            topic_key: Some(secret_topic.clone()),
+        },
+        1_767_230_003,
+    )?;
+    assert!(first_note.redacted);
+    assert!(
+        !first_note
+            .topic_key
+            .as_ref()
+            .is_some_and(|t| t.as_str().contains(raw_secret))
+    );
+
+    let second_note = write_confirmed_note(
+        &pool,
+        &exclusion,
+        &redactor,
+        &NoteWriteRequest {
+            cwd: repo.clone(),
+            scope_kind: NoteScopeKind::Repo,
+            title: None,
+            text: "Second rotated token note".to_owned(),
+            topic_key: Some(secret_topic),
+        },
+        1_767_230_004,
+    )?;
+    let listed = rsvu_experience::list_confirmed_notes_with_conn(
+        &ro,
+        &rsvu_experience::NoteListRequest {
+            cwd: repo,
+            include_global: true,
+            global_only: false,
+            limit: 10,
+        },
+    )?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].decision_id, second_note.decision_id);
+    assert!(
+        !listed[0]
+            .topic_key
+            .as_ref()
+            .is_some_and(|t| t.as_str().contains(raw_secret))
+    );
     Ok(())
 }

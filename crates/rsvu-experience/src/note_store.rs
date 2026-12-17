@@ -213,23 +213,52 @@ pub fn write_confirmed_note(
         None => body.to_owned(),
     };
     let (redacted_cow, stats) = redactor.redact(&combined);
-    let was_redacted = stats.rules_applied > 0;
     let clean_text = redacted_cow.into_owned();
     let summary_text = clean_text.clone();
 
     let scope_key = req.scope_kind.as_str();
-    let topic_str = req.topic_key.as_ref().map_or_else(
-        || {
+    let (topic_str, topic_redacted) = match req.topic_key.as_ref() {
+        Some(k) => {
+            let raw = k.as_str();
+            let target = raw.split_once(':').map_or(raw, |(_, rest)| rest);
+            if exclusion
+                .contains_excluded_path_reference_with_base(raw, Some(&req.cwd))
+                .is_some()
+                || exclusion
+                    .contains_excluded_path_reference_with_base(target, Some(&req.cwd))
+                    .is_some()
+            {
+                return Err(RsvuError::Storage {
+                    category: "privacy_excluded",
+                    detail: "note topic references a path excluded by active privacy policy"
+                        .to_owned(),
+                });
+            }
+            let (clean_target, t_stats) = redactor.redact(target);
+            let clean_trimmed = clean_target.trim();
+            if clean_trimmed.is_empty() {
+                return Err(RsvuError::InvalidDomainValue {
+                    field: "TopicKey",
+                    reason: "topic key is empty after redaction".to_owned(),
+                });
+            }
+            let clean_topic = match raw.split_once(':') {
+                Some((prefix, _)) => format!("{prefix}:{clean_trimmed}"),
+                None => clean_trimmed.to_owned(),
+            };
+            (clean_topic, t_stats.rules_applied > 0)
+        }
+        None => {
             let h = sha256_parts(&[
                 scope_key.as_bytes(),
                 repo_id.as_str().as_bytes(),
                 worktree_id.as_str().as_bytes(),
                 clean_text.as_bytes(),
             ]);
-            format!("rule:note-{}", &h[..12])
-        },
-        |k| k.as_str().to_owned(),
-    );
+            (format!("rule:note-{}", &h[..12]), false)
+        }
+    };
+    let was_redacted = stats.rules_applied > 0 || topic_redacted;
     let parsed_topic = TopicKey::from_persisted(&topic_str)?;
 
     let now_str = now_unix.to_string();
