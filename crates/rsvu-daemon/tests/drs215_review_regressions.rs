@@ -255,3 +255,88 @@ fn explicit_sqlite_source_created_after_startup_is_retained_and_synced_without_s
     srv.join().map_err(|_| "server join")??;
     Ok(())
 }
+
+#[test]
+fn pending_explicit_sqlite_at_standard_location_beats_auto_discover_fallback_scope()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let base = fs::canonicalize(tmp.path())?;
+    let rt_dir = base.join("rt");
+    let fake_home = base.join("home");
+    fs::create_dir_all(&rt_dir)?;
+    fs::create_dir_all(&fake_home)?;
+    let paths = RuntimePaths::resolve(Some(&rt_dir))?;
+
+    let repo = base.join("repo");
+    init_git(&repo)?;
+    let std_cur_db = if cfg!(target_os = "macos") {
+        fake_home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+    } else {
+        fake_home.join(".config/Cursor/User/globalStorage/state.vscdb")
+    };
+    let db_path = base.join("rsvu.db");
+
+    let mut cfg = DaemonConfig::with_defaults(paths.clone(), db_path);
+    cfg.reconcile_interval_secs = 0;
+    cfg.external_poll_interval_ms = 120;
+    cfg.auto_discover_sources = true;
+    cfg.auto_discover_home = Some(fake_home);
+    cfg.external_sqlite_sources.push(ExternalSqliteWatchConfig {
+        db_path: std_cur_db.clone(),
+        host: "cursor".to_owned(),
+        default_workdir: Some(repo),
+        path_prefix_remap: None,
+    });
+    let mut server = DaemonServer::bind_and_start(cfg)?;
+    let ctrl = server.controller();
+    let srv = thread::spawn(move || server.run());
+
+    // Create DB at standard home path AFTER startup with NO workspacePath so only explicit `default_workdir` resolves it.
+    thread::sleep(Duration::from_millis(180));
+    fs::create_dir_all(std_cur_db.parent().ok_or("missing parent")?)?;
+    {
+        let conn = Connection::open(&std_cur_db)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+        )?;
+        conn.execute(
+            "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+            params![
+                "bubbleId:std-late-1:b1",
+                serde_json::json!({
+                    "type": 1,
+                    "text": "Decided: drs215explicitbeatsauto explicit default_workdir",
+                    "createdAt": 1_765_800_000_000_i64
+                })
+                .to_string()
+            ],
+        )?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut msg_cnt = 0_i64;
+    while Instant::now() < deadline {
+        msg_cnt = ctrl.pool().with_reader(|r| {
+            r.query_row(
+                "SELECT COUNT(*) FROM messages WHERE host = 'cursor' AND session_id = 'std-late-1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| rsvu_core::RsvuError::SelfCheckFailed(e.to_string()))
+        })?;
+        if msg_cnt == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(
+        msg_cnt, 1,
+        "pending explicit config must beat auto-discovery fallback"
+    );
+
+    let mut client = IpcClient::connect(&paths.socket_path, Duration::from_secs(3))?;
+    let _ = client.call(IpcRequest::DrainAndStop { timeout_ms: 1000 })?;
+    srv.join().map_err(|_| "server join")??;
+    Ok(())
+}

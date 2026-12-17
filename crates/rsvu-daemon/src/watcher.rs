@@ -280,6 +280,14 @@ fn run_watcher_loop(
         if let Some(ext_iv) = params.external_poll_interval
             && last_ext_poll.elapsed() >= ext_iv
         {
+            promote_pending_external_dbs(
+                &mut pending_external_dbs,
+                &mut trackers,
+                &mut known_dbs,
+                &mut watcher,
+                &mut watched_parents,
+                &mut coalescer,
+            );
             if let Some(ref roots) = params.auto_discover_roots {
                 let (new_dirs, new_dbs) =
                     discover_additional_sources(roots, &known_roots, &known_dbs);
@@ -311,14 +319,6 @@ fn run_watcher_loop(
                     }
                 }
             }
-            promote_pending_external_dbs(
-                &mut pending_external_dbs,
-                &mut trackers,
-                &mut known_dbs,
-                &mut watcher,
-                &mut watched_parents,
-                &mut coalescer,
-            );
             poll_changed_external_dbs(
                 &trackers,
                 &params.completed_db_stamps,
