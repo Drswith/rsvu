@@ -22,6 +22,20 @@ pub struct WatchSourceConfig {
     pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
 }
 
+/// External SQLite database (`Cursor state.vscdb` / `OpenCode opencode.db`) monitored via
+/// parent-dir FSEvents + periodic bounded short read-only transaction polling (`DRS-215`).
+#[derive(Debug, Clone)]
+pub struct ExternalSqliteWatchConfig {
+    /// Path to external SQLite database file.
+    pub db_path: PathBuf,
+    /// Host label persisted into `sessions` / `messages` (`"cursor"` | `"opencode"`).
+    pub host: String,
+    /// Fallback workspace directory when an external record lacks path metadata.
+    pub default_workdir: Option<PathBuf>,
+    /// Optional logical-to-physical path remap applied before scope resolution.
+    pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
+}
+
 /// Complete configuration for starting [`crate::DaemonServer`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -31,6 +45,14 @@ pub struct DaemonConfig {
     pub db_path: PathBuf,
     /// Directories watched with FSEvents + low-frequency reconciliation.
     pub watch_sources: Vec<WatchSourceConfig>,
+    /// External SQLite databases tracked via FSEvents + short-tx incremental polling.
+    pub external_sqlite_sources: Vec<ExternalSqliteWatchConfig>,
+    /// Periodic polling interval for external SQLite WAL files (ms, `0` disables polling).
+    pub external_poll_interval_ms: u64,
+    /// Automatically discover Codex / Claude Code / Cursor / OpenCode sources on startup/poll.
+    pub auto_discover_sources: bool,
+    /// Optional home directory override used when `auto_discover_sources` is enabled.
+    pub auto_discover_home: Option<PathBuf>,
     /// Bounded read-only SQLite connection pool size (also read worker threads).
     pub max_concurrent_reads: usize,
     /// SQLite page cache and process-wide heap-limit calibration quota (`baseline` | `expanded`).
@@ -77,6 +99,10 @@ impl DaemonConfig {
             runtime_paths,
             db_path,
             watch_sources: Vec::new(),
+            external_sqlite_sources: Vec::new(),
+            external_poll_interval_ms: 15_000,
+            auto_discover_sources: false,
+            auto_discover_home: None,
             max_concurrent_reads: 2,
             memory_budget: MemoryBudget::default(),
             max_write_batch_bytes: 256 * 1024,

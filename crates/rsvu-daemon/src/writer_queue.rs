@@ -7,22 +7,18 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId, resolve_scope};
-use rsvu_experience::{
-    IngestExtractMode, WindowBudget, ingest_claude_code_file_and_extract,
-    ingest_codex_file_and_extract, ingest_cursor_sqlite_and_extract,
-    ingest_opencode_jsonl_file_and_extract, ingest_opencode_sqlite_and_extract,
-    tighten_privacy_forget_session,
-};
-use rsvu_ingest::{
-    CursorIngestOptions, ExclusionPolicy, IngestOptions, OpencodeIngestOptions, Redactor,
-    load_effective_exclusion_policy,
-};
+use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId};
+use rsvu_experience::{IngestExtractMode, tighten_privacy_forget_session};
+use rsvu_ingest::{Redactor, load_effective_exclusion_policy};
 use rsvu_storage::StoragePool;
 
 use crate::config::{DaemonMetrics, SanitizedLogRecord, SanitizedLogSink};
+use crate::external_poll::{
+    CompletedDbStamps, CompletedJsonlStamps, JsonlFileStamp, SqliteFileStamp,
+};
+use crate::writer_ingest::execute_ingest_job;
 
 #[derive(Debug)]
 pub(crate) struct IngestJob {
@@ -31,8 +27,34 @@ pub(crate) struct IngestJob {
     pub source_id: String,
     pub default_workdir: Option<PathBuf>,
     pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
+    pub watch_root: Option<PathBuf>,
+    pub sqlite_stamp: Option<SqliteFileStamp>,
+    pub jsonl_stamp: Option<JsonlFileStamp>,
     pub extract_mode: IngestExtractMode,
     pub reply: Option<SyncSender<Result<(usize, u64), RsvuError>>>,
+}
+
+impl IngestJob {
+    pub(crate) fn hint(
+        path: PathBuf,
+        host: String,
+        source_id: String,
+        default_workdir: PathBuf,
+        extract_mode: IngestExtractMode,
+    ) -> Self {
+        Self {
+            path,
+            host,
+            source_id,
+            default_workdir: Some(default_workdir),
+            path_prefix_remap: None,
+            watch_root: None,
+            sqlite_stamp: None,
+            jsonl_stamp: None,
+            extract_mode,
+            reply: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -76,11 +98,14 @@ pub(crate) struct WriterQueueWorker {
 }
 
 impl WriterQueueWorker {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         pool: Arc<StoragePool>,
         max_batch_bytes: usize,
         max_pending: usize,
         require_migrated_policy: bool,
+        completed_db_stamps: CompletedDbStamps,
+        completed_jsonl_stamps: CompletedJsonlStamps,
         metrics: Arc<DaemonMetrics>,
         logs: SanitizedLogSink,
     ) -> Result<Self, RsvuError> {
@@ -104,6 +129,8 @@ impl WriterQueueWorker {
                     require_migrated_policy,
                     &redactor,
                     max_batch_bytes,
+                    &completed_db_stamps,
+                    &completed_jsonl_stamps,
                     &metrics,
                     &logs,
                 );
@@ -204,12 +231,15 @@ impl WriterQueueHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_writer_loop(
     shared: &(Mutex<SharedQueue>, Condvar),
     pool: &StoragePool,
     require_migrated_policy: bool,
     redactor: &Redactor,
     max_batch_bytes: usize,
+    completed_db_stamps: &CompletedDbStamps,
+    completed_jsonl_stamps: &CompletedJsonlStamps,
     metrics: &DaemonMetrics,
     logs: &SanitizedLogSink,
 ) {
@@ -243,9 +273,16 @@ fn run_writer_loop(
         match item {
             QueueItem::Ingest(job) => {
                 let res = match load_effective_exclusion_policy(pool, require_migrated_policy) {
-                    Ok(exclusion) => {
-                        execute_ingest_job(pool, &job, &exclusion, redactor, max_batch_bytes)
-                    }
+                    Ok(exclusion) => execute_ingest_job(
+                        pool,
+                        &job,
+                        &exclusion,
+                        redactor,
+                        max_batch_bytes,
+                        completed_db_stamps,
+                        completed_jsonl_stamps,
+                        logs,
+                    ),
                     Err(err) => Err(err),
                 };
                 let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -321,148 +358,4 @@ fn execute_forget_job(pool: &StoragePool, job: &ForgetJob) -> Result<ForgetOutco
     }
     let purged = tighten_privacy_forget_session(pool, &job.host, &sid, &job.session_id)?;
     Ok(ForgetOutcome::Purged(purged))
-}
-
-fn execute_ingest_job(
-    pool: &StoragePool,
-    job: &IngestJob,
-    exclusion: &ExclusionPolicy,
-    redactor: &Redactor,
-    max_batch_bytes: usize,
-) -> Result<(usize, u64), RsvuError> {
-    if !matches!(
-        job.host.as_str(),
-        "codex" | "cursor" | "claude-code" | "opencode"
-    ) {
-        return Err(RsvuError::InvalidDomainValue {
-            field: "host",
-            reason:
-                "daemon ingest supports host='codex', 'cursor', 'claude-code', or 'opencode' only"
-                    .to_owned(),
-        });
-    }
-    if !job.path.is_file() {
-        return Ok((0, 0));
-    }
-    let fallback_dir = job
-        .default_workdir
-        .as_deref()
-        .or_else(|| job.path.parent())
-        .ok_or_else(|| RsvuError::InvalidDomainValue {
-            field: "default_workdir",
-            reason: "cannot resolve fallback scope directory for watch job".to_owned(),
-        })?;
-    let source_id = SourceId::parse(&job.source_id)?;
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    if job.host == "cursor" {
-        let mut cursor_opts = CursorIngestOptions {
-            default_workdir: job.default_workdir.clone(),
-            path_prefix_remap: job.path_prefix_remap.clone(),
-            ..CursorIngestOptions::default()
-        };
-        cursor_opts.open_config.max_batch_bytes = max_batch_bytes;
-        let rep = ingest_cursor_sqlite_and_extract(
-            pool,
-            &job.path,
-            &source_id,
-            exclusion,
-            redactor,
-            now_unix,
-            &cursor_opts,
-            job.extract_mode,
-            WindowBudget::default(),
-        )?;
-        return Ok((
-            rep.messages_upserted.saturating_add(rep.messages_updated),
-            rep.telemetry.batches_committed,
-        ));
-    }
-    if job.host == "opencode" && is_sqlite_file(&job.path) {
-        let mut oc_opts = OpencodeIngestOptions {
-            default_workdir: job.default_workdir.clone(),
-            path_prefix_remap: job.path_prefix_remap.clone(),
-            ..OpencodeIngestOptions::default()
-        };
-        oc_opts.open_config.max_batch_bytes = max_batch_bytes;
-        let rep = ingest_opencode_sqlite_and_extract(
-            pool,
-            &job.path,
-            &source_id,
-            exclusion,
-            redactor,
-            now_unix,
-            &oc_opts,
-            job.extract_mode,
-            WindowBudget::default(),
-        )?;
-        return Ok((
-            rep.messages_upserted.saturating_add(rep.messages_updated),
-            rep.telemetry.batches_committed,
-        ));
-    }
-    let default_scope = resolve_scope(fallback_dir)?;
-    let opts = IngestOptions {
-        batch_size: 256,
-        max_batch_bytes,
-        default_workdir: job.default_workdir.clone(),
-        path_prefix_remap: job.path_prefix_remap.clone(),
-        ..IngestOptions::default()
-    };
-    let out = match job.host.as_str() {
-        "claude-code" => ingest_claude_code_file_and_extract(
-            pool,
-            &job.path,
-            &source_id,
-            &default_scope,
-            exclusion,
-            redactor,
-            now_unix,
-            &opts,
-            job.extract_mode,
-            WindowBudget::default(),
-        )?,
-        "opencode" => ingest_opencode_jsonl_file_and_extract(
-            pool,
-            &job.path,
-            &source_id,
-            &default_scope,
-            exclusion,
-            redactor,
-            now_unix,
-            &opts,
-            job.extract_mode,
-            WindowBudget::default(),
-        )?,
-        _ => ingest_codex_file_and_extract(
-            pool,
-            &job.path,
-            &source_id,
-            &default_scope,
-            exclusion,
-            redactor,
-            now_unix,
-            &opts,
-            job.extract_mode,
-            WindowBudget::default(),
-        )?,
-    };
-    Ok((out.messages_upserted, out.committed_offset.as_u64()))
-}
-
-fn is_sqlite_file(path: &PathBuf) -> bool {
-    use std::io::Read;
-    if path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| matches!(e, "db" | "sqlite" | "sqlite3" | "vscdb"))
-    {
-        return true;
-    }
-    let mut buf = [0_u8; 16];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok()
-        && &buf == b"SQLite format 3\0"
 }

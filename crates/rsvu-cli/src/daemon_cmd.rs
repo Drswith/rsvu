@@ -5,7 +5,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use rsvu_daemon::{DaemonConfig, DaemonServer, DaemonStartError, WatchSourceConfig};
+use rsvu_daemon::{
+    DaemonConfig, DaemonServer, DaemonStartError, ExternalSqliteWatchConfig, WatchSourceConfig,
+};
 use rsvu_ipc::RuntimePaths;
 
 use crate::query_cmds::{
@@ -52,6 +54,24 @@ pub(crate) fn run_daemon(flags: &[OsString]) -> ExitCode {
     }
     if let Some(secs) = parse_u64_flag(flags, "--reconcile-secs") {
         cfg.reconcile_interval_secs = secs;
+    }
+    if let Some(ms) = parse_u64_flag(flags, "--external-poll-ms") {
+        cfg.external_poll_interval_ms = ms;
+    } else if let Some(secs) = parse_u64_flag(flags, "--external-poll-secs") {
+        cfg.external_poll_interval_ms = secs.saturating_mul(1_000);
+    }
+    if has_flag(flags, "--auto-discover-sources") {
+        cfg.auto_discover_sources = true;
+    }
+    if let Some(home) = parse_path_flag(flags, "--home-dir") {
+        if !home.is_absolute() {
+            let _ = writeln!(
+                io::stderr(),
+                "rsvu daemon error: --home-dir must be absolute"
+            );
+            return ExitCode::from(2);
+        }
+        cfg.auto_discover_home = Some(home);
     }
     if has_flag(flags, "--allow-cross-project") {
         cfg.allow_cross_project_queries = true;
@@ -108,19 +128,53 @@ pub(crate) fn run_daemon(flags: &[OsString]) -> ExitCode {
         cfg.max_protocol_version = max_p;
     }
 
+    let default_workdir = parse_path_flag(flags, "--default-cwd");
+    let remap = parse_str_flag(flags, "--path-remap").and_then(|s| {
+        let (from, to) = s.split_once('=')?;
+        Some((PathBuf::from(from), PathBuf::from(to)))
+    });
     if let Some(watch_dir) = parse_path_flag(flags, "--watch-codex-dir") {
         let host = parse_str_flag(flags, "--watch-host").unwrap_or_else(|| "codex".to_owned());
-        let default_workdir = parse_path_flag(flags, "--default-cwd");
-        let remap = parse_str_flag(flags, "--path-remap").and_then(|s| {
-            let (from, to) = s.split_once('=')?;
-            Some((PathBuf::from(from), PathBuf::from(to)))
-        });
         cfg.watch_sources.push(WatchSourceConfig {
             root_dir: watch_dir,
             host,
-            default_workdir,
-            path_prefix_remap: remap,
+            default_workdir: default_workdir.clone(),
+            path_prefix_remap: remap.clone(),
         });
+    }
+    for (flag, host) in [
+        ("--watch-claude-dir", "claude-code"),
+        ("--watch-cursor-dir", "cursor"),
+    ] {
+        if let Some(dir) = parse_path_flag(flags, flag) {
+            if !dir.is_absolute() {
+                let _ = writeln!(io::stderr(), "rsvu daemon error: {flag} must be absolute");
+                return ExitCode::from(2);
+            }
+            cfg.watch_sources.push(WatchSourceConfig {
+                root_dir: dir,
+                host: host.to_owned(),
+                default_workdir: default_workdir.clone(),
+                path_prefix_remap: remap.clone(),
+            });
+        }
+    }
+    for (flag, host) in [
+        ("--watch-cursor-db", "cursor"),
+        ("--watch-opencode-db", "opencode"),
+    ] {
+        if let Some(db) = parse_path_flag(flags, flag) {
+            if !db.is_absolute() {
+                let _ = writeln!(io::stderr(), "rsvu daemon error: {flag} must be absolute");
+                return ExitCode::from(2);
+            }
+            cfg.external_sqlite_sources.push(ExternalSqliteWatchConfig {
+                db_path: db,
+                host: host.to_owned(),
+                default_workdir: default_workdir.clone(),
+                path_prefix_remap: remap.clone(),
+            });
+        }
     }
 
     let mut server = match DaemonServer::bind_and_start(cfg) {

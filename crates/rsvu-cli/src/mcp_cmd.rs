@@ -52,6 +52,9 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
                     parsed.min_protocol,
                     parsed.max_protocol,
                     parsed.require_migrated_policy,
+                    parsed.auto_discover_sources,
+                    parsed.home_dir.as_deref(),
+                    parsed.external_poll_ms,
                 ))
             } else {
                 None
@@ -70,6 +73,9 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
                     parsed.min_protocol,
                     parsed.max_protocol,
                     parsed.require_migrated_policy,
+                    parsed.auto_discover_sources,
+                    parsed.home_dir.as_deref(),
+                    parsed.external_poll_ms,
                 )
             });
             (sock, spawn)
@@ -165,6 +171,7 @@ fn run_mcp_stdio_inner(flags: &[OsString]) -> Result<(), McpRunError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_spawn_config(
     paths: RuntimePaths,
     db_path: &std::path::Path,
@@ -172,6 +179,9 @@ fn build_spawn_config(
     min_protocol: u32,
     max_protocol: u32,
     require_migrated_policy: bool,
+    auto_discover_sources: bool,
+    home_dir: Option<&std::path::Path>,
+    external_poll_ms: Option<u64>,
 ) -> SpawnUpgradeConfig {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rsvu"));
     let mut daemon_args = vec![
@@ -187,6 +197,17 @@ fn build_spawn_config(
     ];
     if require_migrated_policy {
         daemon_args.push("--require-migrated-policy".to_owned());
+    }
+    if auto_discover_sources {
+        daemon_args.push("--auto-discover-sources".to_owned());
+    }
+    if let Some(home) = home_dir {
+        daemon_args.push("--home-dir".to_owned());
+        daemon_args.push(home.to_string_lossy().into_owned());
+    }
+    if let Some(poll_ms) = external_poll_ms {
+        daemon_args.push("--external-poll-ms".to_owned());
+        daemon_args.push(poll_ms.to_string());
     }
     SpawnUpgradeConfig {
         runtime_paths: paths,
@@ -209,6 +230,9 @@ struct McpCliArgs {
     min_protocol: u32,
     max_protocol: u32,
     require_migrated_policy: bool,
+    auto_discover_sources: bool,
+    home_dir: Option<PathBuf>,
+    external_poll_ms: Option<u64>,
 }
 
 fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
@@ -227,6 +251,9 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
     let mut min_protocol = MIN_COMPAT_PROTOCOL_VERSION;
     let mut max_protocol = IPC_PROTOCOL_VERSION;
     let mut require_migrated_policy = false;
+    let mut auto_discover_sources = false;
+    let mut home_dir: Option<PathBuf> = None;
+    let mut external_poll_ms: Option<u64> = None;
 
     let mut i = 0_usize;
     while i < args.len() {
@@ -236,6 +263,11 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
         match flag {
             "--require-migrated-policy" => {
                 require_migrated_policy = true;
+                i += 1;
+                continue;
+            }
+            "--auto-discover-sources" => {
+                auto_discover_sources = true;
                 i += 1;
                 continue;
             }
@@ -259,6 +291,17 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
                     return Err("cwd_must_be_absolute");
                 }
                 cwd = Some(p);
+            }
+            "--home-dir" => {
+                let p = PathBuf::from(next);
+                if !p.is_absolute() {
+                    return Err("home_dir_must_be_absolute");
+                }
+                home_dir = Some(p);
+            }
+            "--external-poll-ms" => {
+                let s = next.to_str().ok_or("invalid_external_poll_ms")?;
+                external_poll_ms = Some(s.parse::<u64>().map_err(|_| "invalid_external_poll_ms")?);
             }
             "--host" => {
                 let s = next.to_str().ok_or("non_utf8_host")?;
@@ -356,6 +399,9 @@ fn parse_flags(args: &[OsString]) -> Result<McpCliArgs, &'static str> {
         min_protocol,
         max_protocol,
         require_migrated_policy,
+        auto_discover_sources,
+        home_dir,
+        external_poll_ms,
     })
 }
 

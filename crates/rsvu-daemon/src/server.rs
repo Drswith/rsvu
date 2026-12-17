@@ -1,6 +1,7 @@
 //! Single-instance Unix socket server (`0600` socket inside `0700` dir) with `poll(2)` disconnect cancel.
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -13,12 +14,14 @@ use std::time::{Duration, Instant};
 
 use rsvu_core::RsvuError;
 use rsvu_experience::ProjectExperienceEngine;
-use rsvu_ingest::{fts5_code_zh_callback, load_effective_exclusion_policy};
+use rsvu_ingest::{HostDiscoveryRoots, fts5_code_zh_callback, load_effective_exclusion_policy};
 use rsvu_ipc::{AdvisoryLock, write_private_file_nofollow};
 use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
 
+use crate::coalescer::normalize_watch_path;
 use crate::config::{DaemonConfig, DaemonMetrics, SanitizedLogSink};
 use crate::conn::spawn_connection_monitor;
+use crate::external_poll::{CompletedDbStamps, CompletedJsonlStamps, discover_additional_sources};
 use crate::handler::HandlerState;
 use crate::inflight::InFlightRegistry;
 use crate::watcher::WatcherHandle;
@@ -76,6 +79,21 @@ impl DaemonServer {
                 )));
             }
         }
+        for ext in &config.external_sqlite_sources {
+            if !matches!(ext.host.as_str(), "cursor" | "opencode") {
+                return Err(DaemonStartError::Failed(format!(
+                    "unsupported external sqlite host '{}': expected 'cursor' or 'opencode'",
+                    ext.host
+                )));
+            }
+        }
+        if let Some(ref home) = config.auto_discover_home
+            && !home.is_absolute()
+        {
+            return Err(DaemonStartError::Failed(
+                "auto_discover_home must be an absolute path".to_owned(),
+            ));
+        }
 
         config
             .runtime_paths
@@ -132,24 +150,59 @@ impl DaemonServer {
                 .map_err(|e| DaemonStartError::Failed(e.to_string()))?;
         }
         let config_arc = Arc::new(config);
+        let completed_db_stamps: CompletedDbStamps = Arc::new(Mutex::new(BTreeMap::new()));
+        let completed_jsonl_stamps: CompletedJsonlStamps = Arc::new(Mutex::new(BTreeMap::new()));
         let writer_worker = WriterQueueWorker::spawn(
             Arc::clone(&pool),
             config_arc.max_write_batch_bytes,
             config_arc.max_pending_write_jobs,
             config_arc.require_migrated_policy,
+            Arc::clone(&completed_db_stamps),
+            Arc::clone(&completed_jsonl_stamps),
             Arc::clone(&metrics),
             logs.clone(),
         )
         .map_err(|e| DaemonStartError::Failed(e.to_string()))?;
 
+        let mut watch_sources = config_arc.watch_sources.clone();
+        let mut external_sources = config_arc.external_sqlite_sources.clone();
+        let auto_roots = if config_arc.auto_discover_sources {
+            let roots = match config_arc.auto_discover_home.as_ref() {
+                Some(home) => HostDiscoveryRoots::from_home(home.clone()),
+                None => HostDiscoveryRoots::from_env(),
+            };
+            let known_roots: BTreeSet<_> = watch_sources
+                .iter()
+                .map(|w| normalize_watch_path(&w.root_dir))
+                .collect();
+            let known_dbs: BTreeSet<_> = external_sources
+                .iter()
+                .map(|e| normalize_watch_path(&e.db_path))
+                .collect();
+            let (auto_dirs, auto_dbs) =
+                discover_additional_sources(&roots, &known_roots, &known_dbs);
+            watch_sources.extend(auto_dirs);
+            external_sources.extend(auto_dbs);
+            Some(roots)
+        } else {
+            None
+        };
+
         let reconcile_interval = (config_arc.reconcile_interval_secs > 0)
             .then(|| Duration::from_secs(config_arc.reconcile_interval_secs));
+        let external_poll_interval = (config_arc.external_poll_interval_ms > 0)
+            .then(|| Duration::from_millis(config_arc.external_poll_interval_ms));
         let watcher = WatcherHandle::start(
-            config_arc.watch_sources.clone(),
+            watch_sources,
+            external_sources,
             writer_worker.handle.clone(),
             Duration::from_millis(config_arc.debounce_ms),
             Duration::from_millis(config_arc.max_coalesce_delay_ms),
             reconcile_interval,
+            external_poll_interval,
+            completed_db_stamps,
+            completed_jsonl_stamps,
+            auto_roots,
             Arc::clone(&metrics),
             logs.clone(),
         )
