@@ -9,8 +9,9 @@ use rsvu_core::{
     MessageId, RepoId, RsvuError, RuleVersion, SessionId, SourceId, TurnSeq, WorktreeId,
 };
 use rsvu_ingest::{
-    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, Redactor,
-    parse_opencode_part_json_with_hints, parse_opencode_v2_user_message_json, stage_opencode_part,
+    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, Redactor, StageSkipReason,
+    parse_opencode_part_json_with_hints, parse_opencode_v2_user_message_json,
+    stage_opencode_part_classified,
 };
 use rsvu_storage::{
     ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, record_scope_path_in_tx,
@@ -37,6 +38,7 @@ pub(crate) struct OpencodeBatchStats {
     pub(crate) messages_deleted: usize,
     pub(crate) actions_upserted: usize,
     pub(crate) excluded_records: usize,
+    pub(crate) unresolvable_scope_records: usize,
     pub(crate) windows: Vec<WindowExtractReport>,
 }
 
@@ -68,6 +70,7 @@ pub(crate) fn apply_opencode_batch_on_conn(
     let mut local_bumped = BTreeSet::new();
     let mut deleted_count = 0_usize;
     let mut excluded_count = 0_usize;
+    let mut unresolvable_count = 0_usize;
     let mut had_mutations_or_deletes = false;
 
     for ch in changes {
@@ -97,9 +100,16 @@ pub(crate) fn apply_opencode_batch_on_conn(
                         staged_msgs.push(*msg);
                         staged_acts.extend(acts);
                     }
-                    RowOutcome::Purge { sid, excluded } => {
+                    RowOutcome::Purge {
+                        sid,
+                        excluded,
+                        unresolvable_scope,
+                    } => {
                         if excluded {
                             excluded_count = excluded_count.saturating_add(1);
+                        }
+                        if unresolvable_scope {
+                            unresolvable_count = unresolvable_count.saturating_add(1);
                         }
                         purge_deleted_part(
                             conn,
@@ -220,6 +230,7 @@ pub(crate) fn apply_opencode_batch_on_conn(
         messages_deleted: deleted_count,
         actions_upserted: rec_delta.actions_upserted,
         excluded_records: excluded_count,
+        unresolvable_scope_records: unresolvable_count,
         windows: batch_windows,
     })
 }
@@ -234,6 +245,7 @@ enum RowOutcome {
     Purge {
         sid: Option<SessionId>,
         excluded: bool,
+        unresolvable_scope: bool,
     },
 }
 
@@ -253,12 +265,14 @@ fn evaluate_upsert_row(
         return Ok(RowOutcome::Purge {
             sid: None,
             excluded: false,
+            unresolvable_scope: false,
         });
     };
     let Some(session_id_raw) = fields.get(1).and_then(|v| v.as_deref()) else {
         return Ok(RowOutcome::Purge {
             sid: None,
             excluded: false,
+            unresolvable_scope: false,
         });
     };
     let sid_opt = SessionId::parse(session_id_raw).ok();
@@ -266,6 +280,7 @@ fn evaluate_upsert_row(
         return Ok(RowOutcome::Purge {
             sid: sid_opt,
             excluded: true,
+            unresolvable_scope: false,
         });
     }
     let owned_msg = match lookup_message_meta_checked(conn, source_id, message_id, session_id_raw)?
@@ -276,6 +291,7 @@ fn evaluate_upsert_row(
             return Ok(RowOutcome::Purge {
                 sid: sid_opt,
                 excluded: true,
+                unresolvable_scope: false,
             });
         }
     };
@@ -287,6 +303,7 @@ fn evaluate_upsert_row(
         return Ok(RowOutcome::Purge {
             sid: sid_opt,
             excluded: false,
+            unresolvable_scope: false,
         });
     };
     let sess_wd = lookup_session_effective_workdir(conn, source_id, session_id_raw)?;
@@ -300,6 +317,7 @@ fn evaluate_upsert_row(
         return Ok(RowOutcome::Purge {
             sid: sid_opt,
             excluded: false,
+            unresolvable_scope: false,
         });
     };
     let parsed_opt = if part_type_hint == Some("user_message") {
@@ -331,6 +349,7 @@ fn evaluate_upsert_row(
         return Ok(RowOutcome::Purge {
             sid: sid_opt,
             excluded: false,
+            unresolvable_scope: false,
         });
     };
     let mid = MessageId::parse(&parsed.part_id)?;
@@ -341,16 +360,17 @@ fn evaluate_upsert_row(
         .clone()
         .or_else(|| opts.default_workdir.clone());
     Ok(
-        match stage_opencode_part(&parsed, opts, exclusion, redactor, turn_seq)? {
-            Some((msg, acts)) => RowOutcome::Staged(
+        match stage_opencode_part_classified(&parsed, opts, exclusion, redactor, turn_seq)? {
+            Ok((msg, acts)) => RowOutcome::Staged(
                 parsed.session_id.as_str().to_owned(),
                 Box::new(msg),
                 acts,
                 resolved_dir,
             ),
-            None => RowOutcome::Purge {
+            Err(reason) => RowOutcome::Purge {
                 sid: Some(parsed.session_id),
                 excluded: true,
+                unresolvable_scope: reason == StageSkipReason::UnresolvableScope,
             },
         },
     )

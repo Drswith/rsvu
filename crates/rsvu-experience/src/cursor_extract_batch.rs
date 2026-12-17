@@ -10,8 +10,8 @@ use rsvu_core::{
 };
 use rsvu_ingest::{
     CURSOR_HOST, CursorComposerMeta, CursorIngestOptions, ExclusionPolicy, Redactor,
-    parse_cursor_bubble_json, parse_cursor_bubble_pk, parse_cursor_composer_json,
-    parse_cursor_composer_pk, stage_cursor_bubble,
+    StageSkipReason, parse_cursor_bubble_json, parse_cursor_bubble_pk, parse_cursor_composer_json,
+    parse_cursor_composer_pk, stage_cursor_bubble_classified,
 };
 use rsvu_storage::{
     ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, delete_external_message_on_conn,
@@ -33,6 +33,7 @@ pub(crate) struct BatchStats {
     pub(crate) messages_deleted: usize,
     pub(crate) actions_upserted: usize,
     pub(crate) excluded_records: usize,
+    pub(crate) unresolvable_scope_records: usize,
     pub(crate) windows: Vec<WindowExtractReport>,
 }
 
@@ -61,6 +62,7 @@ pub(crate) fn apply_cursor_batch_on_conn(
         BTreeMap::new();
     let mut deleted_count = 0_usize;
     let mut excluded_count = 0_usize;
+    let mut unresolvable_count = 0_usize;
     let mut had_mutations_or_deletes = false;
 
     for ch in changes {
@@ -129,7 +131,7 @@ pub(crate) fn apply_cursor_batch_on_conn(
                     &parsed.message_id,
                     next_seq_cache,
                 )?;
-                match stage_cursor_bubble(
+                match stage_cursor_bubble_classified(
                     pk,
                     &parsed,
                     meta,
@@ -138,7 +140,7 @@ pub(crate) fn apply_cursor_batch_on_conn(
                     redactor,
                     fallback_seq,
                 )? {
-                    Some((msg, acts)) => {
+                    Ok((msg, acts)) => {
                         if let Some(dir) = parsed
                             .workdir_hint
                             .as_deref()
@@ -152,8 +154,11 @@ pub(crate) fn apply_cursor_batch_on_conn(
                         staged_msgs.push(msg);
                         staged_acts.extend(acts);
                     }
-                    None => {
+                    Err(reason) => {
                         excluded_count = excluded_count.saturating_add(1);
+                        if reason == StageSkipReason::UnresolvableScope {
+                            unresolvable_count = unresolvable_count.saturating_add(1);
+                        }
                         purge_deleted_bubble(
                             conn,
                             source_id,
@@ -256,6 +261,7 @@ pub(crate) fn apply_cursor_batch_on_conn(
         messages_deleted: deleted_count,
         actions_upserted: rec_delta.actions_upserted,
         excluded_records: excluded_count,
+        unresolvable_scope_records: unresolvable_count,
         windows: batch_windows,
     })
 }

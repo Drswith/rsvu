@@ -181,6 +181,7 @@ pub(crate) fn ingest_jsonl_file_with_dialect(
         default_workdir_opt.as_deref(),
         default_excluded,
         exclusion.policy_fingerprint(),
+        opts.default_session_id.as_ref(),
     )?;
     ingest_from_offset(
         pool,

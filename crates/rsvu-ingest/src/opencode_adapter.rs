@@ -18,7 +18,7 @@ use crate::opencode_parser::{
     ParsedOpencodePart, normalize_unix_seconds, opencode_evidence_offset,
     parse_opencode_message_meta,
 };
-use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
+use crate::{ExclusionDecision, ExclusionPolicy, Redactor, StageSkipReason};
 
 /// Configuration options controlling OpenCode external SQLite sync, path remapping, and batch bounds.
 #[derive(Debug, Clone)]
@@ -266,37 +266,49 @@ pub fn stage_opencode_part(
     redactor: &Redactor,
     turn_seq: u32,
 ) -> Result<Option<(StagedMessage, Vec<StagedAction>)>, RsvuError> {
+    Ok(stage_opencode_part_classified(parsed, opts, exclusion, redactor, turn_seq)?.ok())
+}
+
+/// Evaluates exclusion rules and scope resolution with explicit [`StageSkipReason`] classification.
+pub fn stage_opencode_part_classified(
+    parsed: &ParsedOpencodePart,
+    opts: &OpencodeIngestOptions,
+    exclusion: &ExclusionPolicy,
+    redactor: &Redactor,
+    turn_seq: u32,
+) -> Result<Result<(StagedMessage, Vec<StagedAction>), StageSkipReason>, RsvuError> {
     if exclusion
         .evaluate_source_identity(OPENCODE_HOST, Some(parsed.session_id.as_str()))
         .is_some()
     {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::ExcludedByPolicy));
     }
     let raw_dir = parsed
         .workdir_hint
         .as_deref()
         .or(opts.default_workdir.as_deref());
     let Some(dir_path) = raw_dir else {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::UnresolvableScope));
     };
     let mapped_dir = remap_cwd_path(&dir_path.to_string_lossy(), opts.path_prefix_remap.as_ref());
-    if !mapped_dir.is_absolute()
-        || matches!(
-            exclusion.evaluate(Path::new(""), Some(&mapped_dir)),
-            ExclusionDecision::Excluded { .. }
-        )
-    {
-        return Ok(None);
+    if !mapped_dir.is_absolute() {
+        return Ok(Err(StageSkipReason::UnresolvableScope));
+    }
+    if matches!(
+        exclusion.evaluate(Path::new(""), Some(&mapped_dir)),
+        ExclusionDecision::Excluded { .. }
+    ) {
+        return Ok(Err(StageSkipReason::ExcludedByPolicy));
     }
     let Ok(scope) = resolve_scope(&mapped_dir) else {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::UnresolvableScope));
     };
     let base_dir = Some(mapped_dir.as_path());
     if exclusion
         .contains_excluded_path_reference_with_base(&parsed.raw_text, base_dir)
         .is_some()
     {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::ExcludedByPolicy));
     }
     for candidate in &parsed.check_paths {
         if exclusion
@@ -306,7 +318,7 @@ pub fn stage_opencode_part(
                 .contains_excluded_path_reference_with_base(candidate, base_dir)
                 .is_some()
         {
-            return Ok(None);
+            return Ok(Err(StageSkipReason::ExcludedByPolicy));
         }
     }
     for act in &parsed.actions {
@@ -318,14 +330,14 @@ pub fn stage_opencode_part(
                     .contains_excluded_path_reference_with_base(p, base_dir)
                     .is_some())
         {
-            return Ok(None);
+            return Ok(Err(StageSkipReason::ExcludedByPolicy));
         }
         if let Some(ref cmd) = act.command_name
             && exclusion
                 .contains_excluded_path_reference_with_base(cmd, base_dir)
                 .is_some()
         {
-            return Ok(None);
+            return Ok(Err(StageSkipReason::ExcludedByPolicy));
         }
     }
 
@@ -383,5 +395,5 @@ pub fn stage_opencode_part(
         })
         .collect();
 
-    Ok(Some((staged_msg, staged_acts)))
+    Ok(Ok((staged_msg, staged_acts)))
 }

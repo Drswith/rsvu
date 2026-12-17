@@ -301,3 +301,36 @@ fn monotonic_pk_reconciliation_uses_covering_index_and_scales_linearly()
     assert_eq!((remain, distinct_gens), (997, 1));
     Ok(())
 }
+
+#[test]
+fn external_pk_sync_ignores_null_primary_keys_without_check_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let ext_db = tmp.path().join("ext_null_pk.db");
+    let ext = Connection::open(&ext_db)?;
+    ext.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE docs (k TEXT, v TEXT);
+         INSERT INTO docs (k, v) VALUES (NULL, 'orphan-null-pk'), ('valid-1', 'ok-val');",
+    )?;
+    let pool = StoragePool::open(&tmp.path().join("rsvu_null_pk.db"), MemoryBudget::default())?;
+    init_typed_sink(&pool)?;
+    let sid = SourceId::parse("null-pk-src")?;
+    let spec = ExternalTableSpec::MonotonicPkWithFingerprint {
+        table: "docs".to_owned(),
+        pk_col: "k".to_owned(),
+        payload_cols: vec!["v".to_owned()],
+    };
+    let rep = sync_external_sqlite_source(
+        &pool,
+        "cursor",
+        &sid,
+        &ext_db,
+        &spec,
+        &ExternalOpenConfig::default(),
+        apply_typed_strict,
+    )?;
+    assert_eq!(rep.outcome, ExternalSyncOutcome::Completed);
+    assert_eq!(rep.telemetry.rows_upserted, 1);
+    Ok(())
+}
