@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS actions (
     UNIQUE (host, source_id, session_id, action_id)
 );
 CREATE INDEX IF NOT EXISTS idx_actions_scope_file ON actions (repo_id, worktree_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_actions_scope_created
+    ON actions (repo_id, worktree_id, created_at DESC, command_name);
 CREATE INDEX IF NOT EXISTS idx_actions_session_turn
     ON actions (host, source_id, session_id, turn_seq);
 CREATE INDEX IF NOT EXISTS idx_actions_evidence_offset

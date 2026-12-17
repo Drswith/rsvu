@@ -9,123 +9,6 @@ use rsvu_core::{ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, Sour
 use crate::model::EvidencePointer;
 use crate::search::{SearchHit, SearchHitKind};
 
-/// Maximum UTF-8 byte length kept inline in [`SearchHit::summary_text`] (`DRS-221`).
-pub(crate) const MAX_SEARCH_SUMMARY_BYTES: usize = 2_048;
-
-const TRUNC_MARKER: &str = "[...truncated...]";
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
-}
-
-fn find_earliest_query_offset(
-    body: &str,
-    query: &str,
-    query_terms: &HashSet<String>,
-) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut consider = |pos: usize| {
-        if body.is_char_boundary(pos) {
-            best = Some(best.map_or(pos, |cur| cur.min(pos)));
-        }
-    };
-    let trimmed = query.trim();
-    if !trimmed.is_empty()
-        && let Some(pos) = body.find(trimmed)
-    {
-        consider(pos);
-    }
-    let has_ascii = (trimmed.is_ascii() && !trimmed.is_empty())
-        || query_terms.iter().any(|t| t.is_ascii() && !t.is_empty());
-    let ascii_low = if has_ascii {
-        Some(body.to_ascii_lowercase())
-    } else {
-        None
-    };
-    if trimmed.is_ascii()
-        && !trimmed.is_empty()
-        && let Some(ref hay) = ascii_low
-        && let Some(pos) = hay.find(&trimmed.to_ascii_lowercase())
-    {
-        consider(pos);
-    }
-    for term in query_terms {
-        if term.is_empty() {
-            continue;
-        }
-        if term.is_ascii() {
-            if let Some(ref hay) = ascii_low
-                && let Some(pos) = hay.find(&term.to_ascii_lowercase())
-            {
-                consider(pos);
-            }
-        } else if let Some(pos) = body.find(term.as_str()) {
-            consider(pos);
-        }
-    }
-    best
-}
-
-/// Bounds [`SearchHit::summary_text`] to `<= max_bytes` on UTF-8 boundaries,
-/// centering around the earliest query match when deep in a long message (`DRS-221`).
-pub(crate) fn bound_search_summary(
-    body: &str,
-    query: &str,
-    query_terms: &HashSet<String>,
-    max_bytes: usize,
-) -> String {
-    if body.len() <= max_bytes || max_bytes < TRUNC_MARKER.len() * 2 + 8 {
-        return body.to_owned();
-    }
-    let match_pos = find_earliest_query_offset(body, query, query_terms);
-    let prefix_space = TRUNC_MARKER.len() + 1;
-    let suffix_space = TRUNC_MARKER.len() + 1;
-    let lead_limit = (max_bytes * 3) / 4;
-
-    if match_pos.is_none_or(|p| p < lead_limit) {
-        let end = floor_char_boundary(body, max_bytes.saturating_sub(suffix_space));
-        return format!("{} {TRUNC_MARKER}", body[..end].trim_end());
-    }
-
-    let pos = match_pos.unwrap_or(0);
-    let inner_budget = max_bytes.saturating_sub(prefix_space + suffix_space);
-    let raw_start = pos.saturating_sub(inner_budget / 4);
-    let (mut start, mut end) = if raw_start.saturating_add(inner_budget) >= body.len() {
-        let tail_budget = max_bytes.saturating_sub(prefix_space);
-        (
-            ceil_char_boundary(body, body.len().saturating_sub(tail_budget)),
-            body.len(),
-        )
-    } else {
-        let s = ceil_char_boundary(body, raw_start);
-        let e = floor_char_boundary(body, s.saturating_add(inner_budget));
-        (s, e)
-    };
-    if start >= end {
-        start = floor_char_boundary(body, pos);
-        end = floor_char_boundary(body, start.saturating_add(inner_budget).min(body.len()));
-    }
-    let slice = body[start..end].trim();
-    match (start > 0, end < body.len()) {
-        (true, true) => format!("{TRUNC_MARKER} {slice} {TRUNC_MARKER}"),
-        (true, false) => format!("{TRUNC_MARKER} {slice}"),
-        (false, true) => format!("{slice} {TRUNC_MARKER}"),
-        (false, false) => slice.to_owned(),
-    }
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct ExactQueryLiterals {
     pub paths: Vec<String>,
@@ -293,7 +176,7 @@ pub(crate) fn exact_literal_bonus(text: &str, lits: &ExactQueryLiterals) -> i32 
 const ACTION_LOOKUP_SQL: &str =
     "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
                     m.created_at, m.redacted_content, m.role, s.subpath, m.worktree_id
-             FROM actions a
+             FROM actions a INDEXED BY idx_actions_scope_file
              CROSS JOIN messages m
                ON m.host = a.host AND m.source_id = a.source_id
               AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
@@ -313,6 +196,33 @@ const ACTION_LOOKUP_SQL: &str =
              ORDER BY m.created_at DESC
              LIMIT 16";
 
+const ACTION_CMD_LOOKUP_SQL: &str = "WITH cand_actions AS (
+         SELECT a.host, a.source_id, a.session_id, a.turn_seq, a.repo_id, a.worktree_id
+         FROM actions a
+         WHERE a.repo_id = ?1 AND a.worktree_id = ?2
+           AND a.command_name LIKE ?3
+         ORDER BY a.created_at DESC
+         LIMIT 64
+     )
+     SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
+            m.created_at, m.redacted_content, m.role, s.subpath, m.worktree_id
+     FROM cand_actions a
+     CROSS JOIN messages m
+       ON m.host = a.host AND m.source_id = a.source_id
+      AND m.session_id = a.session_id AND m.turn_seq = a.turn_seq
+      AND m.repo_id = a.repo_id AND m.worktree_id = a.worktree_id
+     LEFT JOIN sessions s
+       ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
+     WHERE NOT EXISTS (
+         SELECT 1 FROM decision_evidence de2
+         JOIN decisions d2 ON d2.decision_id = de2.decision_id
+         WHERE de2.host = m.host AND de2.source_id = m.source_id
+           AND de2.session_id = m.session_id AND de2.message_id = m.message_id
+           AND d2.status != 'active'
+     )
+     ORDER BY m.created_at DESC
+     LIMIT 16";
+
 /// Performs a bounded indexed lookup on `actions` (`LIMIT 16`) for exact file paths or commands,
 /// returning supporting message hits not already surfaced by top-64 FTS5 matches.
 pub(crate) fn lookup_action_matched_messages(
@@ -331,40 +241,50 @@ pub(crate) fn lookup_action_matched_messages(
         .map(|c| format!("%{}%", c.replace('%', "")))
         .unwrap_or_default();
 
-    let mut st = conn
-        .prepare(ACTION_LOOKUP_SQL)
-        .map_err(|e| RsvuError::Storage {
-            category: "search_action_prep",
-            detail: e.to_string(),
-        })?;
+    let (sql, use_cmd_only) = if path_pat.is_empty() && !cmd_like.is_empty() {
+        (ACTION_CMD_LOOKUP_SQL, true)
+    } else {
+        (ACTION_LOOKUP_SQL, false)
+    };
+    let mut st = conn.prepare(sql).map_err(|e| RsvuError::Storage {
+        category: "search_action_prep",
+        detail: e.to_string(),
+    })?;
 
-    let rows = st
-        .query_map(
+    let row_mapper = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, String>(9)?,
+        ))
+    };
+    let rows = if use_cmd_only {
+        st.query_map(
+            params![scope.repo_id.as_str(), scope.worktree_id.as_str(), cmd_like],
+            row_mapper,
+        )
+    } else {
+        st.query_map(
             params![
                 scope.repo_id.as_str(),
                 scope.worktree_id.as_str(),
                 path_pat,
                 cmd_like
             ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, String>(9)?,
-                ))
-            },
+            row_mapper,
         )
-        .map_err(|e| RsvuError::Storage {
-            category: "search_action_query",
-            detail: e.to_string(),
-        })?;
+    }
+    .map_err(|e| RsvuError::Storage {
+        category: "search_action_query",
+        detail: e.to_string(),
+    })?;
 
     let mut seen_msgs = HashSet::new();
     let mut out = Vec::new();
@@ -473,24 +393,35 @@ mod tests {
     }
 
     #[test]
-    fn bound_search_summary_preserves_short_and_slices_utf8_around_deep_match() {
-        let short = "short rule summary";
-        let mut terms = HashSet::new();
-        terms.insert("deep_target_token".to_owned());
-        assert_eq!(bound_search_summary(short, "rule", &terms, 256), short);
-
-        let prefix = "测试中文prefix边界".repeat(250);
-        let suffix = "后续日志内容".repeat(250);
-        let body = format!("{prefix} deep_target_token {suffix}");
-        let bounded = bound_search_summary(&body, "deep_target_token", &terms, 256);
-        assert!(bounded.len() <= 256, "len={} > 256", bounded.len());
-        assert!(bounded.contains("deep_target_token"));
-        assert!(bounded.starts_with(TRUNC_MARKER));
-        assert!(bounded.ends_with(TRUNC_MARKER));
-
-        let zh_only = "中文日志信息".repeat(400);
-        let zh_bounded = bound_search_summary(&zh_only, "不存在的词", &HashSet::new(), 120);
-        assert!(zh_bounded.len() <= 120);
-        assert!(zh_bounded.ends_with(TRUNC_MARKER));
+    fn action_cmd_lookup_uses_scope_created_index_without_temp_btree_on_actions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let pool = StoragePool::open(&tmp.path().join("eqp_cmd.db"), MemoryBudget::default())?;
+        pool.with_reader(|conn| {
+            let eqp_sql = format!("EXPLAIN QUERY PLAN {ACTION_CMD_LOOKUP_SQL}");
+            let mut stmt = conn.prepare(&eqp_sql).map_err(|e| RsvuError::Storage {
+                category: "eqp_cmd_prep",
+                detail: e.to_string(),
+            })?;
+            let details: Vec<String> = stmt
+                .query_map(params!["r1", "w1", "%cargo%"], |r| r.get::<_, String>(3))
+                .map_err(|e| RsvuError::Storage {
+                    category: "eqp_cmd_query",
+                    detail: e.to_string(),
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| RsvuError::Storage {
+                    category: "eqp_cmd_row",
+                    detail: e.to_string(),
+                })?;
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("idx_actions_scope_created")),
+                "expected idx_actions_scope_created in EQP: {details:?}"
+            );
+            Ok(())
+        })?;
+        Ok(())
     }
 }

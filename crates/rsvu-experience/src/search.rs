@@ -1,6 +1,6 @@
 //! Scoped unified search combining indexed active decisions and isolated FTS5 history (`DRS-198`).
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,11 +16,15 @@ use rsvu_sqlite_ffi::Fts5TokenizeMode;
 use crate::model::{ConfirmationState, EvidencePointer};
 use crate::query_cache::load_scoped_active_decisions;
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
-use crate::search_rank::{
-    CandidateSignalMeta, MAX_SEARCH_SUMMARY_BYTES, bound_search_summary, exact_literal_bonus,
-    extract_exact_literals, lookup_action_matched_messages, recency_decay_bonus, role_weight,
-    subpackage_bonus,
+use crate::search_fts::{
+    SCOPED_FTS_BOUNDED_ANCHORED_SQL, SCOPED_FTS_BOUNDED_SQL, SCOPED_FTS_SEARCH_SQL,
+    is_search_stop_term, query_scoped_fts_candidates,
 };
+use crate::search_rank::{
+    CandidateSignalMeta, exact_literal_bonus, extract_exact_literals,
+    lookup_action_matched_messages, recency_decay_bonus, role_weight, subpackage_bonus,
+};
+use crate::search_summary::{MAX_SEARCH_SUMMARY_BYTES, bound_search_summary};
 
 /// Explicit request context for project-scoped `search` (`AGENTS.md` §1.2: never infer `cwd`).
 #[derive(Debug, Clone)]
@@ -78,34 +82,23 @@ pub struct ScopedSearchResponse {
     pub elapsed_us: u64,
 }
 
-/// Returns the SQL used by [`search_project_with_conn`] for scoped FTS5 fallback queries.
+/// Returns the SQL used by [`search_project_with_conn`] for scoped FTS5 queries within the exact BM25 budget.
 #[must_use]
 pub const fn scoped_fts_search_sql() -> &'static str {
     SCOPED_FTS_SEARCH_SQL
 }
 
-const SCOPED_FTS_SEARCH_SQL: &str =
-    "SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-        m.created_at, m.redacted_content, m.role, s.subpath, bm25(fts_messages) AS bm
- FROM fts_messages f
- JOIN messages m ON m.id = f.rowid
- LEFT JOIN sessions s
-   ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
- WHERE fts_messages MATCH ?1
-   AND m.repo_id = ?2
-   AND m.worktree_id = ?3
-   AND NOT EXISTS (
-       SELECT 1
-       FROM decision_evidence de2
-       JOIN decisions d2 ON d2.decision_id = de2.decision_id
-       WHERE de2.host = m.host
-         AND de2.source_id = m.source_id
-         AND de2.session_id = m.session_id
-         AND de2.message_id = m.message_id
-         AND d2.status != 'active'
-   )
- ORDER BY bm ASC
- LIMIT 64";
+/// Returns the bounded reverse-rowid FTS5 window SQL used on high-frequency queries (`DRS-219`).
+#[must_use]
+pub const fn scoped_fts_bounded_sql() -> &'static str {
+    SCOPED_FTS_BOUNDED_SQL
+}
+
+/// Returns the upper-rowid anchored FTS5 window SQL used to jump past newer cross-repo noise (`DRS-219`).
+#[must_use]
+pub const fn scoped_fts_bounded_anchored_sql() -> &'static str {
+    SCOPED_FTS_BOUNDED_ANCHORED_SQL
+}
 
 /// Executes a read-only project-scoped search over active decisions and `fts_messages`.
 ///
@@ -219,89 +212,55 @@ pub fn search_project_with_conn(
         ));
     }
 
-    if let Some(fts_expr) = build_fts_or_query(&req.query) {
-        let mut st = conn
-            .prepare(SCOPED_FTS_SEARCH_SQL)
-            .map_err(|e| RsvuError::Storage {
-                category: "search_fts_prep",
-                detail: e.to_string(),
-            })?;
-
-        let rows = st
-            .query_map(
-                params![fts_expr, scope.repo_id.as_str(), scope.worktree_id.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, Option<String>>(8)?,
-                    ))
-                },
-            )
-            .map_err(|e| RsvuError::Storage {
-                category: "search_fts_query",
-                detail: e.to_string(),
-            })?;
-
-        for row in rows {
-            let (h, sid_raw, sess_raw, mid_raw, off_raw, ts, body, role, subpath) =
-                row.map_err(|e| RsvuError::Storage {
-                    category: "search_fts_row",
-                    detail: e.to_string(),
-                })?;
-            let msg_key = (
-                h.clone(),
-                sid_raw.clone(),
-                sess_raw.clone(),
-                mid_raw.clone(),
-            );
-            if covered_msgs.contains(&msg_key) {
-                continue;
-            }
-            let (Ok(source_id), Ok(session_id), Ok(message_id), Ok(evidence_offset)) = (
-                SourceId::parse(&sid_raw),
-                SessionId::parse(&sess_raw),
-                MessageId::parse(&mid_raw),
-                ByteOffset::from_sqlite_i64(off_raw),
-            ) else {
-                continue;
-            };
-            covered_msgs.insert(msg_key);
-            let msg_terms = extract_search_tokens(&body);
-            let overlap = query_terms.intersection(&msg_terms).count();
-            let overlap_i32 = i32::try_from(overlap).unwrap_or(10);
-            let score = 10 + overlap_i32 * 16 + exact_literal_bonus(&body, &exact_lits);
-            ranked.push((
-                SearchHit {
-                    kind: SearchHitKind::Message,
-                    topic_key: None,
-                    confirmation_state: "history".to_owned(),
-                    summary_text: body,
-                    relevance_score: score,
-                    evidence: vec![EvidencePointer {
-                        host: h,
-                        source_id,
-                        session_id,
-                        message_id,
-                        evidence_offset,
-                        created_at: ts,
-                    }],
-                },
-                CandidateSignalMeta {
-                    role,
-                    created_at: ts,
-                    subpath,
-                    worktree_id: None,
-                    has_action_match: false,
-                },
-            ));
+    let fts_rows =
+        query_scoped_fts_candidates(conn, &scope, &req.query, &query_terms, req.limit.max(1))?;
+    for row in fts_rows {
+        let msg_key = (
+            row.host.clone(),
+            row.source_id.clone(),
+            row.session_id.clone(),
+            row.message_id.clone(),
+        );
+        if covered_msgs.contains(&msg_key) {
+            continue;
         }
+        let (Ok(source_id), Ok(session_id), Ok(message_id), Ok(evidence_offset)) = (
+            SourceId::parse(&row.source_id),
+            SessionId::parse(&row.session_id),
+            MessageId::parse(&row.message_id),
+            ByteOffset::from_sqlite_i64(row.byte_offset),
+        ) else {
+            continue;
+        };
+        covered_msgs.insert(msg_key);
+        let msg_terms = extract_search_tokens(&row.redacted_content);
+        let overlap = query_terms.intersection(&msg_terms).count();
+        let overlap_i32 = i32::try_from(overlap).unwrap_or(10);
+        let score = 10 + overlap_i32 * 16 + exact_literal_bonus(&row.redacted_content, &exact_lits);
+        ranked.push((
+            SearchHit {
+                kind: SearchHitKind::Message,
+                topic_key: None,
+                confirmation_state: "history".to_owned(),
+                summary_text: row.redacted_content,
+                relevance_score: score,
+                evidence: vec![EvidencePointer {
+                    host: row.host,
+                    source_id,
+                    session_id,
+                    message_id,
+                    evidence_offset,
+                    created_at: row.created_at,
+                }],
+            },
+            CandidateSignalMeta {
+                role: row.role,
+                created_at: row.created_at,
+                subpath: row.subpath,
+                worktree_id: None,
+                has_action_match: false,
+            },
+        ));
     }
 
     ranked.extend(lookup_action_matched_messages(
@@ -367,62 +326,4 @@ fn extract_search_tokens(raw: &str) -> HashSet<String> {
         .map(|t| t.term)
         .filter(|t| t.chars().count() >= 2 && !is_search_stop_term(t))
         .collect()
-}
-
-fn is_search_stop_term(t: &str) -> bool {
-    matches!(
-        t,
-        "怎么"
-            | "什么"
-            | "关于"
-            | "如何"
-            | "可以"
-            | "需要"
-            | "之前"
-            | "现在"
-            | "还是"
-            | "一个"
-            | "一下"
-            | "这个"
-            | "那个"
-            | "怎么处理"
-            | "for"
-            | "the"
-            | "and"
-            | "with"
-    )
-}
-
-fn build_fts_or_query(raw: &str) -> Option<String> {
-    let all_tokens = tokenize_code_zh(raw, Fts5TokenizeMode::Query { is_prefix: false });
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut long_terms: Vec<String> = Vec::new();
-    let mut fallback_terms: Vec<String> = Vec::new();
-
-    for tok in all_tokens {
-        let t = tok.term;
-        if t.is_empty() || is_search_stop_term(&t) || !seen.insert(t.clone()) {
-            continue;
-        }
-        let quoted = format!("\"{}\"", t.replace('"', "\"\""));
-        if t.chars().count() >= 2 {
-            long_terms.push(quoted);
-            if long_terms.len() >= 24 {
-                break;
-            }
-        } else if fallback_terms.len() < 12 {
-            fallback_terms.push(quoted);
-        }
-    }
-
-    let chosen = if long_terms.is_empty() {
-        fallback_terms
-    } else {
-        long_terms
-    };
-    if chosen.is_empty() {
-        None
-    } else {
-        Some(chosen.join(" OR "))
-    }
 }

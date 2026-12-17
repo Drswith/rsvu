@@ -25,7 +25,9 @@ pub(crate) mod privacy_purge_scan;
 pub mod query_cache;
 pub(crate) mod rank_format;
 pub mod search;
+pub(crate) mod search_fts;
 pub(crate) mod search_rank;
+pub(crate) mod search_summary;
 pub mod topic_merge;
 pub(crate) mod topic_store;
 pub(crate) mod window_sql;
@@ -57,7 +59,8 @@ pub use privacy_dedup::purge_host_source_prefix_sessions;
 pub use privacy_purge::{migrate_legacy_privacy_and_purge, purge_excluded_and_forgotten_in_db};
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use search::{
-    ScopedSearchRequest, ScopedSearchResponse, SearchHit, SearchHitKind, scoped_fts_search_sql,
+    ScopedSearchRequest, ScopedSearchResponse, SearchHit, SearchHitKind,
+    scoped_fts_bounded_anchored_sql, scoped_fts_bounded_sql, scoped_fts_search_sql,
     search_project_with_conn,
 };
 pub use window_tx::{
