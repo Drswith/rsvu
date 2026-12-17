@@ -78,7 +78,7 @@ def _run_worker_rusage(
     run_env["BENCH_RUSAGE_OUT"] = str(probe_out)
 
     if barrier is not None:
-        barrier.wait()
+        barrier.wait(timeout=30.0)
 
     t0 = time.perf_counter()
     proc = subprocess.Popen(
@@ -90,7 +90,15 @@ def _run_worker_rusage(
         stderr=subprocess.PIPE,
         text=True,
     )
-    out, err = proc.communicate(input=stdin_text, timeout=timeout)
+    try:
+        out, err = proc.communicate(input=stdin_text, timeout=timeout)
+    except BaseException:
+        proc.kill()
+        try:
+            proc.communicate(timeout=5.0)
+        except Exception:
+            proc.wait()
+        raise
     wall_ms = (time.perf_counter() - t0) * 1000.0
 
     if proc.returncode == 0 and not probe_out.is_file():
