@@ -79,6 +79,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_turn
     ON messages (host, source_id, session_id, turn_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_scope
     ON messages (repo_id, worktree_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_scope_id
+    ON messages (repo_id, worktree_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_evidence_offset
     ON messages (host, source_id, session_id, byte_offset);
 
@@ -108,6 +110,8 @@ CREATE TABLE IF NOT EXISTS actions (
     UNIQUE (host, source_id, session_id, action_id)
 );
 CREATE INDEX IF NOT EXISTS idx_actions_scope_file ON actions (repo_id, worktree_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_actions_scope_created
+    ON actions (repo_id, worktree_id, created_at DESC, command_name);
 CREATE INDEX IF NOT EXISTS idx_actions_session_turn
     ON actions (host, source_id, session_id, turn_seq);
 CREATE INDEX IF NOT EXISTS idx_actions_evidence_offset
