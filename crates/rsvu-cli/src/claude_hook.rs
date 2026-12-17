@@ -28,6 +28,10 @@ pub(crate) fn run_hook_codex(flags: &[OsString]) -> ExitCode {
     run_hook_json_for_host(flags, "codex")
 }
 
+pub(crate) fn run_hook_grok(flags: &[OsString]) -> ExitCode {
+    run_hook_json_for_host(flags, "grok")
+}
+
 fn run_hook_json_for_host(flags: &[OsString], host: &str) -> ExitCode {
     let started = Instant::now();
     let audit_path = parse_path_flag(flags, "--audit-json");

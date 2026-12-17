@@ -4,11 +4,13 @@
 mod claude_hook;
 mod claude_opencode_cmds;
 mod cli_context;
+mod cli_help;
 mod commands;
 mod cursor_cmds;
 mod cursor_hook;
 mod cutover_backup;
 mod cutover_cmds;
+mod cutover_grok;
 mod cutover_hooks;
 mod cutover_toml;
 mod cutover_transform;
@@ -42,10 +44,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let Some(first) = args.first() else {
-        let _ = writeln!(
-            io::stderr(),
-            "usage: rsvu <init-db|self-check|bench-fts|check-isolation|inventory-legacy|migrate-legacy-policy|import-legacy-assets|cutover|doctor|setup|ingest-codex|ingest-codex-dir|ingest-claude-dir|ingest-cursor|ingest-claude|ingest-opencode|sync|recall|show|stats|note|query-project|search|read-evidence|forget-session|hook-prompt|hook-codex|hook-cursor|hook-claude|hook-opencode|daemon|mcp-stdio> [options]"
-        );
+        let _ = writeln!(io::stderr(), "{}", cli_help::ROOT_USAGE);
         return ExitCode::from(2);
     };
 
@@ -53,6 +52,10 @@ fn main() -> ExitCode {
         let _ = writeln!(io::stderr(), "rsvu error: subcommand must be valid UTF-8");
         return ExitCode::from(1);
     };
+
+    if subcmd == "--help" || subcmd == "-h" || subcmd == "help" {
+        return cli_help::write_root_help();
+    }
 
     if subcmd == "mcp-stdio" {
         return mcp_cmd::run_mcp_stdio(&args[1..]);
@@ -76,6 +79,10 @@ fn main() -> ExitCode {
 
     if subcmd == "hook-opencode" {
         return opencode_hook::run_hook_opencode(&args[1..]);
+    }
+
+    if subcmd == "hook-grok" {
+        return claude_hook::run_hook_grok(&args[1..]);
     }
 
     if subcmd == "daemon" {

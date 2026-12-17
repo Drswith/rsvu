@@ -342,8 +342,16 @@ fn resolve_client_dirs(
         parse_abs_opt(flags, "--claude-client-dir")?.or_else(|| home.map(|h| h.join(".claude")));
     let opencode = parse_abs_opt(flags, "--opencode-client-dir")?
         .or_else(|| home.map(|h| h.join(".config/opencode")));
+    let grok = parse_abs_opt(flags, "--grok-client-dir")?.or_else(|| {
+        if parse_path_flag(flags, "--home-dir").is_none()
+            && let Some(grok_home) = env::var_os("GROK_HOME").filter(|v| !v.is_empty())
+        {
+            return Some(PathBuf::from(grok_home));
+        }
+        home.map(|h| h.join(".grok"))
+    });
 
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     if let Some(p) = codex {
         out.push((ClientKind::Codex, p));
     }
@@ -355,6 +363,9 @@ fn resolve_client_dirs(
     }
     if let Some(p) = opencode {
         out.push((ClientKind::Opencode, p));
+    }
+    if let Some(p) = grok {
+        out.push((ClientKind::Grok, p));
     }
     Ok(out)
 }

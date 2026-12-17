@@ -325,10 +325,12 @@ fn seed_legacy_deja_and_clients(
     let cursor_dir = home.join(".cursor");
     let claude_dir = home.join(".claude");
     let oc_dir = home.join(".config/opencode");
+    let grok_dir = home.join(".grok");
     fs::create_dir_all(&codex_dir)?;
     fs::create_dir_all(&cursor_dir)?;
     fs::create_dir_all(&claude_dir)?;
     fs::create_dir_all(oc_dir.join("plugins"))?;
+    fs::create_dir_all(grok_dir.join("hooks"))?;
 
     let mut orig_files = BTreeMap::new();
     let files: Vec<(&str, std::path::PathBuf, Vec<u8>)> = vec![
@@ -409,6 +411,66 @@ fn seed_legacy_deja_and_clients(
             oc_dir.join("plugins/deja.js"),
             b"// legacy deja plugin bytes\n".to_vec(),
         ),
+        (
+            "grok/config.toml",
+            grok_dir.join("config.toml"),
+            concat!(
+                "[mcp_servers.deja]\n",
+                "command = \"/Users/example/.config/deja/bin/deja-hook\"\n",
+                "args = [\"mcp\"]\n\n",
+                "[ui.status_line]\n",
+                "type = \"command\"\n",
+                "command = \"/Users/example/.config/deja/bin/deja-hook statusline\"\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+        (
+            "grok/user-settings.json",
+            grok_dir.join("user-settings.json"),
+            serde_json::to_vec_pretty(&json!({
+                "mcp": {
+                    "servers": [
+                        {
+                            "id": "keep-grok-mcp",
+                            "label": "keep-grok-mcp",
+                            "command": "/usr/bin/true",
+                            "args": [],
+                            "enabled": true,
+                            "transport": "stdio"
+                        },
+                        {
+                            "id": "deja",
+                            "label": "deja",
+                            "command": "/Users/example/.local/bin/deja",
+                            "args": ["mcp"],
+                            "enabled": true,
+                            "transport": "stdio"
+                        }
+                    ]
+                }
+            }))?,
+        ),
+        (
+            "grok/hooks/deja.json",
+            grok_dir.join("hooks/deja.json"),
+            serde_json::to_vec_pretty(&json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash|Read|Edit",
+                        "hooks": [{ "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook hook-tool" }]
+                    }],
+                    "UserPromptSubmit": [{
+                        "hooks": [{ "type": "command", "command": "/Users/example/.config/deja/bin/deja-hook hook-prompt" }]
+                    }]
+                }
+            }))?,
+        ),
+        (
+            "grok/hooks/codeisland.json",
+            grok_dir.join("hooks/codeisland.json"),
+            b"{\"hooks\":{\"PreToolUse\":[]}}\n".to_vec(),
+        ),
     ];
 
     for (k, path, content) in files {
@@ -477,7 +539,7 @@ fn full_deja_setup_from_migration_four_hosts_doctor_and_byte_exact_rollback()
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["isolation"]["isolated"], true);
     assert_eq!(dry["legacy_preview"]["config_found"], true);
-    assert_eq!(dry["clients"].as_array().ok_or("clients")?.len(), 4);
+    assert_eq!(dry["clients"].as_array().ok_or("clients")?.len(), 5);
     let db_path = Path::new(dry["db_path"].as_str().ok_or("db_path")?).to_path_buf();
     let rt_path = Path::new(dry["runtime_dir"].as_str().ok_or("runtime_dir")?).to_path_buf();
     let backup_root = Path::new(dry["backup_root"].as_str().ok_or("backup_root")?).to_path_buf();
@@ -495,14 +557,31 @@ fn full_deja_setup_from_migration_four_hosts_doctor_and_byte_exact_rollback()
     ])?;
     assert_eq!(applied["dry_run"], false);
     assert_eq!(applied["migrate_policy"]["policy_migrated"], true);
-    assert_eq!(applied["clients"].as_array().ok_or("clients")?.len(), 4);
+    assert_eq!(applied["clients"].as_array().ok_or("clients")?.len(), 5);
     assert!(applied["sync"]["messages_upserted"].as_u64().unwrap_or(0) >= 4);
 
     let mf_before = snapshot_tree(&backup_root)?;
     let codex_cfg_txt = fs::read_to_string(home.join(".codex/config.toml"))?;
     let cursor_mcp_txt = fs::read_to_string(home.join(".cursor/mcp.json"))?;
     let oc_cfg_txt = fs::read_to_string(home.join(".config/opencode/opencode.json"))?;
-    for rendered in [&codex_cfg_txt, &cursor_mcp_txt, &oc_cfg_txt] {
+    let grok_toml_txt = fs::read_to_string(home.join(".grok/config.toml"))?;
+    let grok_settings_txt = fs::read_to_string(home.join(".grok/user-settings.json"))?;
+    assert!(!grok_toml_txt.contains("statusline"));
+    assert!(!home.join(".grok/hooks/deja.json").exists());
+    assert!(home.join(".grok/hooks/rsvu.json").is_file());
+    assert_eq!(
+        fs::read(home.join(".grok/hooks/codeisland.json"))?,
+        *orig_clients
+            .get("grok/hooks/codeisland.json")
+            .ok_or("codeisland")?
+    );
+    for rendered in [
+        &codex_cfg_txt,
+        &cursor_mcp_txt,
+        &oc_cfg_txt,
+        &grok_toml_txt,
+        &grok_settings_txt,
+    ] {
         assert!(
             rendered.contains("--home-dir"),
             "missing --home-dir in {rendered}"
@@ -653,6 +732,27 @@ fn full_deja_setup_from_migration_four_hosts_doctor_and_byte_exact_rollback()
         &json!({}),
     )?;
     assert!(!h_oc.stdout.is_empty());
+    let h_grok_prompt = run_hook_stdin(
+        &[
+            "hook-grok",
+            "--runtime-dir",
+            &rt_s,
+            "--event",
+            "UserPromptSubmit",
+        ],
+        &json!({ "cwd": repo_ok_s.as_str(), "session_id": "hgrok-1", "prompt": "zxqcodexe2e" }),
+    )?;
+    assert!(!h_grok_prompt.stdout.is_empty());
+    let h_grok_tool = run_hook_stdin(
+        &["hook-grok", "--runtime-dir", &rt_s, "--event", "PreToolUse"],
+        &json!({
+            "cwd": repo_ok_s.as_str(),
+            "session_id": "hgrok-2",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": repo_ok.join("src/main.rs").to_string_lossy() }
+        }),
+    )?;
+    assert!(h_grok_tool.status.success());
 
     // Append new turn -> incremental sync -> recall.
     let mut f = fs::OpenOptions::new().append(true).open(&codex_live)?;
@@ -703,10 +803,11 @@ fn full_deja_setup_from_migration_four_hosts_doctor_and_byte_exact_rollback()
     // 7. One-command rollback & byte-for-byte client restoration check.
     let rb = run_ok_json(&["setup", "--rollback", "--home-dir", &home_s, "--json"])?;
     assert_eq!(rb["rollback"], true);
-    assert_eq!(rb["rollbacks"].as_array().ok_or("rollbacks")?.len(), 4);
+    assert_eq!(rb["rollbacks"].as_array().ok_or("rollbacks")?.len(), 5);
     for item in rb["rollbacks"].as_array().ok_or("rollbacks")? {
         assert_eq!(item["all_sha256_matched"], true);
     }
+    assert!(!home.join(".grok/hooks/rsvu.json").exists());
 
     let check_paths = [
         ("codex/config.toml", home.join(".codex/config.toml")),
@@ -721,6 +822,16 @@ fn full_deja_setup_from_migration_four_hosts_doctor_and_byte_exact_rollback()
         (
             "opencode/plugins/deja.js",
             home.join(".config/opencode/plugins/deja.js"),
+        ),
+        ("grok/config.toml", home.join(".grok/config.toml")),
+        (
+            "grok/user-settings.json",
+            home.join(".grok/user-settings.json"),
+        ),
+        ("grok/hooks/deja.json", home.join(".grok/hooks/deja.json")),
+        (
+            "grok/hooks/codeisland.json",
+            home.join(".grok/hooks/codeisland.json"),
         ),
     ];
     for (k, p) in check_paths {

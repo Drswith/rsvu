@@ -56,6 +56,14 @@ pub(crate) struct CutoverApplyParams<'a> {
 }
 
 pub(crate) fn run_cutover(args: &[OsString]) -> Result<(), RsvuError> {
+    if args
+        .first()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s == "--help" || s == "-h" || s == "help")
+        || crate::cli_help::has_help_flag(args)
+    {
+        return crate::cli_help::write_cutover_help();
+    }
     let Some(action) = args.first().and_then(|s| s.to_str()) else {
         return Err(RsvuError::InvalidDomainValue {
             field: "cutover",

@@ -328,6 +328,8 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--skip-sync"
             | "--strict"
             | "--require-daemon"
+            | "-h"
+            | "--help"
     )
 }
 
