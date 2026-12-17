@@ -128,6 +128,8 @@ const SCOPE_RECENT_FALLBACK_SQL: &str =
 pub(crate) const SCOPE_ANCHOR_ROWID_SQL: &str =
     "SELECT id FROM messages WHERE repo_id = ?1 AND worktree_id = ?2 ORDER BY id DESC LIMIT 1";
 
+pub(crate) type MsgDedupKey = (String, SourceId, SessionId, MessageId);
+
 #[derive(Debug, Clone)]
 pub(crate) struct ScopedFtsRow {
     pub(crate) host: String,
@@ -142,12 +144,12 @@ pub(crate) struct ScopedFtsRow {
 }
 
 impl ScopedFtsRow {
-    pub(crate) fn key(&self) -> (String, String, String, String) {
+    pub(crate) fn key(&self) -> MsgDedupKey {
         (
             self.host.clone(),
-            self.source_id.as_str().to_owned(),
-            self.session_id.as_str().to_owned(),
-            self.message_id.as_str().to_owned(),
+            self.source_id.clone(),
+            self.session_id.clone(),
+            self.message_id.clone(),
         )
     }
 }
@@ -233,8 +235,7 @@ pub(crate) fn query_scoped_fts_candidates(
         return Ok(rows);
     }
 
-    let mut seen: HashSet<(String, String, String, String)> =
-        rows.iter().map(ScopedFtsRow::key).collect();
+    let mut seen: HashSet<MsgDedupKey> = rows.iter().map(ScopedFtsRow::key).collect();
 
     // Step 2c: jump past newer noise from other repos using the target scope's newest rowid anchor.
     let Some(anchor_id) = load_scope_newest_rowid(conn, scope)? else {
@@ -458,7 +459,7 @@ where
 
 fn merge_unique_rows(
     dst: &mut Vec<ScopedFtsRow>,
-    seen: &mut HashSet<(String, String, String, String)>,
+    seen: &mut HashSet<MsgDedupKey>,
     src: Vec<ScopedFtsRow>,
 ) {
     for row in src {

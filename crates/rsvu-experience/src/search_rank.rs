@@ -8,6 +8,7 @@ use rsvu_core::{ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, Sour
 
 use crate::model::EvidencePointer;
 use crate::search::{SearchHit, SearchHitKind};
+use crate::search_fts::MsgDedupKey;
 use crate::search_summary::ExactQueryLiterals;
 #[cfg(test)]
 use crate::search_summary::extract_exact_literals;
@@ -109,7 +110,7 @@ pub(crate) fn lookup_action_matched_messages(
     conn: &Connection,
     scope: &ResolvedScope,
     lits: &ExactQueryLiterals,
-    covered_msgs: &HashSet<(String, String, String, String)>,
+    covered_msgs: &HashSet<MsgDedupKey>,
 ) -> Result<Vec<(SearchHit, CandidateSignalMeta)>, RsvuError> {
     if lits.paths.is_empty() && lits.commands.is_empty() {
         return Ok(Vec::new());
@@ -174,15 +175,6 @@ pub(crate) fn lookup_action_matched_messages(
                 category: "search_action_row",
                 detail: e.to_string(),
             })?;
-        let key = (
-            h.clone(),
-            sid_raw.clone(),
-            sess_raw.clone(),
-            mid_raw.clone(),
-        );
-        if covered_msgs.contains(&key) || !seen_msgs.insert(key) {
-            continue;
-        }
         let (Ok(source_id), Ok(session_id), Ok(message_id), Ok(evidence_offset), Ok(_wt)) = (
             SourceId::parse(&sid_raw),
             SessionId::parse(&sess_raw),
@@ -192,6 +184,15 @@ pub(crate) fn lookup_action_matched_messages(
         ) else {
             continue;
         };
+        let key: MsgDedupKey = (
+            h.clone(),
+            source_id.clone(),
+            session_id.clone(),
+            message_id.clone(),
+        );
+        if covered_msgs.contains(&key) || !seen_msgs.insert(key) {
+            continue;
+        }
         out.push((
             SearchHit {
                 kind: SearchHitKind::Message,

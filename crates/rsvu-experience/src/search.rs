@@ -14,7 +14,7 @@ use crate::model::{ConfirmationState, EvidencePointer};
 use crate::query_cache::load_scoped_active_decisions;
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
 use crate::search_fts::{
-    SCOPE_ANCHOR_ROWID_SQL, SCOPED_FTS_BOUNDED_ANCHORED_SQL, SCOPED_FTS_BOUNDED_SQL,
+    MsgDedupKey, SCOPE_ANCHOR_ROWID_SQL, SCOPED_FTS_BOUNDED_ANCHORED_SQL, SCOPED_FTS_BOUNDED_SQL,
     SCOPED_FTS_SEARCH_SQL, is_search_stop_term, query_scoped_fts_candidates,
 };
 use crate::search_rank::{
@@ -168,7 +168,7 @@ pub fn search_project_with_conn(
 
     let (decisions, _) = load_scoped_active_decisions(conn, &scope, req.include_global_rules)?;
     let mut ranked: Vec<(SearchHit, CandidateSignalMeta)> = Vec::new();
-    let mut covered_msgs: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut covered_msgs: HashSet<MsgDedupKey> = HashSet::new();
 
     for dec in decisions {
         let mut score = score_decision(&query_lower, &req.query, &dir_scaffolding, &scope, &dec);
@@ -188,9 +188,9 @@ pub fn search_project_with_conn(
         for ev in &dec.evidence {
             covered_msgs.insert((
                 ev.host.clone(),
-                ev.source_id.as_str().to_owned(),
-                ev.session_id.as_str().to_owned(),
-                ev.message_id.as_str().to_owned(),
+                ev.source_id.clone(),
+                ev.session_id.clone(),
+                ev.message_id.clone(),
             ));
         }
         let conf_str = match dec.confirmation {
