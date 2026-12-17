@@ -33,7 +33,7 @@ pub mod window_tx;
 pub use analyzer::{TurnActionInput, TurnInput, analyze_turn_slice, truncate_tool_output};
 pub use codex_extract::{
     ingest_claude_code_file_and_extract, ingest_codex_file_and_extract,
-    ingest_opencode_jsonl_file_and_extract,
+    ingest_cursor_jsonl_file_and_extract, ingest_opencode_jsonl_file_and_extract,
 };
 pub use cursor_extract::{CursorExperienceIngestReport, ingest_cursor_sqlite_and_extract};
 pub use evidence::{

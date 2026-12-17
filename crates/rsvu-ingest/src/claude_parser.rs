@@ -138,6 +138,7 @@ pub(crate) fn parse_claude_code_line(
         msg_obj
             .and_then(|m| m.get("role"))
             .and_then(Value::as_str)
+            .or_else(|| obj.get("role").and_then(Value::as_str))
             .or(Some(rec_type)),
     );
     let content_val = msg_obj

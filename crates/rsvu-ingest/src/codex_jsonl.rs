@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, SourceId};
+use rsvu_core::{ByteOffset, ResolvedScope, RsvuError, SessionId, SourceId};
 use rsvu_storage::{IngestCommitReport, StoragePool};
 
 use crate::codex_batch::{
@@ -41,6 +41,8 @@ pub struct IngestOptions {
     pub default_workdir: Option<PathBuf>,
     /// Optional `(logical_prefix, physical_prefix)` remap applied to record `cwd` before scope resolution.
     pub path_prefix_remap: Option<(PathBuf, PathBuf)>,
+    /// Optional explicit session ID fallback when records do not carry an inline `sessionId`.
+    pub default_session_id: Option<SessionId>,
     /// Crash/OOM simulation hook (defaults to [`IngestFaultHook::None`]).
     pub fault_hook: IngestFaultHook,
 }
@@ -52,6 +54,7 @@ impl Default for IngestOptions {
             max_batch_bytes: 256 * 1024,
             default_workdir: None,
             path_prefix_remap: None,
+            default_session_id: None,
             fault_hook: IngestFaultHook::None,
         }
     }

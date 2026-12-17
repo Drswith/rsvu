@@ -6,9 +6,10 @@ use std::path::Path;
 
 use rsvu_core::{ResolvedScope, RsvuError, RuleVersion, SourceId};
 use rsvu_ingest::{
-    CLAUDE_CODE_HOST, ExclusionPolicy, FileIngestOutcome, IngestCommitHook, IngestOptions,
-    OPENCODE_HOST, Redactor, ingest_claude_code_jsonl_file_with_hook,
-    ingest_codex_jsonl_file_with_hook, ingest_opencode_jsonl_file_with_hook,
+    CLAUDE_CODE_HOST, CURSOR_HOST, ExclusionPolicy, FileIngestOutcome, IngestCommitHook,
+    IngestOptions, OPENCODE_HOST, Redactor, ingest_claude_code_jsonl_file_with_hook,
+    ingest_codex_jsonl_file_with_hook, ingest_cursor_jsonl_file_with_hook,
+    ingest_opencode_jsonl_file_with_hook,
 };
 use rsvu_storage::{
     IngestCommitReport, SourceBatch, SourceCursor, StoragePool, apply_purge_source_rows_in_tx,
@@ -153,6 +154,37 @@ pub fn ingest_claude_code_file_and_extract(
     ingest_jsonl_file_and_extract(
         CLAUDE_CODE_HOST,
         ingest_claude_code_jsonl_file_with_hook,
+        pool,
+        jsonl_path,
+        source_id,
+        default_scope,
+        exclusion,
+        redactor,
+        now_unix,
+        options,
+        mode,
+        budget,
+    )
+}
+
+/// Atomically ingests a Cursor CLI JSONL transcript file and updates prefix-frozen experience
+/// candidates inside the same SQLite commit transactions as `source_progress`.
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_cursor_jsonl_file_and_extract(
+    pool: &StoragePool,
+    jsonl_path: &Path,
+    source_id: &SourceId,
+    default_scope: &ResolvedScope,
+    exclusion: &ExclusionPolicy,
+    redactor: &Redactor,
+    now_unix: i64,
+    options: &IngestOptions,
+    mode: IngestExtractMode,
+    budget: WindowBudget,
+) -> Result<CodexExperienceIngestReport, RsvuError> {
+    ingest_jsonl_file_and_extract(
+        CURSOR_HOST,
+        ingest_cursor_jsonl_file_with_hook,
         pool,
         jsonl_path,
         source_id,

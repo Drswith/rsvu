@@ -62,9 +62,14 @@ impl ActiveStreamState {
         default_workdir: Option<&Path>,
         default_excluded: bool,
         exclusion_fingerprint: String,
+        default_session_id: Option<&SessionId>,
     ) -> Result<Self, RsvuError> {
+        let session_id = match default_session_id {
+            Some(sid) => sid.clone(),
+            None => SessionId::parse("codex-default")?,
+        };
         Ok(Self {
-            session_id: SessionId::parse("codex-default")?,
+            session_id,
             scope: default_scope.clone(),
             workdir: default_workdir.map(Path::to_path_buf),
             default_workdir: default_workdir.map(Path::to_path_buf),
@@ -81,7 +86,7 @@ impl ActiveStreamState {
         default_scope: &ResolvedScope,
         exclusion_fingerprint: String,
     ) -> Result<Self, RsvuError> {
-        let mut s = Self::fresh(default_scope, None, true, exclusion_fingerprint)?;
+        let mut s = Self::fresh(default_scope, None, true, exclusion_fingerprint, None)?;
         s.save_active_session();
         Ok(s)
     }

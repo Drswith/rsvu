@@ -309,6 +309,7 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--log-stderr"
             | "--require-migrated-policy"
             | "--overwrite-backup"
+            | "--dry-run"
     )
 }
 
