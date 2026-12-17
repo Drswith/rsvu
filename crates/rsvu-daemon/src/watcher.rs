@@ -76,12 +76,18 @@ impl WatcherHandle {
         }
 
         let mut trackers = Vec::new();
+        let mut pending_external_dbs = Vec::new();
         let mut known_dbs = BTreeSet::new();
         for ext in external_sqlite_sources {
-            if let Some(tr) = ExternalSqliteTracker::from_config(ext)
-                && known_dbs.insert(tr.canonical_db.clone())
+            if let Some(tr) = ExternalSqliteTracker::from_config(ext.clone()) {
+                if known_dbs.insert(tr.canonical_db.clone()) {
+                    trackers.push(tr);
+                }
+            } else if !pending_external_dbs
+                .iter()
+                .any(|p: &ExternalSqliteWatchConfig| p.db_path == ext.db_path && p.host == ext.host)
             {
-                trackers.push(tr);
+                pending_external_dbs.push(ext);
             }
         }
 
@@ -140,6 +146,7 @@ impl WatcherHandle {
                     &ev_rx,
                     normalized,
                     trackers,
+                    pending_external_dbs,
                     known_roots,
                     known_dbs,
                     watched_parents,
@@ -217,6 +224,7 @@ fn run_watcher_loop(
     ev_rx: &mpsc::Receiver<PathBuf>,
     mut sources: Vec<NormalizedWatchRoot>,
     mut trackers: Vec<ExternalSqliteTracker>,
+    mut pending_external_dbs: Vec<ExternalSqliteWatchConfig>,
     mut known_roots: BTreeSet<PathBuf>,
     mut known_dbs: BTreeSet<PathBuf>,
     mut watched_parents: BTreeSet<PathBuf>,
@@ -303,6 +311,14 @@ fn run_watcher_loop(
                     }
                 }
             }
+            promote_pending_external_dbs(
+                &mut pending_external_dbs,
+                &mut trackers,
+                &mut known_dbs,
+                &mut watcher,
+                &mut watched_parents,
+                &mut coalescer,
+            );
             poll_changed_external_dbs(
                 &trackers,
                 &params.completed_db_stamps,
@@ -322,6 +338,14 @@ fn run_watcher_loop(
             let retry =
                 reconcile_all_sources(&sources, &params.completed_jsonl_stamps, writer, logs);
             push_unique(&mut pending_retry, retry);
+            promote_pending_external_dbs(
+                &mut pending_external_dbs,
+                &mut trackers,
+                &mut known_dbs,
+                &mut watcher,
+                &mut watched_parents,
+                &mut coalescer,
+            );
             for tr in &trackers {
                 if is_db_stamp_unchanged(&params.completed_db_stamps, &tr.canonical_db).is_some() {
                     coalescer.record(&tr.canonical_db, Instant::now());
@@ -334,6 +358,28 @@ fn run_watcher_loop(
     let remaining = coalescer.drain_all();
     let _ = flush_ready_paths(&pending_retry, &sources, &trackers, writer, metrics, logs);
     let _ = flush_ready_paths(&remaining, &sources, &trackers, writer, metrics, logs);
+}
+
+fn promote_pending_external_dbs(
+    pending: &mut Vec<ExternalSqliteWatchConfig>,
+    trackers: &mut Vec<ExternalSqliteTracker>,
+    known_dbs: &mut BTreeSet<PathBuf>,
+    watcher: &mut RecommendedWatcher,
+    watched_parents: &mut BTreeSet<PathBuf>,
+    coalescer: &mut EventCoalescer,
+) {
+    pending.retain(|cfg| {
+        let Some(tr) = ExternalSqliteTracker::from_config(cfg.clone()) else {
+            return true;
+        };
+        if known_dbs.insert(tr.canonical_db.clone())
+            && watch_db_parent(watcher, &tr.canonical_db, watched_parents).is_ok()
+        {
+            coalescer.record(&tr.canonical_db, Instant::now());
+            trackers.push(tr);
+        }
+        false
+    });
 }
 
 fn dispatch_fs_event(

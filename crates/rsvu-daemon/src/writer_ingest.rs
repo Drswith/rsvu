@@ -18,7 +18,8 @@ use rsvu_storage::{ExternalSyncOutcome, StoragePool};
 
 use crate::config::{SanitizedLogRecord, SanitizedLogSink};
 use crate::daemon_scope::{
-    load_covered_cursor_sqlite_sessions, probe_and_resolve_daemon_jsonl_scope,
+    load_covered_cursor_sqlite_sessions, migrate_legacy_dir_source_id_if_needed,
+    probe_and_resolve_daemon_jsonl_scope,
 };
 use crate::external_poll::{CompletedDbStamps, CompletedJsonlStamps};
 use crate::writer_queue::IngestJob;
@@ -124,6 +125,14 @@ pub(crate) fn execute_ingest_job(
         ..IngestOptions::default()
     };
 
+    migrate_legacy_dir_source_id_if_needed(
+        pool,
+        &job.host,
+        &job.path,
+        job.watch_root.as_deref(),
+        &source_id,
+    )?;
+
     // Keep explicit IngestHint default_workdir compatibility when record has no inline cwd.
     let _ = resolve_scope;
 
@@ -222,11 +231,7 @@ fn execute_cursor_sqlite_job(
         });
         return Ok((0, 0));
     }
-    if let Some(stamp) = job.sqlite_stamp
-        && let Ok(mut guard) = completed_db_stamps.lock()
-    {
-        guard.insert(job.path.clone(), stamp);
-    }
+    record_completed_db_stamp(completed_db_stamps, job);
     let covered = load_covered_cursor_sqlite_sessions(pool)?;
     let purged = if covered.is_empty() {
         0
@@ -281,15 +286,31 @@ fn execute_opencode_sqlite_job(
         });
         return Ok((0, 0));
     }
-    if let Some(stamp) = job.sqlite_stamp
-        && let Ok(mut guard) = completed_db_stamps.lock()
-    {
-        guard.insert(job.path.clone(), stamp);
-    }
+    record_completed_db_stamp(completed_db_stamps, job);
     Ok((
         rep.messages_upserted.saturating_add(rep.messages_updated),
         rep.telemetry.batches_committed,
     ))
+}
+
+fn record_completed_db_stamp(completed_db_stamps: &CompletedDbStamps, job: &IngestJob) {
+    let Some(before) = job.sqlite_stamp else {
+        return;
+    };
+    let final_stamp = match crate::external_poll::stat_sqlite_pair(&job.path) {
+        Some(after)
+            if after.db_len == before.db_len
+                && after.db_mtime_ns == before.db_mtime_ns
+                && before.wal_len == 0
+                && after.wal_len == 0 =>
+        {
+            after
+        }
+        _ => before,
+    };
+    if let Ok(mut guard) = completed_db_stamps.lock() {
+        guard.insert(job.path.clone(), final_stamp);
+    }
 }
 
 fn record_jsonl_stamp(completed_jsonl_stamps: &CompletedJsonlStamps, job: &IngestJob) {

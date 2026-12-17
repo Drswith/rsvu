@@ -1,7 +1,7 @@
 //! Multi-host JSONL scope probing, symlink-safe path checks, and canonical `SourceId`
 //! derivation shared between daemon watcher and writer (`DRS-215`).
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -253,5 +253,134 @@ pub(crate) fn load_covered_cursor_sqlite_sessions(
             }
         }
         Ok(out)
+    })
+}
+
+fn compute_jsonl_file_identity(path: &Path, meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        format!("unix:{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        let hex = sha256_parts(&[path.as_os_str().to_string_lossy().as_bytes()]);
+        format!("path:{hex}")
+    }
+}
+
+pub(crate) fn migrate_legacy_dir_source_id_if_needed(
+    pool: &StoragePool,
+    host: &str,
+    path: &Path,
+    watch_root: Option<&Path>,
+    new_source_id: &SourceId,
+) -> Result<(), RsvuError> {
+    if !matches!(host, "codex" | "claude-code") {
+        return Ok(());
+    }
+    let Some(root) = watch_root else {
+        return Ok(());
+    };
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Ok(());
+    };
+    let legacy_sid = rel.to_string_lossy().replace('\\', "/");
+    if legacy_sid.is_empty() || legacy_sid == new_source_id.as_str() {
+        return Ok(());
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    let file_identity = compute_jsonl_file_identity(path, &meta);
+
+    let (has_legacy, has_new) = pool.with_reader(|conn| {
+        let legacy_ident: Option<String> = conn
+            .query_row(
+                "SELECT file_identity FROM source_progress WHERE host = ?1 AND source_id = ?2",
+                params![host, &legacy_sid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| RsvuError::Storage {
+                category: "legacy_source_probe",
+                detail: e.to_string(),
+            })?;
+        if legacy_ident.as_deref() != Some(file_identity.as_str()) {
+            return Ok((false, false));
+        }
+        let new_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM source_progress WHERE host = ?1 AND source_id = ?2",
+                params![host, new_source_id.as_str()],
+                |_| Ok(1_i64),
+            )
+            .optional()
+            .map_err(|e| RsvuError::Storage {
+                category: "legacy_source_probe_new",
+                detail: e.to_string(),
+            })?
+            .is_some();
+        Ok((true, new_exists))
+    })?;
+
+    if !has_legacy {
+        return Ok(());
+    }
+
+    pool.with_writer(|conn| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| RsvuError::Storage {
+                category: "legacy_source_tx",
+                detail: e.to_string(),
+            })?;
+        if !has_new {
+            for stmt in [
+                "UPDATE source_progress SET source_id = ?3 WHERE host = ?1 AND source_id = ?2",
+                "UPDATE sessions SET source_id = ?3 WHERE host = ?1 AND source_id = ?2",
+                "UPDATE messages SET source_id = ?3 WHERE host = ?1 AND source_id = ?2",
+                "UPDATE actions SET source_id = ?3 WHERE host = ?1 AND source_id = ?2",
+                "UPDATE experience_candidates SET source_id = ?3 WHERE host = ?1 AND source_id = ?2",
+                "UPDATE decision_evidence SET source_id = ?3 WHERE host = ?1 AND source_id = ?2",
+            ] {
+                tx.execute(stmt, params![host, &legacy_sid, new_source_id.as_str()])
+                    .map_err(|e| RsvuError::Storage {
+                        category: "legacy_source_migrate",
+                        detail: e.to_string(),
+                    })?;
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO fts_messages(fts_messages, rowid, redacted_content)
+                 SELECT 'delete', rowid, redacted_content FROM messages
+                 WHERE host = ?1 AND source_id = ?2",
+                params![host, &legacy_sid],
+            )
+            .map_err(|e| RsvuError::Storage {
+                category: "legacy_source_fts_delete",
+                detail: e.to_string(),
+            })?;
+            for stmt in [
+                "DELETE FROM decision_evidence WHERE host = ?1 AND source_id = ?2",
+                "DELETE FROM experience_candidates WHERE host = ?1 AND source_id = ?2",
+                "DELETE FROM actions WHERE host = ?1 AND source_id = ?2",
+                "DELETE FROM messages WHERE host = ?1 AND source_id = ?2",
+                "DELETE FROM sessions WHERE host = ?1 AND source_id = ?2",
+                "DELETE FROM source_progress WHERE host = ?1 AND source_id = ?2",
+            ] {
+                tx.execute(stmt, params![host, &legacy_sid])
+                    .map_err(|e| RsvuError::Storage {
+                        category: "legacy_source_purge",
+                        detail: e.to_string(),
+                    })?;
+            }
+        }
+        tx.commit().map_err(|e| RsvuError::Storage {
+            category: "legacy_source_commit",
+            detail: e.to_string(),
+        })
     })
 }
