@@ -5,14 +5,11 @@ use std::path::Path;
 
 use rsvu_core::RsvuError;
 
+use crate::cutover_grok_toml::{inspect_grok_toml_mcp_and_status, transform_grok_toml_to_rsvu};
 use crate::cutover_hooks::{
     build_hook_command, count_nested_hooks, encode_json_pretty, extract_optional_object,
     json_nested_event_has_rsvu, parse_json_doc, parse_optional_json_map, read_optional_utf8,
     transform_nested_hooks,
-};
-use crate::cutover_toml::{
-    brace_bracket_delta, inspect_codex_toml_mcp, parse_header_segments, parse_section_header,
-    split_assignment, strip_toml_comment, transform_codex_toml_to_rsvu,
 };
 use crate::cutover_transform::{CutoverTargetConfig, is_legacy_deja_command, is_rsvu_command};
 
@@ -34,10 +31,10 @@ where
     let mut prompt_hook_present = false;
 
     if let Some(toml_txt) = read_rel("config.toml")? {
-        let (l, r) = inspect_codex_toml_mcp(&toml_txt);
+        let (l, r, status_hits) = inspect_grok_toml_mcp_and_status(&toml_txt);
         legacy_mcp += l;
         rsvu_mcp += r;
-        legacy_hook += inspect_grok_toml_status_line(&toml_txt);
+        legacy_hook += status_hits;
     }
     if let Some(settings_txt) = read_rel("user-settings.json")? {
         let val = parse_json_doc("user-settings.json", &settings_txt)?;
@@ -99,140 +96,6 @@ pub(crate) fn render_grok_cutover(
         ("hooks/deja.json", None),
         ("hooks/rsvu.json", Some(new_rsvu_hooks)),
     ])
-}
-
-#[must_use]
-pub(crate) fn inspect_grok_toml_status_line(content: &str) -> usize {
-    let mut current_section: Option<Vec<String>> = None;
-    for raw_line in content.lines() {
-        let code = strip_toml_comment(raw_line).trim();
-        if code.is_empty() {
-            continue;
-        }
-        if let Some(hdr) = parse_section_header(code) {
-            current_section = Some(parse_header_segments(&hdr));
-            continue;
-        }
-        if let Some((key, rhs)) = split_assignment(code) {
-            let key_segs = parse_header_segments(&key);
-            if is_status_line_command_key(current_section.as_deref(), &key_segs)
-                && toml_unquote_string(rhs).is_some_and(|cmd| is_legacy_deja_command(&cmd))
-            {
-                return 1;
-            }
-        }
-    }
-    0
-}
-
-#[must_use]
-pub(crate) fn transform_grok_toml_to_rsvu(
-    content: &str,
-    rsvu_bin: &str,
-    mcp_args: &[String],
-) -> String {
-    let stripped = strip_legacy_deja_status_line(content);
-    transform_codex_toml_to_rsvu(&stripped, rsvu_bin, mcp_args)
-}
-
-fn strip_legacy_deja_status_line(content: &str) -> String {
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut current_section: Option<Vec<String>> = None;
-    let mut in_status_line_section = false;
-    let mut status_line_buf: Vec<String> = Vec::new();
-    let mut status_line_is_deja = false;
-    let mut skip_value_balance: i32 = 0;
-
-    let flush_status_line = |out: &mut Vec<String>, buf: &mut Vec<String>, is_deja: bool| {
-        if !is_deja {
-            out.append(buf);
-        } else {
-            buf.clear();
-        }
-    };
-
-    for raw_line in content.lines() {
-        if skip_value_balance > 0 {
-            skip_value_balance += brace_bracket_delta(strip_toml_comment(raw_line));
-            continue;
-        }
-        let code = strip_toml_comment(raw_line).trim();
-        if !code.is_empty()
-            && let Some(hdr) = parse_section_header(code)
-        {
-            if in_status_line_section {
-                flush_status_line(&mut out_lines, &mut status_line_buf, status_line_is_deja);
-            }
-            let segs = parse_header_segments(&hdr);
-            in_status_line_section = segs.len() == 2 && segs[0] == "ui" && segs[1] == "status_line";
-            status_line_is_deja = false;
-            current_section = Some(segs);
-            if in_status_line_section {
-                status_line_buf.push(raw_line.to_owned());
-                continue;
-            }
-        }
-
-        if in_status_line_section {
-            if let Some((key, rhs)) = split_assignment(code) {
-                let key_segs = parse_header_segments(&key);
-                if key_segs == ["command"]
-                    && toml_unquote_string(rhs).is_some_and(|cmd| is_legacy_deja_command(&cmd))
-                {
-                    status_line_is_deja = true;
-                }
-            }
-            status_line_buf.push(raw_line.to_owned());
-            continue;
-        }
-
-        if let Some((key, rhs)) = split_assignment(code) {
-            let key_segs = parse_header_segments(&key);
-            if is_status_line_command_key(current_section.as_deref(), &key_segs)
-                && toml_unquote_string(rhs).is_some_and(|cmd| is_legacy_deja_command(&cmd))
-            {
-                let delta = brace_bracket_delta(rhs);
-                if delta > 0 {
-                    skip_value_balance = delta;
-                }
-                continue;
-            }
-        }
-
-        out_lines.push(raw_line.to_owned());
-    }
-
-    if in_status_line_section {
-        flush_status_line(&mut out_lines, &mut status_line_buf, status_line_is_deja);
-    }
-
-    if out_lines.is_empty() {
-        String::new()
-    } else {
-        let mut s = out_lines.join("\n");
-        s.push('\n');
-        s
-    }
-}
-
-fn is_status_line_command_key(current_section: Option<&[String]>, key_segs: &[String]) -> bool {
-    match current_section {
-        Some([a, b]) if a == "ui" && b == "status_line" => key_segs == ["command"],
-        Some([a]) if a == "ui" => key_segs == ["status_line", "command"],
-        None => key_segs == ["ui", "status_line", "command"],
-        _ => false,
-    }
-}
-
-fn toml_unquote_string(rhs: &str) -> Option<String> {
-    let trimmed = rhs.trim();
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        return serde_json::from_str::<String>(trimmed).ok();
-    }
-    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
-        return Some(trimmed[1..trimmed.len() - 1].to_owned());
-    }
-    None
 }
 
 pub(crate) fn count_grok_user_settings_mcp(val: &Value) -> (usize, usize) {
@@ -364,23 +227,6 @@ pub(crate) fn render_grok_hooks_json(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-
-    #[test]
-    fn grok_toml_strips_deja_statusline_and_preserves_custom_statusline() {
-        let legacy = "[mcp_servers.deja]\ncommand = \"/Users/x/.config/deja/bin/deja-hook\"\nargs = [\"mcp\"]\n\n[ui.status_line]\ntype = \"command\"\ncommand = \"/Users/x/.config/deja/bin/deja-hook statusline\"\n";
-        assert_eq!(inspect_grok_toml_status_line(legacy), 1);
-        let rewritten = transform_grok_toml_to_rsvu(legacy, "/opt/rsvu", &["mcp-stdio".to_owned()]);
-        assert!(!rewritten.contains("statusline"));
-        assert!(!rewritten.contains("deja"));
-        assert!(rewritten.contains("[mcp_servers.rsvu]"));
-
-        let custom =
-            "[ui.status_line]\ntype = \"command\"\ncommand = \"/usr/local/bin/my-status\"\n";
-        assert_eq!(inspect_grok_toml_status_line(custom), 0);
-        let kept = transform_grok_toml_to_rsvu(custom, "/opt/rsvu", &["mcp-stdio".to_owned()]);
-        assert!(kept.contains("/usr/local/bin/my-status"));
-        assert!(kept.contains("[mcp_servers.rsvu]"));
-    }
 
     #[test]
     fn grok_user_settings_preserves_other_servers_and_is_idempotent()
