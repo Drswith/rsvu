@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 import platform
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -426,6 +428,38 @@ def _pick_other_session(sessions: tuple[ClaudeSessionMeta, ...], target_repo_idx
     return sessions[-1]
 
 
+def _claude_dir_source_id(projects_dir: Path, file_path: Path) -> str:
+    """Derive the exact `claude-dir-<16hex>` source ID used by `ingest-claude-dir`."""
+    canon_dir = projects_dir.resolve()
+    canon_file = file_path.resolve()
+    try:
+        rel = canon_file.relative_to(canon_dir)
+    except ValueError:
+        rel = canon_file
+    digest = hashlib.sha256(
+        str(canon_dir).encode("utf-8") + b"\0" + str(rel).encode("utf-8")
+    ).hexdigest()
+    return f"claude-dir-{digest[:16]}"
+
+
+def _verify_source_progress_ids(db_path: Path, expected_ids: list[str]) -> None:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        placeholders = ",".join("?" for _ in expected_ids)
+        rows = conn.execute(
+            f"SELECT source_id FROM source_progress WHERE host = 'claude-code' AND source_id IN ({placeholders})",
+            expected_ids,
+        ).fetchall()
+    finally:
+        conn.close()
+    found = {r[0] for r in rows}
+    missing = [sid for sid in expected_ids if sid not in found]
+    if missing:
+        raise RuntimeError(
+            f"Derived claude-dir source IDs missing from source_progress: {missing}"
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="4-way & 8-way concurrent hook stress benchmark (rsvu vs deja)")
     ap.add_argument("--corpus-mib", type=float, default=256.0)
@@ -518,6 +552,9 @@ def main() -> int:
         )
         if rc_ing != 0:
             raise RuntimeError(f"rsvu ingest-claude-dir failed: {err_ing}")
+        other_source_id = _claude_dir_source_id(info.projects_dir, other_sess.file_path)
+        active_source_id = _claude_dir_source_id(info.projects_dir, info.active_session.file_path)
+        _verify_source_progress_ids(rsvu_db, [other_source_id, active_source_id])
         rsvu_counts = query_rsvu_counts(rsvu_db)
         rsvu_db_mib = round(max(rsvu_counts["total_disk_bytes"], _rsvu_storage_bytes(rsvu_db)) / 1048576.0, 2)
         print(
@@ -732,7 +769,7 @@ def main() -> int:
                                 "--cwd",
                                 str(other_repo.path),
                                 "--source-id",
-                                other_sess.session_id,
+                                other_source_id,
                                 "--mode",
                                 "online",
                             ],
@@ -768,7 +805,7 @@ def main() -> int:
                                     "--cwd",
                                     str(info.active_session.repo_path),
                                     "--source-id",
-                                    info.active_session.session_id,
+                                    active_source_id,
                                     "--mode",
                                     "online",
                                 ],
