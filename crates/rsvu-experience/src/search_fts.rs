@@ -472,7 +472,7 @@ fn merge_unique_rows(
     }
 }
 
-fn map_fts_sql_err(category: &'static str, err: rusqlite::Error) -> RsvuError {
+pub(crate) fn map_fts_sql_err(category: &'static str, err: rusqlite::Error) -> RsvuError {
     if let rusqlite::Error::SqliteFailure(ffi_err, _) = &err {
         match ffi_err.code {
             ErrorCode::OperationInterrupted => return RsvuError::Cancelled,

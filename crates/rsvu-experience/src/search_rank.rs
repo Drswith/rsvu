@@ -2,14 +2,15 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use rsvu_core::{ByteOffset, MessageId, ResolvedScope, RsvuError, SessionId, SourceId, WorktreeId};
 
 use crate::model::EvidencePointer;
 use crate::search::{SearchHit, SearchHitKind};
-use crate::search_fts::MsgDedupKey;
+use crate::search_fts::{MsgDedupKey, map_fts_sql_err};
 use crate::search_summary::ExactQueryLiterals;
+
 #[cfg(test)]
 use crate::search_summary::extract_exact_literals;
 
@@ -122,15 +123,17 @@ pub(crate) fn lookup_action_matched_messages(
         .map(|c| format!("%{}%", c.replace('%', "")))
         .unwrap_or_default();
 
-    let (sql, use_cmd_only) = if path_pat.is_empty() && !cmd_like.is_empty() {
+    let (sql, use_cmd_only) = if path_pat.is_empty()
+        && !cmd_like.is_empty()
+        && has_index(conn, "idx_actions_scope_created")?
+    {
         (ACTION_CMD_LOOKUP_SQL, true)
     } else {
         (ACTION_LOOKUP_SQL, false)
     };
-    let mut st = conn.prepare(sql).map_err(|e| RsvuError::Storage {
-        category: "search_action_prep",
-        detail: e.to_string(),
-    })?;
+    let mut st = conn
+        .prepare(sql)
+        .map_err(|e| map_fts_sql_err("search_action_prep", e))?;
 
     let row_mapper = |r: &rusqlite::Row<'_>| {
         Ok((
@@ -219,6 +222,18 @@ pub(crate) fn lookup_action_matched_messages(
         ));
     }
     Ok(out)
+}
+
+fn has_index(conn: &Connection, index_name: &str) -> Result<bool, RsvuError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1 LIMIT 1",
+            params![index_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| map_fts_sql_err("search_action_index_probe", e))?;
+    Ok(found.is_some())
 }
 
 #[cfg(test)]
@@ -396,6 +411,27 @@ mod tests {
         })?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0.summary_text, "eligible_cmd_hit");
+
+        // Simulate a v1 read-only database opened before writer/daemon creates `idx_actions_scope_created`.
+        pool.with_writer(|conn| {
+            conn.execute("DROP INDEX IF EXISTS idx_actions_scope_created", [])
+                .map_err(|e| RsvuError::SelfCheckFailed(e.to_string()))?;
+            Ok(())
+        })?;
+        drop(pool);
+        let ro_v1 = rsvu_storage::open_readonly_query_connection(
+            &tmp.path().join("cmd_sup.db"),
+            2048,
+            1000,
+        )?;
+        let ro_hits = lookup_action_matched_messages(
+            &ro_v1,
+            &scope,
+            &extract_exact_literals("`cargo`"),
+            &HashSet::new(),
+        )?;
+        assert_eq!(ro_hits.len(), 1);
+        assert_eq!(ro_hits[0].0.summary_text, "eligible_cmd_hit");
         Ok(())
     }
 }
