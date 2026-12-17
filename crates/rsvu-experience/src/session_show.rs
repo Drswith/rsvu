@@ -13,7 +13,9 @@ use rsvu_core::{
 use crate::evidence::{EvidenceActionEntry, EvidenceLinkedDecision, EvidenceMessageEntry};
 use crate::recall_format::normalize_harness_alias;
 use crate::recall_sql::load_forgotten_session_set;
-use crate::session_show_format::{load_session_actions, load_session_decisions};
+use crate::session_show_format::{
+    count_session_messages, load_session_actions, load_session_decisions, load_session_messages,
+};
 
 /// Explicit-context request for browsing a redacted session transcript (`rsvu show`).
 #[derive(Debug, Clone)]
@@ -205,64 +207,34 @@ pub fn read_session_turns_with_conn(
         });
     };
 
-    let total_messages_i64: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM messages WHERE host = ?1 AND source_id = ?2 AND session_id = ?3",
-            params![
-                &target.host,
-                target.source_id.as_str(),
-                target.session_id.as_str()
-            ],
-            |r| r.get(0),
-        )
-        .map_err(map_show_err)?;
-    let total_messages = usize::try_from(total_messages_i64.max(0)).unwrap_or(0);
+    let scope_filter =
+        (!req.allow_cross_project).then_some((scope.repo_id.as_str(), scope.worktree_id.as_str()));
+    let total_messages = count_session_messages(
+        conn,
+        &target.host,
+        &target.source_id,
+        &target.session_id,
+        scope_filter,
+    )?;
 
     let min_turn = req.from_turn.map_or(0_i64, TurnSeq::to_sqlite_i64);
     let min_offset = match req.from_offset {
-        Some(off) => off.to_sqlite_i64()?,
-        None => 0_i64,
+        Some(off) => Some(off.to_sqlite_i64()?),
+        None => None,
     };
     let page_limit = i64::try_from(req.limit.clamp(1, 200)).unwrap_or(200);
     let char_budget = req.max_chars.max(128);
 
-    let mut msg_st = conn
-        .prepare(
-            "SELECT message_id, turn_seq, role, created_at, byte_offset, redacted_content
-             FROM messages
-             WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-               AND turn_seq >= ?4 AND byte_offset >= ?5
-             ORDER BY turn_seq ASC, byte_offset ASC
-             LIMIT ?6",
-        )
-        .map_err(map_show_err)?;
-    let raw_msgs = msg_st
-        .query_map(
-            params![
-                &target.host,
-                target.source_id.as_str(),
-                target.session_id.as_str(),
-                min_turn,
-                min_offset,
-                page_limit + 1
-            ],
-            |r| {
-                let seq_raw: i64 = r.get(1)?;
-                let off_raw: i64 = r.get(4)?;
-                Ok(EvidenceMessageEntry {
-                    message_id: r.get(0)?,
-                    turn_seq: u32::try_from(seq_raw.max(0)).unwrap_or(0),
-                    role: r.get(2)?,
-                    created_at: r.get(3)?,
-                    evidence_offset: u64::try_from(off_raw.max(0)).unwrap_or(0),
-                    is_target: false,
-                    redacted_content: r.get(5)?,
-                })
-            },
-        )
-        .map_err(map_show_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_show_err)?;
+    let raw_msgs = load_session_messages(
+        conn,
+        &target.host,
+        &target.source_id,
+        &target.session_id,
+        scope_filter,
+        min_turn,
+        min_offset,
+        page_limit + 1,
+    )?;
 
     let has_more_rows = raw_msgs.len() > usize::try_from(page_limit).unwrap_or(200);
     let mut messages = Vec::new();
@@ -300,10 +272,17 @@ pub fn read_session_turns_with_conn(
                     &target.host,
                     &target.source_id,
                     &target.session_id,
+                    scope_filter,
                     i64::from(first.turn_seq),
                     i64::from(last.turn_seq),
                 )?,
-                load_session_decisions(conn, &target.host, &target.source_id, &target.session_id)?,
+                load_session_decisions(
+                    conn,
+                    &target.host,
+                    &target.source_id,
+                    &target.session_id,
+                    scope_filter,
+                )?,
             )
         } else {
             (Vec::new(), Vec::new())

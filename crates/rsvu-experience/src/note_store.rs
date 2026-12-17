@@ -171,6 +171,25 @@ pub fn write_confirmed_note(
         });
     }
 
+    let trimmed_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if trimmed_title.is_some_and(|t| {
+        exclusion
+            .contains_excluded_path_reference_with_base(t, Some(&req.cwd))
+            .is_some()
+    }) || exclusion
+        .contains_excluded_path_reference_with_base(body, Some(&req.cwd))
+        .is_some()
+    {
+        return Err(RsvuError::Storage {
+            category: "privacy_excluded",
+            detail: "note content references a path excluded by active privacy policy".to_owned(),
+        });
+    }
+
     let (repo_id, worktree_id, subpath, scope_path) = match req.scope_kind {
         NoteScopeKind::Global => (
             RepoId::parse(GLOBAL_NOTE_SCOPE_ID)?,
@@ -189,12 +208,7 @@ pub fn write_confirmed_note(
         }
     };
 
-    let combined = match req
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
+    let combined = match trimmed_title {
         Some(title) => format!("{title}: {body}"),
         None => body.to_owned(),
     };
