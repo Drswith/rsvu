@@ -78,6 +78,12 @@ fn setup_cursor_vscdb(
     )?;
     for (cid, bid, ws, text) in [
         ("c-live", "b-live", repo_a, "Decided: zxqcursqllive"),
+        (
+            "c-excl",
+            "b-excl",
+            repo_a,
+            "Read private key from .ssh/id_rsa",
+        ),
         ("c-gone", "b-gone", deleted_wt, "Decided: wyvgonedel3"),
     ] {
         c.execute(
@@ -217,11 +223,20 @@ fn sync_discovers_four_hosts_skips_deleted_worktrees_and_is_idempotent()
         .join(".cursor/projects")
         .join(encode(&deleted_wt))
         .join("agent-transcripts/bbbb2222-2222-2222-2222-222222222222");
+    let cur_dup_dir = fake_home
+        .join(".cursor/projects")
+        .join(encode(&repo_a))
+        .join("agent-transcripts/c-live");
     fs::create_dir_all(&cur_live_dir)?;
     fs::create_dir_all(&cur_gone_dir)?;
+    fs::create_dir_all(&cur_dup_dir)?;
     fs::write(
         cur_live_dir.join("aaaa1111-1111-1111-1111-111111111111.jsonl"),
         "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Decided: zxqcurjsonllive\"}]}}\n",
+    )?;
+    fs::write(
+        cur_dup_dir.join("c-live.jsonl"),
+        "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Decided: dup_c_live_ignored\"}]}}\n",
     )?;
     fs::write(
         cur_gone_dir.join("bbbb2222-2222-2222-2222-222222222222.jsonl"),
@@ -285,6 +300,9 @@ fn sync_discovers_four_hosts_skips_deleted_worktrees_and_is_idempotent()
     assert_eq!(rep1["deferred"], 0);
     assert!(rep1["ingested"].as_u64().unwrap_or(0) >= 5);
     assert!(rep1["skipped_unresolvable_scope"].as_u64().unwrap_or(0) >= 3);
+    assert!(rep1["excluded"].as_u64().unwrap_or(0) >= 1);
+    assert!(rep1["hosts"]["cursor"]["excluded"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(rep1["hosts"]["cursor"]["files_skipped_duplicate"], 1);
     assert!(rep1["messages_upserted"].as_u64().unwrap_or(0) >= 5);
     assert_eq!(rep1["hosts"]["opencode"]["detected_schema"], "v2");
 
@@ -308,6 +326,12 @@ fn sync_discovers_four_hosts_skips_deleted_worktrees_and_is_idempotent()
         );
     }
     let db_conn = Connection::open(&rsvu_db)?;
+    let dup_cursor_rows: i64 = db_conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE host = 'cursor' AND session_id = 'c-live'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(dup_cursor_rows, 1);
     let leaked_deleted: i64 = db_conn.query_row(
         "SELECT COUNT(*) FROM messages WHERE redacted_content LIKE '%wyvgonedel%'",
         [],

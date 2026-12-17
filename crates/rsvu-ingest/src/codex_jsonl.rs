@@ -16,6 +16,15 @@ use crate::{ExclusionPolicy, Redactor};
 /// Current Codex JSONL parser schema version; bumping triggers automatic full reconciliation.
 pub const CODEX_PARSER_VERSION: u32 = BATCH_PARSER_VERSION;
 
+/// Reason why a candidate external record was skipped during fail-closed staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageSkipReason {
+    /// Skipped because an exclusion rule, forgotten session, or sensitive path check matched.
+    ExcludedByPolicy,
+    /// Skipped because its workspace path was missing, relative, or unresolvable on disk.
+    UnresolvableScope,
+}
+
 /// Fault-injection hook used by integration tests to simulate crashes or transient OOMs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IngestFaultHook {

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use rsvu_core::{ResolvedScope, resolve_scope};
+use rsvu_core::{ResolvedScope, SessionId, resolve_scope};
 use rsvu_ingest::decode_encoded_project_dir_existing;
 
 const PROBE_MAX_LINES: usize = 64;
@@ -29,6 +29,39 @@ impl JsonlDirHost {
     }
 }
 
+pub(crate) struct JsonlHeaderProbe {
+    pub(crate) cwd: Option<String>,
+    pub(crate) session_id: Option<String>,
+}
+
+pub(crate) fn probe_and_resolve_file_scope(
+    jsonl_path: &Path,
+    canon_root: &Path,
+    host: JsonlDirHost,
+    remap: Option<&(PathBuf, PathBuf)>,
+    fallback: Option<&(PathBuf, ResolvedScope)>,
+    scope_cache: &mut HashMap<PathBuf, Option<ResolvedScope>>,
+    encoded_dir_cache: &mut HashMap<String, Option<PathBuf>>,
+) -> (Option<(ResolvedScope, PathBuf)>, Option<SessionId>) {
+    let probe = probe_jsonl_header(jsonl_path);
+    let header_session_id = probe
+        .session_id
+        .as_deref()
+        .and_then(|s| SessionId::parse(s).ok());
+    let resolved = resolve_with_cwd_or_encoded(
+        probe.cwd,
+        jsonl_path,
+        canon_root,
+        host,
+        remap,
+        fallback,
+        scope_cache,
+        encoded_dir_cache,
+    );
+    (resolved, header_session_id)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_file_scope_for_host(
     jsonl_path: &Path,
     canon_root: &Path,
@@ -38,7 +71,30 @@ pub(crate) fn resolve_file_scope_for_host(
     scope_cache: &mut HashMap<PathBuf, Option<ResolvedScope>>,
     encoded_dir_cache: &mut HashMap<String, Option<PathBuf>>,
 ) -> Option<(ResolvedScope, PathBuf)> {
-    if let Some(raw_cwd) = probe_jsonl_cwd(jsonl_path) {
+    probe_and_resolve_file_scope(
+        jsonl_path,
+        canon_root,
+        host,
+        remap,
+        fallback,
+        scope_cache,
+        encoded_dir_cache,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_cwd_or_encoded(
+    raw_cwd_opt: Option<String>,
+    jsonl_path: &Path,
+    canon_root: &Path,
+    host: JsonlDirHost,
+    remap: Option<&(PathBuf, PathBuf)>,
+    fallback: Option<&(PathBuf, ResolvedScope)>,
+    scope_cache: &mut HashMap<PathBuf, Option<ResolvedScope>>,
+    encoded_dir_cache: &mut HashMap<String, Option<PathBuf>>,
+) -> Option<(ResolvedScope, PathBuf)> {
+    if let Some(raw_cwd) = raw_cwd_opt {
         let mapped = apply_prefix_remap(&raw_cwd, remap);
         if !mapped.is_absolute() {
             return None;
@@ -112,14 +168,22 @@ fn extract_encoded_project_dir_name(
     }
 }
 
-pub(crate) fn probe_jsonl_cwd(jsonl_path: &Path) -> Option<String> {
-    let file = File::open(jsonl_path).ok()?;
+pub(crate) fn probe_jsonl_header(jsonl_path: &Path) -> JsonlHeaderProbe {
+    let mut out = JsonlHeaderProbe {
+        cwd: None,
+        session_id: None,
+    };
+    let Ok(file) = File::open(jsonl_path) else {
+        return out;
+    };
     let bounded = file.take(u64::try_from(PROBE_MAX_BYTES).unwrap_or(262_144));
     let mut reader = BufReader::new(bounded);
     let mut line = String::new();
     for _ in 0..PROBE_MAX_LINES {
         line.clear();
-        let n = reader.read_line(&mut line).ok()?;
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
         if n == 0 {
             break;
         }
@@ -130,20 +194,34 @@ pub(crate) fn probe_jsonl_cwd(jsonl_path: &Path) -> Option<String> {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if let Some(cwd) = val
-            .get("payload")
-            .and_then(|p| p.get("cwd"))
-            .and_then(Value::as_str)
-            .or_else(|| val.get("cwd").and_then(Value::as_str))
-            .or_else(|| val.get("projectPath").and_then(Value::as_str))
-            .or_else(|| val.get("workspacePath").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(cwd.to_owned());
+        if out.cwd.is_none() {
+            out.cwd = val
+                .get("payload")
+                .and_then(|p| p.get("cwd"))
+                .and_then(Value::as_str)
+                .or_else(|| val.get("cwd").and_then(Value::as_str))
+                .or_else(|| val.get("projectPath").and_then(Value::as_str))
+                .or_else(|| val.get("workspacePath").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if out.session_id.is_none() {
+            out.session_id = val
+                .get("payload")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| val.get("sessionId").and_then(Value::as_str))
+                .or_else(|| val.get("session_id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if out.cwd.is_some() && out.session_id.is_some() {
+            break;
         }
     }
-    None
+    out
 }
 
 pub(crate) fn apply_prefix_remap(raw: &str, remap: Option<&(PathBuf, PathBuf)>) -> PathBuf {

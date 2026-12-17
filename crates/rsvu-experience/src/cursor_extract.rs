@@ -39,6 +39,9 @@ pub struct CursorExperienceIngestReport {
     pub actions_upserted: usize,
     /// Bubble count skipped by fail-closed exclusion or unresolvable workdir checks.
     pub excluded_records: usize,
+    /// Subset of `excluded_records` skipped due to missing or unresolvable workspace scope.
+    #[serde(default)]
+    pub unresolvable_scope_records: usize,
     /// Low-level WAL sync diagnostics and heap highwater telemetry.
     pub telemetry: ExternalSyncTelemetry,
     /// Per-session experience extraction and `TopicKey` merge window reports.
@@ -82,6 +85,7 @@ pub fn ingest_cursor_sqlite_and_extract(
             messages_deleted: deleted,
             actions_upserted: 0,
             excluded_records: 0,
+            unresolvable_scope_records: 0,
             telemetry: ExternalSyncTelemetry::default(),
             windows: Vec::new(),
         });
@@ -121,6 +125,7 @@ pub fn ingest_cursor_sqlite_and_extract(
                     messages_deleted: 0,
                     actions_upserted: 0,
                     excluded_records: 0,
+                    unresolvable_scope_records: 0,
                     telemetry: ExternalSyncTelemetry::default(),
                     windows: Vec::new(),
                 });
@@ -135,6 +140,7 @@ pub fn ingest_cursor_sqlite_and_extract(
         messages_deleted: pre_deleted,
         actions_upserted: 0,
         excluded_records: 0,
+        unresolvable_scope_records: 0,
         telemetry: ExternalSyncTelemetry::default(),
         windows: Vec::new(),
     };
@@ -263,6 +269,9 @@ fn accumulate_report(report: &mut CursorExperienceIngestReport, mut stats: Batch
     report.excluded_records = report
         .excluded_records
         .saturating_add(stats.excluded_records);
+    report.unresolvable_scope_records = report
+        .unresolvable_scope_records
+        .saturating_add(stats.unresolvable_scope_records);
     report.windows.append(&mut stats.windows);
 }
 

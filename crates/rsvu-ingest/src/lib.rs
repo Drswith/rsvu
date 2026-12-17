@@ -37,13 +37,13 @@ pub use claude_parser::{
 
 pub use codex_batch::IngestCommitHook;
 pub use codex_jsonl::{
-    CODEX_PARSER_VERSION, FileIngestOutcome, IngestFaultHook, IngestOptions,
+    CODEX_PARSER_VERSION, FileIngestOutcome, IngestFaultHook, IngestOptions, StageSkipReason,
     ingest_codex_jsonl_file, ingest_codex_jsonl_file_with_hook,
     ingest_codex_jsonl_file_with_options,
 };
 pub use cursor_adapter::{
     CursorIngestOptions, load_composer_bubbles_short_tx, load_cursor_composer_meta_short_tx,
-    stage_cursor_bubble,
+    stage_cursor_bubble, stage_cursor_bubble_classified,
 };
 pub use cursor_jsonl::{
     CURSOR_JSONL_PARSER_VERSION, ingest_cursor_jsonl_file_with_hook,
@@ -74,8 +74,9 @@ pub use legacy_deja::{
 };
 pub use opencode_adapter::{
     OpencodeIngestOptions, is_opencode_workdir_excluded, stage_opencode_part,
-    stream_opencode_messages_short_tx, stream_opencode_projects_short_tx,
-    stream_opencode_session_parts_short_tx, stream_opencode_sessions_short_tx,
+    stage_opencode_part_classified, stream_opencode_messages_short_tx,
+    stream_opencode_projects_short_tx, stream_opencode_session_parts_short_tx,
+    stream_opencode_sessions_short_tx,
 };
 pub use opencode_jsonl::{
     OPENCODE_JSONL_PARSER_VERSION, ingest_opencode_jsonl_file_with_hook,

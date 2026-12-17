@@ -16,7 +16,7 @@ use crate::cursor_parser::{
     CURSOR_HOST, CursorComposerMeta, ParsedCursorBubble, cursor_evidence_offset,
     normalize_rel_path, parse_cursor_composer_json, parse_cursor_composer_pk,
 };
-use crate::{ExclusionDecision, ExclusionPolicy, Redactor};
+use crate::{ExclusionDecision, ExclusionPolicy, Redactor, StageSkipReason};
 
 /// Configuration options controlling Cursor external SQLite sync, path remapping, and batch bounds.
 #[derive(Debug, Clone)]
@@ -125,11 +125,34 @@ pub fn stage_cursor_bubble(
     redactor: &Redactor,
     fallback_turn_seq: u32,
 ) -> Result<Option<(StagedMessage, Vec<StagedAction>)>, RsvuError> {
+    Ok(stage_cursor_bubble_classified(
+        pk,
+        bubble,
+        composer_meta,
+        opts,
+        exclusion,
+        redactor,
+        fallback_turn_seq,
+    )?
+    .ok())
+}
+
+/// Evaluates exclusion rules and scope resolution with explicit [`StageSkipReason`] classification.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_cursor_bubble_classified(
+    pk: &str,
+    bubble: &ParsedCursorBubble,
+    composer_meta: Option<&CursorComposerMeta>,
+    opts: &CursorIngestOptions,
+    exclusion: &ExclusionPolicy,
+    redactor: &Redactor,
+    fallback_turn_seq: u32,
+) -> Result<Result<(StagedMessage, Vec<StagedAction>), StageSkipReason>, RsvuError> {
     if exclusion
         .evaluate_source_identity(CURSOR_HOST, Some(bubble.session_id.as_str()))
         .is_some()
     {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::ExcludedByPolicy));
     }
     let raw_workdir = bubble
         .workdir_hint
@@ -137,27 +160,27 @@ pub fn stage_cursor_bubble(
         .or_else(|| composer_meta.and_then(|m| m.workspace_path.as_deref()))
         .or(opts.default_workdir.as_deref());
     let Some(wd) = raw_workdir else {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::UnresolvableScope));
     };
 
     let effective_workdir = remap_cwd_path(&wd.to_string_lossy(), opts.path_prefix_remap.as_ref());
     if !effective_workdir.is_absolute() {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::UnresolvableScope));
     }
     if matches!(
         exclusion.evaluate(Path::new(""), Some(&effective_workdir)),
         ExclusionDecision::Excluded { .. }
     ) {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::ExcludedByPolicy));
     }
     let Ok(scope) = resolve_scope(&effective_workdir) else {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::UnresolvableScope));
     };
     if exclusion
         .contains_excluded_path_reference_with_base(&bubble.raw_text, Some(&effective_workdir))
         .is_some()
     {
-        return Ok(None);
+        return Ok(Err(StageSkipReason::ExcludedByPolicy));
     }
 
     let turn_seq_num = bubble
@@ -240,7 +263,7 @@ pub fn stage_cursor_bubble(
         });
     }
 
-    Ok(Some((msg, staged_actions)))
+    Ok(Ok((msg, staged_actions)))
 }
 
 fn derive_worktree_root(effective_workdir: &Path, subpath: Option<&str>) -> PathBuf {

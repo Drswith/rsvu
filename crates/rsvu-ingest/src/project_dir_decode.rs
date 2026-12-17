@@ -43,42 +43,39 @@ pub fn decode_encoded_project_dir_existing(
         &mut exhausted,
         false,
     );
-    if exhausted {
+    if exhausted || matches.len() >= 2 {
         return None;
-    }
-    if matches.len() == 1 {
-        return matches.pop();
     }
 
     if let Some((from, to)) = remap
-        && matches.is_empty()
         && let Some(rel_idx) = prefix_token_match_end(&tokens, from)
     {
-        let mut remap_matches = Vec::new();
         let mut remap_visits = 0_usize;
         let mut remap_exhausted = false;
         let mut remapped_cur = to.clone();
         if rel_idx == tokens.len() {
-            if is_real_dir(&remapped_cur) {
-                return Some(remapped_cur);
+            if is_real_dir(&remapped_cur) && !matches.contains(&remapped_cur) {
+                matches.push(remapped_cur);
             }
-            return None;
+        } else {
+            dfs_existing_segments(
+                &tokens,
+                rel_idx,
+                &mut remapped_cur,
+                None,
+                &mut remap_visits,
+                &mut matches,
+                &mut remap_exhausted,
+                true,
+            );
         }
-        dfs_existing_segments(
-            &tokens,
-            rel_idx,
-            &mut remapped_cur,
-            None,
-            &mut remap_visits,
-            &mut remap_matches,
-            &mut remap_exhausted,
-            true,
-        );
-        if !remap_exhausted && remap_matches.len() == 1 {
-            return remap_matches.pop();
-        }
+        exhausted |= remap_exhausted;
     }
-    None
+    if !exhausted && matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,6 +230,25 @@ mod tests {
         }
         let ex_encoded = format!("{}-ex-{}", encode(&base), vec!["k"; 14].join("-"));
         assert_eq!(decode_encoded_project_dir_existing(&ex_encoded, None), None);
+
+        // Missing remap source ancestor must still evaluate remapped candidates before claiming uniqueness.
+        let old_home = base.join("missing/old-home");
+        let new_home = base.join("new-home");
+        let remapped_repo = new_home.join("repo");
+        let colliding_repo = base.join("missing-old/home-repo");
+        fs::create_dir_all(&remapped_repo)?;
+        fs::create_dir_all(&colliding_repo)?;
+        let remap = (old_home.clone(), new_home);
+        let enc_old_repo = encode(&old_home.join("repo"));
+        assert_eq!(
+            decode_encoded_project_dir_existing(&enc_old_repo, Some(&remap)),
+            None
+        );
+        fs::remove_dir_all(&colliding_repo)?;
+        assert_eq!(
+            decode_encoded_project_dir_existing(&enc_old_repo, Some(&remap)),
+            Some(remapped_repo)
+        );
         Ok(())
     }
 }

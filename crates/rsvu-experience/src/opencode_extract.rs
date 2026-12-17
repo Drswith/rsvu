@@ -50,6 +50,9 @@ pub struct OpencodeExperienceIngestReport {
     pub actions_upserted: usize,
     /// Part or source count skipped by fail-closed exclusion or unresolvable workdir checks.
     pub excluded_records: usize,
+    /// Subset of `excluded_records` skipped due to missing or unresolvable workspace scope.
+    #[serde(default)]
+    pub unresolvable_scope_records: usize,
     /// Low-level WAL sync diagnostics and heap highwater telemetry.
     pub telemetry: ExternalSyncTelemetry,
     /// Bounded sample of per-session experience extraction and `TopicKey` merge window reports.
@@ -103,6 +106,7 @@ fn empty_report(
         messages_deleted: 0,
         actions_upserted: 0,
         excluded_records,
+        unresolvable_scope_records: 0,
         telemetry: ExternalSyncTelemetry::default(),
         windows: Vec::new(),
     }
@@ -471,24 +475,20 @@ fn load_delete_batch(
     rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)
 }
 
-fn accumulate_report(report: &mut OpencodeExperienceIngestReport, stats: OpencodeBatchStats) {
-    report.messages_upserted = report
-        .messages_upserted
-        .saturating_add(stats.messages_upserted);
-    report.messages_updated = report
-        .messages_updated
-        .saturating_add(stats.messages_updated);
-    report.messages_deleted = report
-        .messages_deleted
-        .saturating_add(stats.messages_deleted);
-    report.actions_upserted = report
-        .actions_upserted
-        .saturating_add(stats.actions_upserted);
-    report.excluded_records = report
-        .excluded_records
-        .saturating_add(stats.excluded_records);
-    let rem = MAX_REPORT_WINDOWS.saturating_sub(report.windows.len());
-    if rem > 0 {
-        report.windows.extend(stats.windows.into_iter().take(rem));
+fn accumulate_report(r: &mut OpencodeExperienceIngestReport, stats: OpencodeBatchStats) {
+    for (dst, src) in [
+        (&mut r.messages_upserted, stats.messages_upserted),
+        (&mut r.messages_updated, stats.messages_updated),
+        (&mut r.messages_deleted, stats.messages_deleted),
+        (&mut r.actions_upserted, stats.actions_upserted),
+        (&mut r.excluded_records, stats.excluded_records),
+        (
+            &mut r.unresolvable_scope_records,
+            stats.unresolvable_scope_records,
+        ),
+    ] {
+        *dst = dst.saturating_add(src);
     }
+    let rem = MAX_REPORT_WINDOWS.saturating_sub(r.windows.len());
+    r.windows.extend(stats.windows.into_iter().take(rem));
 }

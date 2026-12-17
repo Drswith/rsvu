@@ -1,11 +1,11 @@
 //! Unified four-host auto-discovery and incremental synchronization (`rsvu sync`, `DRS-214`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rsvu_core::{RsvuError, SourceId, TurnSeq, sha256_parts};
+use rsvu_core::{RsvuError, SessionId, SourceId, TurnSeq, sha256_parts};
 use rsvu_experience::{
     IngestExtractMode, WindowBudget, ingest_cursor_sqlite_and_extract,
     ingest_opencode_sqlite_and_extract,
@@ -25,7 +25,7 @@ use crate::query_cmds::{
 };
 use crate::sync_report::{
     HostSyncSummary, SyncHostsReport, SyncReport, accumulate_dir_sync, execute_dry_run,
-    parse_host_filter_flags,
+    load_covered_cursor_sqlite_sessions, parse_host_filter_flags,
 };
 
 const DEFAULT_SEGMENT_TURNS: usize = 32;
@@ -50,8 +50,9 @@ pub(crate) fn run_sync(db_path: &Path, flags: &[OsString]) -> Result<(), RsvuErr
     let discovered = discover_host_sources(&opts.roots, Some(&opts.hosts));
 
     if opts.dry_run {
-        let exclusion = load_dry_run_exclusion(db_path, opts.require_migrated_policy)?;
-        let report = execute_dry_run(started, &opts, &discovered, &exclusion)?;
+        let (exclusion, covered_cursor) =
+            load_dry_run_context(db_path, opts.require_migrated_policy)?;
+        let report = execute_dry_run(started, &opts, &discovered, &exclusion, &covered_cursor)?;
         return write_json_stdout(&report);
     }
 
@@ -89,20 +90,16 @@ fn execute_sync(
     let mut hosts = SyncHostsReport::default();
 
     for dir in &discovered.codex_dirs {
-        let cfg = make_dir_cfg(dir, JsonlDirHost::Codex, opts);
+        let cfg = make_dir_cfg(dir, JsonlDirHost::Codex, opts, None);
         let rep = ingest_jsonl_directory(pool, exclusion, redactor, &cfg)?;
         accumulate_dir_sync(&mut hosts.codex, &rep);
     }
     for dir in &discovered.claude_dirs {
-        let cfg = make_dir_cfg(dir, JsonlDirHost::ClaudeCode, opts);
+        let cfg = make_dir_cfg(dir, JsonlDirHost::ClaudeCode, opts, None);
         let rep = ingest_jsonl_directory(pool, exclusion, redactor, &cfg)?;
         accumulate_dir_sync(&mut hosts.claude_code, &rep);
     }
-    for dir in &discovered.cursor_transcript_dirs {
-        let cfg = make_dir_cfg(dir, JsonlDirHost::CursorTranscript, opts);
-        let rep = ingest_jsonl_directory(pool, exclusion, redactor, &cfg)?;
-        accumulate_dir_sync(&mut hosts.cursor, &rep);
-    }
+    // Sync Cursor SQLite before CLI JSONL transcripts so covered sessions are deduplicated.
     for cursor_db in &discovered.cursor_dbs {
         sync_cursor_db(
             pool,
@@ -113,6 +110,19 @@ fn execute_sync(
             opts,
             &mut hosts.cursor,
         )?;
+    }
+    if !discovered.cursor_transcript_dirs.is_empty() {
+        let covered_cursor = pool.with_reader(load_covered_cursor_sqlite_sessions)?;
+        for dir in &discovered.cursor_transcript_dirs {
+            let cfg = make_dir_cfg(
+                dir,
+                JsonlDirHost::CursorTranscript,
+                opts,
+                Some(&covered_cursor),
+            );
+            let rep = ingest_jsonl_directory(pool, exclusion, redactor, &cfg)?;
+            accumulate_dir_sync(&mut hosts.cursor, &rep);
+        }
     }
     for oc_db in &discovered.opencode_dbs {
         sync_opencode_db(
@@ -207,11 +217,17 @@ fn sync_cursor_db(
         summary.deferred += 1;
         return Ok(());
     }
-    if rep.external_journal_mode == "excluded" {
-        summary.excluded += 1;
+    if matches!(
+        rep.external_journal_mode.as_str(),
+        "excluded" | "skipped_excluded"
+    ) {
+        summary.excluded += rep.excluded_records.max(1);
     } else {
         summary.sources_ingested += 1;
-        summary.skipped_unresolvable_scope += rep.excluded_records;
+        summary.skipped_unresolvable_scope += rep.unresolvable_scope_records;
+        summary.excluded += rep
+            .excluded_records
+            .saturating_sub(rep.unresolvable_scope_records);
     }
     summary.messages_upserted += rep.messages_upserted;
     summary.messages_updated += rep.messages_updated;
@@ -258,11 +274,17 @@ fn sync_opencode_db(
         summary.deferred += 1;
         return Ok(());
     }
-    if rep.external_journal_mode == "excluded" {
-        summary.excluded += 1;
+    if matches!(
+        rep.external_journal_mode.as_str(),
+        "excluded" | "skipped_excluded"
+    ) {
+        summary.excluded += rep.excluded_records.max(1);
     } else {
         summary.sources_ingested += 1;
-        summary.skipped_unresolvable_scope += rep.excluded_records;
+        summary.skipped_unresolvable_scope += rep.unresolvable_scope_records;
+        summary.excluded += rep
+            .excluded_records
+            .saturating_sub(rep.unresolvable_scope_records);
     }
     summary.messages_upserted += rep.messages_upserted;
     summary.messages_updated += rep.messages_updated;
@@ -279,12 +301,14 @@ fn make_dir_cfg<'a>(
     dir: &'a Path,
     host: JsonlDirHost,
     opts: &'a SyncCliOptions,
+    skip_sessions: Option<&'a HashSet<SessionId>>,
 ) -> DirectoryIngestConfig<'a> {
     DirectoryIngestConfig {
         dir,
         host,
         path_prefix_remap: opts.remap.as_ref(),
         fallback_cwd: None,
+        skip_sessions,
         max_files: opts.max_files,
         max_batch_bytes: opts.max_batch_bytes,
         segment_turns: opts.segment_turns,
@@ -293,13 +317,15 @@ fn make_dir_cfg<'a>(
     }
 }
 
-fn load_dry_run_exclusion(
+fn load_dry_run_context(
     db_path: &Path,
     require_migrated_policy: bool,
-) -> Result<ExclusionPolicy, RsvuError> {
+) -> Result<(ExclusionPolicy, HashSet<SessionId>), RsvuError> {
     if db_path.is_file() {
         let conn = open_readonly_query_connection(db_path, 4096, 500)?;
-        return load_effective_exclusion_policy_on_conn(&conn, require_migrated_policy);
+        let policy = load_effective_exclusion_policy_on_conn(&conn, require_migrated_policy)?;
+        let covered = load_covered_cursor_sqlite_sessions(&conn)?;
+        return Ok((policy, covered));
     }
     if require_migrated_policy {
         return Err(RsvuError::Storage {
@@ -307,7 +333,7 @@ fn load_dry_run_exclusion(
             detail: "privacy policy migration must complete (`rsvu migrate-legacy-policy`) before importing production sources".to_owned(),
         });
     }
-    Ok(ExclusionPolicy::with_standard_defaults())
+    Ok((ExclusionPolicy::with_standard_defaults(), HashSet::new()))
 }
 
 fn hash_source_id(prefix: &str, canonical_path: &Path) -> Result<SourceId, RsvuError> {

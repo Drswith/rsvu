@@ -1,12 +1,13 @@
 //! Report structs and dry-run preview builder for `rsvu sync` (`DRS-214`).
 
+use rusqlite::{Connection, params};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::Instant;
 
-use rsvu_core::RsvuError;
+use rsvu_core::{RsvuError, SessionId};
 use rsvu_ingest::{
     CURSOR_HOST, DiscoveredSources, ExclusionDecision, ExclusionPolicy, HostKind, OPENCODE_HOST,
     OpencodeSchemaVersion,
@@ -17,6 +18,10 @@ use crate::ingest_dir_scope::JsonlDirHost;
 use crate::query_cmds::is_boolean_flag;
 use crate::sync_cmd::SyncCliOptions;
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct HostSyncSummary {
     pub(crate) sources_discovered: usize,
@@ -24,6 +29,8 @@ pub(crate) struct HostSyncSummary {
     pub(crate) files_discovered: usize,
     pub(crate) files_ingested: usize,
     pub(crate) skipped_unresolvable_scope: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) files_skipped_duplicate: usize,
     pub(crate) excluded: usize,
     pub(crate) deferred: usize,
     pub(crate) messages_upserted: usize,
@@ -70,6 +77,7 @@ pub(crate) fn execute_dry_run(
     opts: &SyncCliOptions,
     discovered: &DiscoveredSources,
     exclusion: &ExclusionPolicy,
+    covered_cursor_sessions: &HashSet<SessionId>,
 ) -> Result<SyncReport, RsvuError> {
     let mut hosts = SyncHostsReport::default();
 
@@ -79,6 +87,7 @@ pub(crate) fn execute_dry_run(
             JsonlDirHost::Codex,
             exclusion,
             opts.remap.as_ref(),
+            None,
             None,
             opts.max_files,
         )?;
@@ -91,6 +100,7 @@ pub(crate) fn execute_dry_run(
             exclusion,
             opts.remap.as_ref(),
             None,
+            None,
             opts.max_files,
         )?;
         accumulate_dir_preview(&mut hosts.claude_code, &rep);
@@ -102,6 +112,7 @@ pub(crate) fn execute_dry_run(
             exclusion,
             opts.remap.as_ref(),
             None,
+            Some(covered_cursor_sessions),
             opts.max_files,
         )?;
         accumulate_dir_preview(&mut hosts.cursor, &rep);
@@ -174,6 +185,7 @@ pub(crate) fn accumulate_dir_preview(summary: &mut HostSyncSummary, rep: &Ingest
     summary.files_discovered += rep.files_discovered;
     summary.files_ingested += rep.files_ingested;
     summary.skipped_unresolvable_scope += rep.files_skipped_unresolvable_scope;
+    summary.files_skipped_duplicate += rep.files_skipped_duplicate;
     summary.excluded += rep.files_excluded;
 }
 
@@ -183,12 +195,44 @@ pub(crate) fn accumulate_dir_sync(summary: &mut HostSyncSummary, rep: &IngestDir
     summary.files_discovered += rep.files_discovered;
     summary.files_ingested += rep.files_ingested;
     summary.skipped_unresolvable_scope += rep.files_skipped_unresolvable_scope;
+    summary.files_skipped_duplicate += rep.files_skipped_duplicate;
     summary.excluded += rep.files_excluded;
     summary.messages_upserted += rep.messages_upserted;
     summary.messages_deleted += rep.messages_deleted;
     summary.actions_upserted += rep.actions_upserted;
     summary.windows_extracted += rep.windows_extracted;
     summary.topics_reconciled += rep.topics_reconciled;
+}
+
+pub(crate) fn load_covered_cursor_sqlite_sessions(
+    conn: &Connection,
+) -> Result<HashSet<SessionId>, RsvuError> {
+    let mut st = conn
+        .prepare(
+            "SELECT DISTINCT session_id FROM sessions
+             WHERE host = ?1 AND source_id NOT LIKE 'cursor-dir-%'",
+        )
+        .map_err(|e| RsvuError::Storage {
+            category: "sync_cursor_dedup_query",
+            detail: e.to_string(),
+        })?;
+    let rows = st
+        .query_map(params![CURSOR_HOST], |row| row.get::<_, String>(0))
+        .map_err(|e| RsvuError::Storage {
+            category: "sync_cursor_dedup_rows",
+            detail: e.to_string(),
+        })?;
+    let mut out = HashSet::new();
+    for raw in rows {
+        let sid_str = raw.map_err(|e| RsvuError::Storage {
+            category: "sync_cursor_dedup_row",
+            detail: e.to_string(),
+        })?;
+        if let Ok(sid) = SessionId::parse(&sid_str) {
+            out.insert(sid);
+        }
+    }
+    Ok(out)
 }
 
 fn is_sqlite_source_excluded(exclusion: &ExclusionPolicy, host: &str, db_path: &Path) -> bool {

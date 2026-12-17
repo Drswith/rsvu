@@ -2,7 +2,7 @@
 //! (`DRS-209`, `DRS-214`).
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,13 +20,17 @@ use rsvu_ingest::{
 };
 use rsvu_storage::StoragePool;
 
-use crate::ingest_dir_scope::{JsonlDirHost, resolve_file_scope_for_host};
+use crate::ingest_dir_scope::{JsonlDirHost, probe_and_resolve_file_scope};
 use crate::query_cmds::{
     has_flag, open_pool_with_budget, parse_memory_profile_flag, parse_path_flag, parse_str_flag,
     parse_usize_flag, write_json_stdout,
 };
 
 const DEFAULT_SEGMENT_TURNS: usize = 32;
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct IngestDirReport {
@@ -35,6 +39,8 @@ pub(crate) struct IngestDirReport {
     pub(crate) files_ingested: usize,
     pub(crate) files_excluded: usize,
     pub(crate) files_skipped_unresolvable_scope: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) files_skipped_duplicate: usize,
     pub(crate) messages_upserted: usize,
     pub(crate) messages_deleted: usize,
     pub(crate) actions_upserted: usize,
@@ -48,6 +54,7 @@ pub(crate) struct DirectoryIngestConfig<'a> {
     pub(crate) host: JsonlDirHost,
     pub(crate) path_prefix_remap: Option<&'a (PathBuf, PathBuf)>,
     pub(crate) fallback_cwd: Option<&'a (PathBuf, ResolvedScope)>,
+    pub(crate) skip_sessions: Option<&'a HashSet<SessionId>>,
     pub(crate) max_files: Option<usize>,
     pub(crate) max_batch_bytes: Option<usize>,
     pub(crate) segment_turns: u32,
@@ -103,6 +110,7 @@ fn run_ingest_dir_cli(
         host,
         path_prefix_remap: path_prefix_remap.as_ref(),
         fallback_cwd: fallback_cwd.as_ref(),
+        skip_sessions: None,
         max_files,
         max_batch_bytes,
         segment_turns,
@@ -143,7 +151,7 @@ pub(crate) fn ingest_jsonl_directory(
     let mut scope_cache: HashMap<PathBuf, Option<ResolvedScope>> = HashMap::new();
     let mut encoded_dir_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
     for path in files {
-        let Some((scope, workdir)) = resolve_file_scope_for_host(
+        let (scope_opt, header_sid) = probe_and_resolve_file_scope(
             &path,
             &canon_dir,
             cfg.host,
@@ -151,7 +159,22 @@ pub(crate) fn ingest_jsonl_directory(
             cfg.fallback_cwd,
             &mut scope_cache,
             &mut encoded_dir_cache,
-        ) else {
+        );
+        let default_session_id = if cfg.host == JsonlDirHost::CursorTranscript {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| SessionId::parse(s).ok())
+        } else {
+            None
+        };
+        let effective_sid = header_sid.as_ref().or(default_session_id.as_ref());
+        if let (Some(skip), Some(sid)) = (cfg.skip_sessions, effective_sid)
+            && skip.contains(sid)
+        {
+            report.files_skipped_duplicate += 1;
+            continue;
+        }
+        let Some((scope, workdir)) = scope_opt else {
             report.files_skipped_unresolvable_scope += 1;
             continue;
         };
@@ -164,14 +187,6 @@ pub(crate) fn ingest_jsonl_directory(
         ]);
         let short_hex: String = rel_hash.chars().take(16).collect();
         let source_id = SourceId::parse(&format!("{}-{short_hex}", cfg.host.source_prefix()))?;
-
-        let default_session_id = if cfg.host == JsonlDirHost::CursorTranscript {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| SessionId::parse(s).ok())
-        } else {
-            None
-        };
 
         let mut opts = IngestOptions {
             default_workdir: Some(workdir),
@@ -245,6 +260,7 @@ pub(crate) fn preview_jsonl_directory_scope(
     exclusion: &ExclusionPolicy,
     remap: Option<&(PathBuf, PathBuf)>,
     fallback_cwd: Option<&(PathBuf, ResolvedScope)>,
+    skip_sessions: Option<&HashSet<SessionId>>,
     max_files: Option<usize>,
 ) -> Result<IngestDirReport, RsvuError> {
     let started = Instant::now();
@@ -263,7 +279,7 @@ pub(crate) fn preview_jsonl_directory_scope(
     };
 
     for path in files {
-        let Some((_scope, workdir)) = resolve_file_scope_for_host(
+        let (scope_opt, header_sid) = probe_and_resolve_file_scope(
             &path,
             &canon_dir,
             host,
@@ -271,7 +287,21 @@ pub(crate) fn preview_jsonl_directory_scope(
             fallback_cwd,
             &mut scope_cache,
             &mut encoded_dir_cache,
-        ) else {
+        );
+        let stem_sid = if host == JsonlDirHost::CursorTranscript {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| SessionId::parse(s).ok())
+        } else {
+            None
+        };
+        if let (Some(skip), Some(sid)) = (skip_sessions, header_sid.as_ref().or(stem_sid.as_ref()))
+            && skip.contains(sid)
+        {
+            report.files_skipped_duplicate += 1;
+            continue;
+        }
+        let Some((_scope, workdir)) = scope_opt else {
             report.files_skipped_unresolvable_scope += 1;
             continue;
         };
