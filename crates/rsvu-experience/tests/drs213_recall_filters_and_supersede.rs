@@ -7,8 +7,8 @@ use rusqlite::params;
 
 use rsvu_core::{SessionId, resolve_scope};
 use rsvu_experience::{
-    NoteScopeKind, NoteWriteRequest, RecallQueryRequest, parse_note_topic_key, recall_with_conn,
-    write_confirmed_note,
+    NoteScopeKind, NoteWriteRequest, RecallQueryRequest, SessionShowRequest, parse_note_topic_key,
+    read_session_turns_with_conn, recall_with_conn, write_confirmed_note,
 };
 use rsvu_ingest::{ExclusionPolicy, Redactor, fts5_code_zh_callback};
 use rsvu_storage::{
@@ -221,5 +221,75 @@ fn harness_and_since_filters_apply_before_candidate_limit() -> Result<(), Box<dy
     )?;
     assert_eq!(by_since.hits.len(), 2);
     assert!(by_since.hits.iter().all(|h| h.created_at >= 1_767_190_000));
+    Ok(())
+}
+
+#[test]
+fn show_prefix_filters_scope_and_harness_before_limit() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    std::fs::create_dir_all(&repo_a)?;
+    std::fs::create_dir_all(&repo_b)?;
+    let scope_a = resolve_scope(&repo_a)?;
+    let scope_b = resolve_scope(&repo_b)?;
+    let db_path = tmp.path().join("show-pre.db");
+    let (pool, ro) = open_test_pool(&db_path)?;
+
+    pool.with_writer(|conn| {
+        let tx = conn.transaction().map_err(seed_err)?;
+        // Older target codex session in repo_a
+        tx.execute(
+            "INSERT INTO sessions (host, source_id, session_id, repo_id, worktree_id, subpath, started_at, updated_at, pending_recompute)
+             VALUES ('codex', 'src-a', 'shared-pre-target', ?1, ?2, NULL, 1000, 1000, 0)",
+            params![scope_a.repo_id.as_str(), scope_a.worktree_id.as_str()],
+        )
+        .map_err(seed_err)?;
+        tx.execute(
+            "INSERT INTO messages (host, source_id, session_id, message_id, repo_id, worktree_id, turn_seq, role, created_at, byte_offset, byte_len, content_hash, redacted_content, summary)
+             VALUES ('codex', 'src-a', 'shared-pre-target', 'm1', ?1, ?2, 0, 'user', 1000, 0, 16, 'h1', 'target turn body', 'target turn body')",
+            params![scope_a.repo_id.as_str(), scope_a.worktree_id.as_str()],
+        )
+        .map_err(seed_err)?;
+
+        // 40 newer same-prefix sessions in repo_b
+        for i in 0..40_i64 {
+            let sid = format!("shared-pre-other-{i}");
+            tx.execute(
+                "INSERT INTO sessions (host, source_id, session_id, repo_id, worktree_id, subpath, started_at, updated_at, pending_recompute)
+                 VALUES ('codex', 'src-b', ?1, ?2, ?3, NULL, ?4, ?4, 0)",
+                params![sid, scope_b.repo_id.as_str(), scope_b.worktree_id.as_str(), 2000 + i],
+            )
+            .map_err(seed_err)?;
+        }
+        // 40 newer same-prefix cursor sessions in repo_a
+        for i in 0..40_i64 {
+            let sid = format!("shared-pre-cursor-{i}");
+            tx.execute(
+                "INSERT INTO sessions (host, source_id, session_id, repo_id, worktree_id, subpath, started_at, updated_at, pending_recompute)
+                 VALUES ('cursor', 'src-ac', ?1, ?2, ?3, NULL, ?4, ?4, 0)",
+                params![sid, scope_a.repo_id.as_str(), scope_a.worktree_id.as_str(), 3000 + i],
+            )
+            .map_err(seed_err)?;
+        }
+        tx.commit().map_err(seed_err)?;
+        Ok(())
+    })?;
+
+    let shown = read_session_turns_with_conn(
+        &ro,
+        &SessionShowRequest {
+            cwd: repo_a,
+            session_query: "shared-pre-".to_owned(),
+            harness_filter: Some("codex".to_owned()),
+            from_turn: None,
+            from_offset: None,
+            limit: 10,
+            max_chars: 4000,
+            allow_cross_project: false,
+        },
+    )?;
+    assert_eq!(shown.session_id.as_str(), "shared-pre-target");
+    assert_eq!(shown.messages[0].redacted_content, "target turn body");
     Ok(())
 }

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use rsvu_core::{
@@ -134,68 +134,32 @@ pub fn read_session_turns_with_conn(
         .filter(|s| !s.is_empty());
 
     let like_pat = format!("{}%", escape_sql_like(q));
-    let mut st = conn
-        .prepare(
-            "SELECT host, source_id, session_id, repo_id, worktree_id, subpath, started_at, updated_at
-             FROM sessions
-             WHERE session_id = ?1 OR session_id LIKE ?2 ESCAPE '\\'
-             ORDER BY updated_at DESC
-             LIMIT 32",
-        )
-        .map_err(map_show_err)?;
-    let rows = st
-        .query_map(params![q, like_pat], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)?,
-            ))
-        })
-        .map_err(map_show_err)?;
-
-    let mut in_scope: Vec<SessionRow> = Vec::new();
-    let mut out_of_scope = false;
-    for item in rows {
-        let (h, sid_raw, sess_raw, r_str, w_str, subpath, started_at, updated_at) =
-            item.map_err(map_show_err)?;
-        if forgotten.contains(&(h.clone(), sess_raw.clone()))
-            || harness_norm
-                .as_deref()
-                .is_some_and(|hn| normalize_harness_alias(&h) != hn)
-        {
-            continue;
-        }
-        let (Ok(source_id), Ok(session_id), Ok(repo_id), Ok(worktree_id)) = (
-            SourceId::parse(&sid_raw),
-            SessionId::parse(&sess_raw),
-            RepoId::parse(&r_str),
-            WorktreeId::parse(&w_str),
-        ) else {
-            continue;
-        };
-        let is_caller = repo_id == scope.repo_id && worktree_id == scope.worktree_id;
-        if req.allow_cross_project || is_caller {
-            in_scope.push(SessionRow {
-                host: h,
-                source_id,
-                session_id,
-                repo_id,
-                worktree_id,
-                subpath,
-                started_at,
-                updated_at,
-            });
-        } else {
-            out_of_scope = true;
-        }
-    }
+    let in_scope: Vec<SessionRow> = if req.allow_cross_project {
+        query_matching_sessions(
+            conn,
+            q,
+            &like_pat,
+            None,
+            harness_norm.as_deref(),
+            &forgotten,
+        )?
+    } else {
+        query_matching_sessions(
+            conn,
+            q,
+            &like_pat,
+            Some(&scope),
+            harness_norm.as_deref(),
+            &forgotten,
+        )?
+    };
 
     if in_scope.is_empty() {
+        let out_of_scope = if req.allow_cross_project {
+            false
+        } else {
+            has_cross_project_session_match(conn, q, &like_pat, harness_norm.as_deref())?
+        };
         return Err(if out_of_scope {
             RsvuError::UnauthorizedCrossProject {
                 detail: "session belongs to a different repository or isolated worktree".to_owned(),
@@ -360,6 +324,122 @@ pub fn read_session_turns_with_conn(
         linked_decisions,
         truncated,
     })
+}
+
+fn query_matching_sessions(
+    conn: &Connection,
+    exact_q: &str,
+    like_pat: &str,
+    scope: Option<&rsvu_core::ResolvedScope>,
+    harness_norm: Option<&str>,
+    forgotten: &std::collections::HashSet<(String, String)>,
+) -> Result<Vec<SessionRow>, RsvuError> {
+    let sql = if scope.is_some() {
+        "SELECT s.host, s.source_id, s.session_id, s.repo_id, s.worktree_id, s.subpath, s.started_at, s.updated_at
+         FROM sessions s
+         WHERE s.repo_id = ?4 AND s.worktree_id = ?5
+           AND (s.session_id = ?1 OR s.session_id LIKE ?2 ESCAPE '\\')
+           AND (?3 IS NULL OR LOWER(s.host) = ?3)
+           AND NOT EXISTS (
+               SELECT 1 FROM forgotten_sessions f
+               WHERE (f.host = s.host OR f.host = '*') AND f.session_id = s.session_id
+           )
+         ORDER BY CASE WHEN s.session_id = ?1 THEN 0 ELSE 1 END, s.updated_at DESC
+         LIMIT 32"
+    } else {
+        "SELECT s.host, s.source_id, s.session_id, s.repo_id, s.worktree_id, s.subpath, s.started_at, s.updated_at
+         FROM sessions s
+         WHERE (s.session_id = ?1 OR s.session_id LIKE ?2 ESCAPE '\\')
+           AND (?3 IS NULL OR LOWER(s.host) = ?3)
+           AND NOT EXISTS (
+               SELECT 1 FROM forgotten_sessions f
+               WHERE (f.host = s.host OR f.host = '*') AND f.session_id = s.session_id
+           )
+         ORDER BY CASE WHEN s.session_id = ?1 THEN 0 ELSE 1 END, s.updated_at DESC
+         LIMIT 32"
+    };
+    let mut st = conn.prepare(sql).map_err(map_show_err)?;
+    let mapper = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+        ))
+    };
+    let rows = if let Some(sc) = scope {
+        st.query_map(
+            params![
+                exact_q,
+                like_pat,
+                harness_norm,
+                sc.repo_id.as_str(),
+                sc.worktree_id.as_str()
+            ],
+            mapper,
+        )
+    } else {
+        st.query_map(params![exact_q, like_pat, harness_norm], mapper)
+    }
+    .map_err(map_show_err)?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        let (h, sid_raw, sess_raw, r_str, w_str, subpath, started_at, updated_at) =
+            item.map_err(map_show_err)?;
+        if forgotten.contains(&(h.clone(), sess_raw.clone()))
+            || harness_norm.is_some_and(|hn| normalize_harness_alias(&h) != hn)
+        {
+            continue;
+        }
+        let (Ok(source_id), Ok(session_id), Ok(repo_id), Ok(worktree_id)) = (
+            SourceId::parse(&sid_raw),
+            SessionId::parse(&sess_raw),
+            RepoId::parse(&r_str),
+            WorktreeId::parse(&w_str),
+        ) else {
+            continue;
+        };
+        out.push(SessionRow {
+            host: h,
+            source_id,
+            session_id,
+            repo_id,
+            worktree_id,
+            subpath,
+            started_at,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+fn has_cross_project_session_match(
+    conn: &Connection,
+    exact_q: &str,
+    like_pat: &str,
+    harness_norm: Option<&str>,
+) -> Result<bool, RsvuError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sessions s
+             WHERE (s.session_id = ?1 OR s.session_id LIKE ?2 ESCAPE '\\')
+               AND (?3 IS NULL OR LOWER(s.host) = ?3)
+               AND NOT EXISTS (
+                   SELECT 1 FROM forgotten_sessions f
+                   WHERE (f.host = s.host OR f.host = '*') AND f.session_id = s.session_id
+               )
+             LIMIT 1",
+            params![exact_q, like_pat, harness_norm],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_show_err)?;
+    Ok(found.is_some())
 }
 
 fn escape_sql_like(input: &str) -> String {

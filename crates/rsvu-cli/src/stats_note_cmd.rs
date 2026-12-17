@@ -14,13 +14,13 @@ use rsvu_ipc::{IpcErrorCode, IpcRequest, IpcResponse, NoteListIpcRequest, NoteWr
 
 use crate::cli_context::{
     IpcAttemptOutcome, allow_db_fallback, build_cli_request_context, current_unix_secs,
-    open_readonly_with_fts_tokenizer, parse_positional_args_with, resolve_cli_cwd,
+    open_readonly_with_fts_tokenizer, parse_positional_args, resolve_cli_cwd,
     resolve_fallback_db_path, should_prefer_direct_db, try_connect_cli_ipc, write_text_stdout,
 };
 use crate::ipc_cmds::map_ipc_error_to_rsvu;
 use crate::query_cmds::{
-    has_flag, open_pool_with_budget, parse_memory_profile_flag, parse_str_flag, parse_usize_flag,
-    write_json_stdout,
+    has_flag, is_boolean_flag, open_pool_with_budget, parse_memory_profile_flag, parse_str_flag,
+    parse_usize_flag, write_json_stdout,
 };
 
 pub(crate) fn run_stats(flags: &[OsString]) -> Result<(), RsvuError> {
@@ -73,14 +73,58 @@ pub(crate) fn run_stats(flags: &[OsString]) -> Result<(), RsvuError> {
 }
 
 pub(crate) fn run_note(flags: &[OsString]) -> Result<(), RsvuError> {
-    let positional = parse_positional_args_with(flags, &["--repo"])?;
-    let is_list = has_flag(flags, "--list")
+    let normalized = normalize_note_flags(flags);
+    let positional = parse_positional_args(&normalized)?;
+    let is_list = has_flag(&normalized, "--list")
         || (positional.first().map(String::as_str) == Some("list") && positional.len() == 1);
     if is_list {
-        run_note_list(flags)
+        run_note_list(&normalized)
     } else {
-        run_note_write(flags, &positional)
+        run_note_write(&normalized, &positional)
     }
+}
+
+fn normalize_note_flags(flags: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(flags.len() + 1);
+    let mut i = 0_usize;
+    let mut rest_positional = false;
+    while i < flags.len() {
+        let arg = &flags[i];
+        let Some(tok) = arg.to_str() else {
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        };
+        if rest_positional {
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            rest_positional = true;
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if tok == "--repo" {
+            out.push(OsString::from("--scope"));
+            out.push(OsString::from("repo"));
+            i += 1;
+        } else if is_boolean_flag(tok) {
+            out.push(arg.clone());
+            i += 1;
+        } else if tok.starts_with("--") {
+            out.push(arg.clone());
+            if let Some(val) = flags.get(i + 1) {
+                out.push(val.clone());
+            }
+            i += 2;
+        } else {
+            out.push(arg.clone());
+            i += 1;
+        }
+    }
+    out
 }
 
 fn run_note_list(flags: &[OsString]) -> Result<(), RsvuError> {
@@ -249,9 +293,6 @@ fn parse_note_scope_kind(flags: &[OsString]) -> Result<NoteScopeKind, RsvuError>
     if has_flag(flags, "--worktree") {
         return Ok(NoteScopeKind::Worktree);
     }
-    if has_flag(flags, "--repo") {
-        return Ok(NoteScopeKind::Repo);
-    }
     match parse_str_flag(flags, "--scope").as_deref() {
         None | Some("repo") => Ok(NoteScopeKind::Repo),
         Some("worktree") => Ok(NoteScopeKind::Worktree),
@@ -324,4 +365,40 @@ fn note_write_direct_db(
         },
         current_unix_secs(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query_cmds::parse_path_flag;
+
+    #[test]
+    fn normalize_note_flags_preserves_following_cwd_and_value_flags() -> Result<(), RsvuError> {
+        let raw: Vec<OsString> = [
+            "--repo",
+            "--cwd",
+            "/tmp/repo-b",
+            "--db",
+            "/tmp/rsvu.db",
+            "--title",
+            "--repo",
+            "note body",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let norm = normalize_note_flags(&raw);
+        assert_eq!(
+            parse_path_flag(&norm, "--cwd").as_deref(),
+            Some(Path::new("/tmp/repo-b"))
+        );
+        assert_eq!(
+            parse_path_flag(&norm, "--db").as_deref(),
+            Some(Path::new("/tmp/rsvu.db"))
+        );
+        assert_eq!(parse_str_flag(&norm, "--title").as_deref(), Some("--repo"));
+        assert_eq!(parse_note_scope_kind(&norm)?, NoteScopeKind::Repo);
+        assert_eq!(parse_positional_args(&norm)?, vec!["note body".to_owned()]);
+        Ok(())
+    }
 }

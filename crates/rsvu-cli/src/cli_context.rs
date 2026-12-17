@@ -170,13 +170,6 @@ pub(crate) fn parse_u64_flag(args: &[OsString], flag: &str) -> Option<u64> {
 }
 
 pub(crate) fn parse_positional_args(args: &[OsString]) -> Result<Vec<String>, RsvuError> {
-    parse_positional_args_with(args, &[])
-}
-
-pub(crate) fn parse_positional_args_with(
-    args: &[OsString],
-    extra_booleans: &[&str],
-) -> Result<Vec<String>, RsvuError> {
     let mut out = Vec::new();
     let mut i = 0_usize;
     let mut rest_are_positional = false;
@@ -197,7 +190,7 @@ pub(crate) fn parse_positional_args_with(
             i += 1;
             continue;
         }
-        if is_boolean_flag(tok) || extra_booleans.contains(&tok) {
+        if is_boolean_flag(tok) {
             i += 1;
         } else if tok.starts_with("--") {
             i += 2;
