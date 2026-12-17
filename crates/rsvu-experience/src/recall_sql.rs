@@ -7,16 +7,13 @@ use rsvu_core::{
     ByteOffset, MessageId, RepoId, ResolvedScope, RsvuError, SessionId, SourceId, TopicKey,
     WorktreeId,
 };
-use rsvu_ingest::tokenize_code_zh;
-use rsvu_sqlite_ffi::Fts5TokenizeMode;
 
 use crate::model::{
     CandidatePolarity, ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision,
 };
-use crate::search_fts::{is_search_stop_term, map_fts_sql_err};
+use crate::search_fts::map_fts_sql_err;
 
 const CROSS_PROJECT_DECISION_LIMIT: i64 = 512;
-const CROSS_PROJECT_FTS_WINDOW: i64 = 2_048;
 const EMPTY_QUERY_RECENT_LIMIT: i64 = 128;
 
 pub(crate) type ScopedDecisionList = Vec<(RecalledDecision, Option<RepoId>, Option<WorktreeId>)>;
@@ -175,6 +172,8 @@ pub(crate) fn query_recent_messages(
     conn: &Connection,
     scope: &ResolvedScope,
     allow_cross_project: bool,
+    harness_norm: Option<&str>,
+    since_unix: Option<i64>,
 ) -> Result<Vec<MsgRowTuple>, RsvuError> {
     if allow_cross_project {
         let mut st = conn
@@ -184,11 +183,26 @@ pub(crate) fn query_recent_messages(
                  FROM messages m
                  LEFT JOIN sessions s
                    ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
-                 ORDER BY m.id DESC LIMIT ?1",
+                 WHERE (?1 IS NULL OR LOWER(m.host) = ?1)
+                   AND (?2 IS NULL OR m.created_at >= ?2)
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM decision_evidence de2
+                       JOIN decisions d2 ON d2.decision_id = de2.decision_id
+                       WHERE de2.host = m.host
+                         AND de2.source_id = m.source_id
+                         AND de2.session_id = m.session_id
+                         AND de2.message_id = m.message_id
+                         AND d2.status != 'active'
+                   )
+                 ORDER BY m.id DESC LIMIT ?3",
             )
             .map_err(|e| map_fts_sql_err("recall_recent_xproj_prep", e))?;
         let rows = st
-            .query_map(params![EMPTY_QUERY_RECENT_LIMIT], decode_msg_tuple)
+            .query_map(
+                params![harness_norm, since_unix, EMPTY_QUERY_RECENT_LIMIT],
+                decode_msg_tuple,
+            )
             .map_err(|e| map_fts_sql_err("recall_recent_xproj_query", e))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| map_fts_sql_err("recall_recent_xproj_row", e))
@@ -201,7 +215,19 @@ pub(crate) fn query_recent_messages(
                  LEFT JOIN sessions s
                    ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
                  WHERE m.repo_id = ?1 AND m.worktree_id = ?2
-                 ORDER BY m.created_at DESC LIMIT ?3",
+                   AND (?3 IS NULL OR LOWER(m.host) = ?3)
+                   AND (?4 IS NULL OR m.created_at >= ?4)
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM decision_evidence de2
+                       JOIN decisions d2 ON d2.decision_id = de2.decision_id
+                       WHERE de2.host = m.host
+                         AND de2.source_id = m.source_id
+                         AND de2.session_id = m.session_id
+                         AND de2.message_id = m.message_id
+                         AND d2.status != 'active'
+                   )
+                 ORDER BY m.created_at DESC LIMIT ?5",
             )
             .map_err(|e| map_fts_sql_err("recall_recent_prep", e))?;
         let rows = st
@@ -209,6 +235,8 @@ pub(crate) fn query_recent_messages(
                 params![
                     scope.repo_id.as_str(),
                     scope.worktree_id.as_str(),
+                    harness_norm,
+                    since_unix,
                     EMPTY_QUERY_RECENT_LIMIT
                 ],
                 decode_msg_tuple,
@@ -217,64 +245,6 @@ pub(crate) fn query_recent_messages(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| map_fts_sql_err("recall_recent_row", e))
     }
-}
-
-pub(crate) fn query_cross_project_fts_bounded(
-    conn: &Connection,
-    raw_query: &str,
-) -> Result<Vec<MsgRowTuple>, RsvuError> {
-    let all_toks: Vec<String> =
-        tokenize_code_zh(raw_query, Fts5TokenizeMode::Query { is_prefix: false })
-            .into_iter()
-            .map(|t| t.term)
-            .filter(|t| !t.is_empty() && !is_search_stop_term(t))
-            .collect();
-    let long_terms: Vec<String> = all_toks
-        .iter()
-        .filter(|t| t.chars().count() >= 2)
-        .take(12)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
-    let terms = if long_terms.is_empty() {
-        all_toks
-            .into_iter()
-            .take(8)
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect()
-    } else {
-        long_terms
-    };
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-    let fts_expr = terms.join(" OR ");
-    let mut st = conn
-        .prepare(
-            "WITH fts_window AS MATERIALIZED (
-                 SELECT f.rowid AS id, bm25(fts_messages) AS bm
-                 FROM fts_messages f
-                 WHERE fts_messages MATCH ?1
-                 ORDER BY f.rowid DESC
-                 LIMIT ?2
-             )
-             SELECT m.host, m.source_id, m.session_id, m.message_id, m.byte_offset,
-                    m.created_at, m.redacted_content, m.role, s.subpath, m.repo_id, m.worktree_id
-             FROM fts_window fw
-             CROSS JOIN messages m ON m.id = fw.id
-             LEFT JOIN sessions s
-               ON s.host = m.host AND s.source_id = m.source_id AND s.session_id = m.session_id
-             ORDER BY fw.bm ASC
-             LIMIT 64",
-        )
-        .map_err(|e| map_fts_sql_err("recall_xproj_fts_prep", e))?;
-    let rows = st
-        .query_map(
-            params![fts_expr, CROSS_PROJECT_FTS_WINDOW],
-            decode_msg_tuple,
-        )
-        .map_err(|e| map_fts_sql_err("recall_xproj_fts_query", e))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| map_fts_sql_err("recall_xproj_fts_row", e))
 }
 
 pub(crate) fn load_forgotten_session_set(
@@ -290,7 +260,7 @@ pub(crate) fn load_forgotten_session_set(
         .map_err(|e| map_fts_sql_err("recall_forgotten_row", e))
 }
 
-fn decode_msg_tuple(r: &rusqlite::Row<'_>) -> rusqlite::Result<MsgRowTuple> {
+pub(crate) fn decode_msg_tuple(r: &rusqlite::Row<'_>) -> rusqlite::Result<MsgRowTuple> {
     Ok((
         r.get(0)?,
         r.get(1)?,

@@ -30,6 +30,7 @@ pub mod recall;
 pub(crate) mod recall_cache;
 pub(crate) mod recall_candidates;
 pub mod recall_format;
+pub(crate) mod recall_fts;
 pub(crate) mod recall_sql;
 pub mod search;
 pub(crate) mod search_fts;

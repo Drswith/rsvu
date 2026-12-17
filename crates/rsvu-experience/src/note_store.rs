@@ -161,6 +161,15 @@ pub fn write_confirmed_note(
             detail: "note host is excluded by active privacy policy".to_owned(),
         });
     }
+    if matches!(
+        exclusion.evaluate(&req.cwd, Some(&req.cwd)),
+        ExclusionDecision::Excluded { .. }
+    ) {
+        return Err(RsvuError::Storage {
+            category: "privacy_excluded",
+            detail: "project path is excluded by active privacy policy".to_owned(),
+        });
+    }
 
     let (repo_id, worktree_id, subpath, scope_path) = match req.scope_kind {
         NoteScopeKind::Global => (
@@ -170,15 +179,6 @@ pub fn write_confirmed_note(
             None,
         ),
         NoteScopeKind::Repo | NoteScopeKind::Worktree => {
-            if matches!(
-                exclusion.evaluate(&req.cwd, Some(&req.cwd)),
-                ExclusionDecision::Excluded { .. }
-            ) {
-                return Err(RsvuError::Storage {
-                    category: "privacy_excluded",
-                    detail: "project path is excluded by active privacy policy".to_owned(),
-                });
-            }
             let scope = resolve_scope(&req.cwd)?;
             (
                 scope.repo_id,
@@ -376,4 +376,54 @@ pub fn list_confirmed_notes_with_conn(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsvu_ingest::fts5_code_zh_callback;
+    use rsvu_storage::{CustomTokenizer, MemoryBudget, TokenizerKind};
+
+    #[test]
+    fn global_note_is_blocked_when_caller_path_is_excluded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let excluded_dir = tmp.path().join("private-secret-repo");
+        std::fs::create_dir_all(&excluded_dir)?;
+        let db_path = tmp.path().join("notes-excl.db");
+        let pool = StoragePool::open_with_tokenizer(
+            &db_path,
+            MemoryBudget::default(),
+            TokenizerKind::RsvuCodeZhV1,
+            Some(CustomTokenizer {
+                name: "rsvu_code_zh",
+                callback: fts5_code_zh_callback,
+            }),
+        )?;
+        let mut exclusion = ExclusionPolicy::with_standard_defaults();
+        exclusion.add_excluded_project("rule-excl", excluded_dir.to_string_lossy().as_ref());
+        let redactor = Redactor::new_default()?;
+
+        let res = write_confirmed_note(
+            &pool,
+            &exclusion,
+            &redactor,
+            &NoteWriteRequest {
+                cwd: excluded_dir,
+                scope_kind: NoteScopeKind::Global,
+                title: None,
+                text: "Should never bypass caller path exclusion".to_owned(),
+                topic_key: None,
+            },
+            1_767_225_600,
+        );
+        assert!(matches!(
+            res,
+            Err(RsvuError::Storage {
+                category: "privacy_excluded",
+                ..
+            })
+        ));
+        Ok(())
+    }
 }

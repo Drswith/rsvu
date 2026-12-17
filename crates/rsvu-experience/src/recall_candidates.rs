@@ -10,9 +10,10 @@ use rsvu_core::{
 use crate::model::EvidencePointer;
 use crate::recall::{RecallHit, RecallQueryRequest, extract_recall_tokens};
 use crate::recall_format::normalize_harness_alias;
-use crate::recall_sql::{MsgRowTuple, query_cross_project_fts_bounded, query_recent_messages};
+use crate::recall_fts::{query_cross_project_fts_bounded, query_scoped_fts_candidates_filtered};
+use crate::recall_sql::{MsgRowTuple, query_recent_messages};
 use crate::search::SearchHitKind;
-use crate::search_fts::{MsgDedupKey, query_scoped_fts_candidates};
+use crate::search_fts::MsgDedupKey;
 use crate::search_rank::{CandidateSignalMeta, lookup_action_matched_messages};
 use crate::search_summary::{ExactQueryLiterals, exact_literal_bonus};
 
@@ -31,7 +32,13 @@ pub(crate) fn append_message_candidates(
     ranked: &mut Vec<(RecallHit, CandidateSignalMeta)>,
 ) -> Result<(), RsvuError> {
     if query_trimmed.is_empty() {
-        let rows = query_recent_messages(conn, scope, req.allow_cross_project)?;
+        let rows = query_recent_messages(
+            conn,
+            scope,
+            req.allow_cross_project,
+            harness_norm,
+            req.since_unix,
+        )?;
         push_msg_rows(
             rows,
             forgotten,
@@ -46,7 +53,8 @@ pub(crate) fn append_message_candidates(
         return Ok(());
     }
     if req.allow_cross_project {
-        let rows = query_cross_project_fts_bounded(conn, query_trimmed)?;
+        let rows =
+            query_cross_project_fts_bounded(conn, query_trimmed, harness_norm, req.since_unix)?;
         push_msg_rows(
             rows,
             forgotten,
@@ -60,8 +68,15 @@ pub(crate) fn append_message_candidates(
         );
         return Ok(());
     }
-    let fts_rows =
-        query_scoped_fts_candidates(conn, scope, query_trimmed, query_terms, window_target)?;
+    let fts_rows = query_scoped_fts_candidates_filtered(
+        conn,
+        scope,
+        query_trimmed,
+        query_terms,
+        window_target,
+        harness_norm,
+        req.since_unix,
+    )?;
     for row in fts_rows {
         let key = row.key();
         if forgotten.contains(&(row.host.clone(), row.session_id.as_str().to_owned()))

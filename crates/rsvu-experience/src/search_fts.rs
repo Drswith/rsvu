@@ -13,14 +13,14 @@ use rsvu_sqlite_ffi::Fts5TokenizeMode;
 pub(crate) const FTS_EXACT_BM25_BUDGET: i64 = 2_048;
 
 /// Maximum FTS5 matches materialized in a single bounded reverse-rowid window (`ORDER BY rowid DESC`).
-const FTS_BOUNDED_WINDOW: i64 = 2_048;
+pub(crate) const FTS_BOUNDED_WINDOW: i64 = 2_048;
 
 /// Maximum candidate rows returned to the Rust multi-signal reranker.
-const FTS_RESULT_LIMIT: usize = 64;
+pub(crate) const FTS_RESULT_LIMIT: usize = 64;
 
 /// Maximum scoped recent messages inspected in memory if an interleaved sparse repo has
 /// fewer than `target_limit` hits in the bounded FTS5 windows.
-const SCOPE_FALLBACK_WINDOW: i64 = 512;
+pub(crate) const SCOPE_FALLBACK_WINDOW: i64 = 512;
 
 /// Maximum individual query terms probed for document frequency in multi-term queries.
 const MAX_PER_TERM_DF_PROBES: usize = 8;
@@ -253,7 +253,7 @@ pub(crate) fn query_scoped_fts_candidates(
     Ok(rows)
 }
 
-fn extract_fts_query_terms(raw: &str) -> Vec<String> {
+pub(crate) fn extract_fts_query_terms(raw: &str) -> Vec<String> {
     let all_tokens = tokenize_code_zh(raw, Fts5TokenizeMode::Query { is_prefix: false });
     let mut seen: HashSet<String> = HashSet::new();
     let mut long_terms: Vec<String> = Vec::new();
@@ -280,11 +280,11 @@ fn extract_fts_query_terms(raw: &str) -> Vec<String> {
     }
 }
 
-fn quote_fts_term(term: &str) -> String {
+pub(crate) fn quote_fts_term(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
 }
 
-fn is_high_df_fts_query(conn: &Connection, fts_expr: &str) -> Result<bool, RsvuError> {
+pub(crate) fn is_high_df_fts_query(conn: &Connection, fts_expr: &str) -> Result<bool, RsvuError> {
     let probe: Option<i64> = conn
         .query_row(
             "SELECT f.rowid FROM fts_messages f WHERE fts_messages MATCH ?1 LIMIT 1 OFFSET ?2",
@@ -411,7 +411,7 @@ fn run_scope_recent_fallback(
     Ok(out)
 }
 
-fn decode_fts_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ScopedFtsRow>> {
+pub(crate) fn decode_fts_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ScopedFtsRow>> {
     let host: String = r.get(0)?;
     let sid_raw: String = r.get(1)?;
     let sess_raw: String = r.get(2)?;
@@ -444,7 +444,7 @@ fn decode_fts_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ScopedFtsRow
     }))
 }
 
-fn collect_rows<I>(iter: I) -> Result<Vec<ScopedFtsRow>, RsvuError>
+pub(crate) fn collect_rows<I>(iter: I) -> Result<Vec<ScopedFtsRow>, RsvuError>
 where
     I: Iterator<Item = rusqlite::Result<Option<ScopedFtsRow>>>,
 {
@@ -457,7 +457,7 @@ where
     Ok(out)
 }
 
-fn merge_unique_rows(
+pub(crate) fn merge_unique_rows(
     dst: &mut Vec<ScopedFtsRow>,
     seen: &mut HashSet<MsgDedupKey>,
     src: Vec<ScopedFtsRow>,
