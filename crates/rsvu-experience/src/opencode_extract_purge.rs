@@ -1,7 +1,7 @@
 //! Bounded OpenCode purge, privacy-safe exclusion tombstones, and staging cleanup (`DRS-206`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -9,7 +9,7 @@ use rsvu_core::{
     MessageId, RepoId, RsvuError, SessionId, SourceId, TurnSeq, WorktreeId, sha256_parts,
 };
 use rsvu_ingest::{
-    ExclusionDecision, ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions,
+    ExclusionDecision, ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, OpencodeMessageMeta,
     is_opencode_workdir_excluded,
 };
 use rsvu_storage::{StoragePool, delete_external_message_on_conn};
@@ -360,6 +360,72 @@ fn drain_empty_session_candidates(
         reconcile_orphaned_topics_in_tx(conn, &batch_topics, shared_bumped, local_bumped)?;
     }
     Ok(())
+}
+
+pub(crate) enum MessageMetaLookup {
+    Owned(OpencodeMessageMeta),
+    Absent,
+    Rejected,
+}
+
+pub(crate) fn lookup_message_meta_checked(
+    conn: &Connection,
+    source_id: &SourceId,
+    message_id: &str,
+    session_id: &str,
+) -> Result<MessageMetaLookup, RsvuError> {
+    if has_tombstone(conn, source_id, "excluded_message", message_id)? {
+        return Ok(MessageMetaLookup::Rejected);
+    }
+    let mut st = conn
+        .prepare_cached(
+            "SELECT parent_id, role, workdir, created_at FROM opencode_stage_meta
+             WHERE host = ?1 AND source_id = ?2 AND kind = 'message' AND key_id = ?3",
+        )
+        .map_err(map_tx_err)?;
+    let row: Option<(String, String, Option<String>, Option<i64>)> = st
+        .query_row(
+            params![OPENCODE_HOST, source_id.as_str(), message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(map_tx_err)?;
+    Ok(match row {
+        None => MessageMetaLookup::Absent,
+        Some((parent_id, _, _, _)) if parent_id != session_id => MessageMetaLookup::Rejected,
+        Some((_, role, wd, created_at)) => MessageMetaLookup::Owned(OpencodeMessageMeta {
+            message_id: message_id.to_owned(),
+            session_id: session_id.to_owned(),
+            role,
+            workdir: wd.map(PathBuf::from),
+            created_at,
+        }),
+    })
+}
+
+pub(crate) fn lookup_session_effective_workdir(
+    conn: &Connection,
+    source_id: &SourceId,
+    session_id: &str,
+) -> Result<Option<PathBuf>, RsvuError> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT COALESCE(s.workdir, p.workdir)
+             FROM opencode_stage_meta s
+             LEFT JOIN opencode_stage_meta p
+               ON p.host = s.host AND p.source_id = s.source_id
+              AND p.kind = 'project' AND p.key_id = s.parent_id
+             WHERE s.host = ?1 AND s.source_id = ?2 AND s.kind = 'session' AND s.key_id = ?3",
+        )
+        .map_err(map_tx_err)?;
+    let wd: Option<Option<String>> = st
+        .query_row(
+            params![OPENCODE_HOST, source_id.as_str(), session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_tx_err)?;
+    Ok(wd.flatten().map(PathBuf::from))
 }
 
 pub(crate) fn record_touched(

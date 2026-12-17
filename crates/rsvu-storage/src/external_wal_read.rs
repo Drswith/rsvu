@@ -1,19 +1,155 @@
 //! Streaming bounded-page short read-only table reader for external SQLite hosts (`DRS-206`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 use rsvu_core::RsvuError;
 
 use crate::external_wal::{
     ExternalOpenConfig, ExternalRow, ExternalSqlErr, ExternalSyncDeferReason, ExternalSyncOutcome,
-    ExternalSyncTelemetry, SqlKeyValue, classify_external_sql_err, open_external_readonly,
-    validate_sql_ident,
+    ExternalSyncTelemetry, SqlKeyValue, classify_external_sql_err, validate_sql_ident,
 };
-use crate::external_wal_backup::create_bounded_cold_snapshot;
-use crate::external_wal_tx::{collect_bounded_rows, run_short_read_tx};
+use crate::external_wal_tx::{collect_bounded_rows, open_wal_or_cold_snapshot, run_short_read_tx};
 use crate::pool::StoragePool;
+
+/// Observed table inventory, column names, and emptiness flags for an external SQLite database.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalSchemaProbe {
+    /// Observed host `PRAGMA journal_mode` (normalized lowercase).
+    pub journal_mode: String,
+    /// Table names present in `sqlite_master`.
+    pub tables: BTreeSet<String>,
+    /// Ordered column names (`PRAGMA table_info`) for each inspected existing table.
+    pub table_columns: BTreeMap<String, Vec<String>>,
+    /// Subset of inspected existing tables containing at least one row.
+    pub non_empty_tables: BTreeSet<String>,
+}
+
+/// Probes `sqlite_master`, column definitions, and non-emptiness for `inspect_tables`
+/// inside a single bounded short read-only transaction (with cold-snapshot fallback for non-WAL).
+pub fn probe_external_schema_short_tx(
+    pool: &StoragePool,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    inspect_tables: &[&str],
+) -> Result<Result<ExternalSchemaProbe, ExternalSyncDeferReason>, RsvuError> {
+    for tbl in inspect_tables {
+        validate_sql_ident("inspect_table", tbl)?;
+    }
+
+    let mut telemetry = ExternalSyncTelemetry::default();
+    let res = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
+        let opened = match open_wal_or_cold_snapshot(ext_db_path, cfg, reader_cache_kib) {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let mut probe = ExternalSchemaProbe {
+            journal_mode: opened.journal_mode,
+            ..ExternalSchemaProbe::default()
+        };
+        match run_short_read_tx(&opened.conn, &mut telemetry, |c| {
+            let mut tbl_st = c
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .map_err(classify_external_sql_err)?;
+            let mut tbl_rows = tbl_st.query([]).map_err(classify_external_sql_err)?;
+            while let Some(r) = tbl_rows.next().map_err(classify_external_sql_err)? {
+                let name: String = r.get(0).map_err(classify_external_sql_err)?;
+                probe.tables.insert(name);
+            }
+            drop(tbl_rows);
+            drop(tbl_st);
+
+            for &tbl in inspect_tables {
+                if !probe.tables.contains(tbl) {
+                    continue;
+                }
+                let pragma_sql = format!("PRAGMA table_info({tbl})");
+                let mut col_st = c.prepare(&pragma_sql).map_err(classify_external_sql_err)?;
+                let mut col_rows = col_st.query([]).map_err(classify_external_sql_err)?;
+                let mut cols = Vec::new();
+                while let Some(r) = col_rows.next().map_err(classify_external_sql_err)? {
+                    let col_name: String = r.get(1).map_err(classify_external_sql_err)?;
+                    cols.push(col_name);
+                }
+                drop(col_rows);
+                drop(col_st);
+                probe.table_columns.insert(tbl.to_owned(), cols);
+
+                let exists_sql = format!("SELECT EXISTS(SELECT 1 FROM {tbl})");
+                let has_rows: i64 = c
+                    .query_row(&exists_sql, [], |r| r.get(0))
+                    .map_err(classify_external_sql_err)?;
+                if has_rows != 0 {
+                    probe.non_empty_tables.insert(tbl.to_owned());
+                }
+            }
+            Ok(())
+        }) {
+            Ok(()) => Ok(Ok(probe)),
+            Err(ExternalSqlErr::Defer(reason)) => Ok(Err(reason)),
+            Err(ExternalSqlErr::Fatal(err)) => Err(err),
+        }
+    });
+    match res {
+        Ok(inner) => Ok(inner),
+        Err(RsvuError::SqliteBusy) => Ok(Err(ExternalSyncDeferReason::Busy)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Streams bounded pages of [`ExternalRow`] produced by a caller-supplied short read-only
+/// `next_page(conn, max_rows, max_bytes)` callback until it returns `Ok(None)`.
+///
+/// Returning `Ok(Some(empty_vec))` indicates rows were scanned and filtered without reaching EOF
+/// yet; the loop advances in a fresh short read transaction until `Ok(None)` is returned.
+pub fn stream_external_rows_short_tx<P, F>(
+    pool: &StoragePool,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    mut next_page: P,
+    mut on_page: F,
+) -> Result<ExternalSyncOutcome, RsvuError>
+where
+    P: FnMut(&Connection, usize, usize) -> Result<Option<Vec<ExternalRow>>, ExternalSqlErr>,
+    F: FnMut(Vec<ExternalRow>) -> Result<(), RsvuError>,
+{
+    let mut telemetry = ExternalSyncTelemetry::default();
+    let max_rows = cfg.max_batch_rows.max(1);
+    let max_bytes = cfg.max_batch_bytes.max(1024);
+    let res = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
+        let opened = match open_wal_or_cold_snapshot(ext_db_path, cfg, reader_cache_kib) {
+            Ok(v) => v,
+            Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
+        };
+        loop {
+            let page_opt = match run_short_read_tx(&opened.conn, &mut telemetry, |c| {
+                next_page(c, max_rows, max_bytes)
+            }) {
+                Ok(v) => v,
+                Err(ExternalSqlErr::Defer(reason)) => {
+                    return Ok(ExternalSyncOutcome::Deferred(reason));
+                }
+                Err(ExternalSqlErr::Fatal(e)) => return Err(e),
+            };
+            let Some(page) = page_opt else {
+                break;
+            };
+            if !page.is_empty() {
+                on_page(page)?;
+            }
+        }
+        Ok(ExternalSyncOutcome::Completed)
+    });
+    match res {
+        Ok(outcome) => Ok(outcome),
+        Err(RsvuError::SqliteBusy) => {
+            Ok(ExternalSyncOutcome::Deferred(ExternalSyncDeferReason::Busy))
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// Query specification for streaming paginated read-only inspection of an external SQLite table.
 #[derive(Debug, Clone, Copy)]
@@ -113,25 +249,11 @@ where
 
     let mut telemetry = ExternalSyncTelemetry::default();
     let res = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
-        let (primary_conn, journal_mode) =
-            match open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib) {
-                Ok(pair) => pair,
-                Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
-            };
-        let read_conn = if journal_mode.eq_ignore_ascii_case("wal") {
-            primary_conn
-        } else {
-            let (mem_snap, _) = match create_bounded_cold_snapshot(
-                &primary_conn,
-                reader_cache_kib,
-                &cfg.backup_policy,
-            ) {
-                Ok(snap) => snap,
-                Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
-            };
-            drop(primary_conn);
-            mem_snap
+        let opened = match open_wal_or_cold_snapshot(ext_db_path, cfg, reader_cache_kib) {
+            Ok(v) => v,
+            Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
         };
+        let read_conn = opened.conn;
 
         let table_exists = match read_conn.query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",

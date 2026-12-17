@@ -9,8 +9,8 @@ use rsvu_core::{
     MessageId, RepoId, RsvuError, RuleVersion, SessionId, SourceId, TurnSeq, WorktreeId,
 };
 use rsvu_ingest::{
-    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, OpencodeMessageMeta, Redactor,
-    parse_opencode_part_json, stage_opencode_part,
+    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, Redactor,
+    parse_opencode_part_json_with_hints, parse_opencode_v2_user_message_json, stage_opencode_part,
 };
 use rsvu_storage::{
     ExternalRowChange, SqlKeyValue, StagedAction, StagedMessage, record_scope_path_in_tx,
@@ -19,7 +19,10 @@ use rsvu_storage::{
 
 use crate::model::{IngestExtractMode, WindowBudget, WindowExtractReport};
 use crate::opencode_extract_meta::compute_session_fp_on_conn;
-use crate::opencode_extract_purge::{has_tombstone, purge_deleted_part, record_touched};
+use crate::opencode_extract_purge::{
+    MessageMetaLookup, has_tombstone, lookup_message_meta_checked,
+    lookup_session_effective_workdir, purge_deleted_part, record_touched,
+};
 use crate::topic_merge::map_tx_err;
 use crate::window_sql::{
     apply_version_bumps_in_tx, collect_turn_window_candidate_topics,
@@ -35,12 +38,6 @@ pub(crate) struct OpencodeBatchStats {
     pub(crate) actions_upserted: usize,
     pub(crate) excluded_records: usize,
     pub(crate) windows: Vec<WindowExtractReport>,
-}
-
-enum MessageMetaLookup {
-    Owned(OpencodeMessageMeta),
-    Absent,
-    Rejected,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,16 +290,44 @@ fn evaluate_upsert_row(
         });
     };
     let sess_wd = lookup_session_effective_workdir(conn, source_id, session_id_raw)?;
-    let Some(parsed) = parse_opencode_part_json(
-        part_id,
-        message_id,
-        session_id_raw,
-        time_raw,
-        data_json,
-        owned_msg.as_ref(),
-        sess_wd.as_deref(),
-        now_unix,
+    let part_type_hint = fields.get(4).and_then(|v| v.as_deref());
+    let call_id_hint = fields.get(5).and_then(|v| v.as_deref());
+    let (Ok(part_mid), Ok(msg_mid), Some(sess_id)) = (
+        MessageId::parse(part_id),
+        MessageId::parse(message_id),
+        sid_opt.as_ref(),
     ) else {
+        return Ok(RowOutcome::Purge {
+            sid: sid_opt,
+            excluded: false,
+        });
+    };
+    let parsed_opt = if part_type_hint == Some("user_message") {
+        parse_opencode_v2_user_message_json(
+            &part_mid,
+            &msg_mid,
+            sess_id,
+            time_raw,
+            data_json,
+            owned_msg.as_ref(),
+            sess_wd.as_deref(),
+            now_unix,
+        )
+    } else {
+        parse_opencode_part_json_with_hints(
+            &part_mid,
+            &msg_mid,
+            sess_id,
+            time_raw,
+            data_json,
+            owned_msg.as_ref(),
+            sess_wd.as_deref(),
+            now_unix,
+            part_type_hint,
+            call_id_hint,
+        )
+    };
+    let Some(parsed) = parsed_opt else {
         return Ok(RowOutcome::Purge {
             sid: sid_opt,
             excluded: false,
@@ -394,66 +419,6 @@ fn collect_batch_turn_windows(
         }
     }
     Ok(windows)
-}
-
-fn lookup_message_meta_checked(
-    conn: &Connection,
-    source_id: &SourceId,
-    message_id: &str,
-    session_id: &str,
-) -> Result<MessageMetaLookup, RsvuError> {
-    if has_tombstone(conn, source_id, "excluded_message", message_id)? {
-        return Ok(MessageMetaLookup::Rejected);
-    }
-    let mut st = conn
-        .prepare_cached(
-            "SELECT parent_id, role, workdir, created_at FROM opencode_stage_meta
-             WHERE host = ?1 AND source_id = ?2 AND kind = 'message' AND key_id = ?3",
-        )
-        .map_err(map_tx_err)?;
-    let row: Option<(String, String, Option<String>, Option<i64>)> = st
-        .query_row(
-            params![OPENCODE_HOST, source_id.as_str(), message_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(map_tx_err)?;
-    Ok(match row {
-        None => MessageMetaLookup::Absent,
-        Some((parent_id, _, _, _)) if parent_id != session_id => MessageMetaLookup::Rejected,
-        Some((_, role, wd, created_at)) => MessageMetaLookup::Owned(OpencodeMessageMeta {
-            message_id: message_id.to_owned(),
-            session_id: session_id.to_owned(),
-            role,
-            workdir: wd.map(PathBuf::from),
-            created_at,
-        }),
-    })
-}
-
-fn lookup_session_effective_workdir(
-    conn: &Connection,
-    source_id: &SourceId,
-    session_id: &str,
-) -> Result<Option<PathBuf>, RsvuError> {
-    let mut st = conn
-        .prepare_cached(
-            "SELECT COALESCE(s.workdir, p.workdir)
-             FROM opencode_stage_meta s
-             LEFT JOIN opencode_stage_meta p
-               ON p.host = s.host AND p.source_id = s.source_id
-              AND p.kind = 'project' AND p.key_id = s.parent_id
-             WHERE s.host = ?1 AND s.source_id = ?2 AND s.kind = 'session' AND s.key_id = ?3",
-        )
-        .map_err(map_tx_err)?;
-    let wd: Option<Option<String>> = st
-        .query_row(
-            params![OPENCODE_HOST, source_id.as_str(), session_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(map_tx_err)?;
-    Ok(wd.flatten().map(PathBuf::from))
 }
 
 fn resolve_fallback_turn_seq(

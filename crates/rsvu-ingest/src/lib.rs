@@ -22,6 +22,8 @@ pub(crate) mod legacy_toml;
 pub mod opencode_adapter;
 pub mod opencode_jsonl;
 pub mod opencode_parser;
+pub mod opencode_v2;
+pub(crate) mod opencode_v2_page;
 pub mod redact;
 pub mod tokenizer;
 
@@ -71,6 +73,15 @@ pub use opencode_jsonl::{
 pub use opencode_parser::{
     OPENCODE_HOST, OpencodeMessageMeta, OpencodeProjectMeta, OpencodeSessionMeta,
     ParsedOpencodePart, opencode_evidence_offset, parse_opencode_part_json,
+    parse_opencode_part_json_with_hints,
 };
+pub use opencode_v2::{
+    OpencodeDetectedSchema, OpencodeSchemaVersion, detect_opencode_schema_short_tx,
+    parse_opencode_v2_message_meta, parse_opencode_v2_user_message_json,
+    stream_opencode_messages_for_schema_short_tx,
+    stream_opencode_session_parts_for_schema_short_tx,
+    stream_opencode_sessions_for_schema_short_tx,
+};
+pub use opencode_v2_page::{OpencodeV2PageCursor, read_opencode_v2_next_page};
 pub use redact::{RedactionStats, Redactor};
 pub use tokenizer::{EmittedToken, fts5_code_zh_callback, tokenize_code_zh};

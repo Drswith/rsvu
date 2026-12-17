@@ -1,5 +1,8 @@
 //! Bounded `O(batch_size)` PK-state generation-epoch reconciliation & `SQLITE_NOMEM` shrink-retry (`DRS-204`).
 
+use std::thread;
+use std::time::Duration;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use rsvu_core::{RsvuError, SourceId};
@@ -29,6 +32,60 @@ pub(crate) fn sync_monotonic_pk_fingerprint<F>(
 where
     F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
 {
+    let select_cols = payload_cols.join(", ");
+    let batch_limit = i64::try_from(cfg.max_batch_rows.max(1)).unwrap_or(i64::MAX);
+    let init_sql =
+        format!("SELECT {pk_col}, {select_cols} FROM {table} ORDER BY {pk_col} ASC LIMIT ?1");
+    let next_sql = format!(
+        "SELECT {pk_col}, {select_cols} FROM {table} WHERE {pk_col} > ?1 ORDER BY {pk_col} ASC LIMIT ?2"
+    );
+    let mut scan_pk = SqlKeyValue::None;
+    let mut next_page = |c: &Connection, _max_rows: usize, max_bytes: usize| {
+        let mut st = if scan_pk == SqlKeyValue::None {
+            c.prepare(&init_sql).map_err(classify_external_sql_err)?
+        } else {
+            c.prepare(&next_sql).map_err(classify_external_sql_err)?
+        };
+        let mut q = if scan_pk == SqlKeyValue::None {
+            st.query(params![batch_limit])
+        } else {
+            st.query(params![&scan_pk, batch_limit])
+        }
+        .map_err(classify_external_sql_err)?;
+        let rows = collect_bounded_rows(&mut q, payload_cols.len(), false, max_bytes)?;
+        match rows.last() {
+            None => Ok(None),
+            Some(last) => {
+                scan_pk = last.pk.clone();
+                Ok(Some(rows))
+            }
+        }
+    };
+    sync_pk_fingerprint_paged(
+        ctx,
+        ext_conn,
+        cfg,
+        cursor,
+        telemetry,
+        &mut next_page,
+        on_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_pk_fingerprint_paged<P, F>(
+    ctx: &SyncTargetCtx<'_>,
+    ext_conn: &Connection,
+    cfg: &ExternalOpenConfig,
+    cursor: &mut ExternalDbCursor,
+    telemetry: &mut ExternalSyncTelemetry,
+    next_page: &mut P,
+    on_batch: &mut F,
+) -> Result<ExternalSyncOutcome, RsvuError>
+where
+    P: FnMut(&Connection, usize, usize) -> Result<Option<Vec<ExternalRow>>, ExternalSqlErr>,
+    F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
+{
     let Some(pass_gen_u64) = compute_next_pass_gen(ctx, cursor)? else {
         return Ok(ExternalSyncOutcome::Deferred(ExternalSyncDeferReason::Busy));
     };
@@ -37,39 +94,23 @@ where
         detail: "sync_gen overflow".to_owned(),
     })?;
 
-    let select_cols = payload_cols.join(", ");
-    let batch_limit = i64::try_from(cfg.max_batch_rows.max(1)).unwrap_or(i64::MAX);
-    let init_sql =
-        format!("SELECT {pk_col}, {select_cols} FROM {table} ORDER BY {pk_col} ASC LIMIT ?1");
-    let next_sql = format!(
-        "SELECT {pk_col}, {select_cols} FROM {table} WHERE {pk_col} > ?1 ORDER BY {pk_col} ASC LIMIT ?2"
-    );
-
-    let mut scan_pk = SqlKeyValue::None;
+    let max_rows = cfg.max_batch_rows.max(1);
+    let max_bytes = cfg.max_batch_bytes.max(1024);
     let mut last_seen_pk = SqlKeyValue::None;
 
     loop {
-        let ext_rows = match run_short_read_tx(ext_conn, telemetry, |c| {
-            let mut st = if scan_pk == SqlKeyValue::None {
-                c.prepare(&init_sql).map_err(classify_external_sql_err)?
-            } else {
-                c.prepare(&next_sql).map_err(classify_external_sql_err)?
-            };
-            let mut q = if scan_pk == SqlKeyValue::None {
-                st.query(params![batch_limit])
-            } else {
-                st.query(params![&scan_pk, batch_limit])
-            }
-            .map_err(classify_external_sql_err)?;
-            collect_bounded_rows(&mut q, payload_cols.len(), false, cfg.max_batch_bytes)
+        let ext_rows_opt = match run_short_read_tx(ext_conn, telemetry, |c| {
+            next_page(c, max_rows, max_bytes)
         }) {
             Ok(v) => v,
             Err(ExternalSqlErr::Defer(reason)) => return Ok(ExternalSyncOutcome::Deferred(reason)),
             Err(ExternalSqlErr::Fatal(e)) => return Err(e),
         };
-
-        if ext_rows.is_empty() {
+        let Some(ext_rows) = ext_rows_opt else {
             break;
+        };
+        if ext_rows.is_empty() {
+            continue;
         }
         let end_pk = ext_rows.last().map(|r| r.pk.clone());
 
@@ -96,19 +137,14 @@ where
         }
 
         if let Some(pk) = end_pk {
-            scan_pk = pk.clone();
             last_seen_pk = pk;
+        }
+        if cfg.inter_batch_pause_ms > 0 {
+            thread::sleep(Duration::from_millis(cfg.inter_batch_pause_ms));
         }
     }
 
-    if let Some(defer) = prune_stale_pks(
-        ctx,
-        pass_gen,
-        cfg.max_batch_rows.max(1),
-        cursor,
-        telemetry,
-        on_batch,
-    )? {
+    if let Some(defer) = prune_stale_pks(ctx, pass_gen, max_rows, cursor, telemetry, on_batch)? {
         return Ok(defer);
     }
 

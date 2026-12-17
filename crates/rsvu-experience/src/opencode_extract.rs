@@ -5,14 +5,15 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
-use rsvu_core::{RsvuError, RuleVersion, SourceId};
+use rsvu_core::{RsvuError, RuleVersion, SessionId, SourceId};
 use rsvu_ingest::{
-    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, Redactor,
-    stream_opencode_session_parts_short_tx,
+    ExclusionPolicy, OPENCODE_HOST, OpencodeDetectedSchema, OpencodeIngestOptions,
+    OpencodeSchemaVersion, OpencodeV2PageCursor, Redactor, detect_opencode_schema_short_tx,
+    read_opencode_v2_next_page, stream_opencode_session_parts_for_schema_short_tx,
 };
 use rsvu_storage::{
     ExternalRowChange, ExternalSyncOutcome, ExternalSyncTelemetry, SqlKeyValue, StoragePool,
-    sync_external_sqlite_source,
+    sync_external_sqlite_rows_with_fingerprint, sync_external_sqlite_source,
 };
 
 use crate::model::{
@@ -33,6 +34,8 @@ const MAX_REPORT_WINDOWS: usize = 64;
 /// Summary report produced by [`ingest_opencode_sqlite_and_extract`].
 #[derive(Debug, Clone, Serialize)]
 pub struct OpencodeExperienceIngestReport {
+    /// Detected OpenCode SQLite schema generation (`v1` or `v2`), if probed.
+    pub detected_schema: Option<OpencodeSchemaVersion>,
     /// Sync pass outcome (`Completed` or `Deferred`).
     pub outcome: ExternalSyncOutcome,
     /// Detected journal mode of the external OpenCode SQLite DB (`"wal"`, `"delete"`, ...).
@@ -85,6 +88,26 @@ impl ExtractCtx<'_> {
     }
 }
 
+fn empty_report(
+    detected_schema: Option<OpencodeSchemaVersion>,
+    outcome: ExternalSyncOutcome,
+    external_journal_mode: &str,
+    excluded_records: usize,
+) -> OpencodeExperienceIngestReport {
+    OpencodeExperienceIngestReport {
+        detected_schema,
+        outcome,
+        external_journal_mode: external_journal_mode.to_owned(),
+        messages_upserted: 0,
+        messages_updated: 0,
+        messages_deleted: 0,
+        actions_upserted: 0,
+        excluded_records,
+        telemetry: ExternalSyncTelemetry::default(),
+        windows: Vec::new(),
+    }
+}
+
 /// Atomically ingests and reconciles an OpenCode SQLite `part` database using bounded
 /// streaming short read-only snapshots, durable `opencode_pending_sessions` scope move and
 /// config/exclusion reconciliation, fail-closed redaction, and sliding-window extraction.
@@ -132,35 +155,39 @@ pub fn ingest_opencode_sqlite_and_extract(
     let rule_version = RuleVersion::new(DEFAULT_RULE_VERSION_NUM)?;
     if is_source_db_excluded(opencode_db_path, exclusion) {
         let deleted = purge_excluded_opencode_source(pool, source_id)?;
-        return Ok(OpencodeExperienceIngestReport {
-            outcome: ExternalSyncOutcome::Completed,
-            external_journal_mode: "skipped_excluded".to_owned(),
-            messages_upserted: 0,
-            messages_updated: 0,
-            messages_deleted: deleted,
-            actions_upserted: 0,
-            excluded_records: 1,
-            telemetry: ExternalSyncTelemetry::default(),
-            windows: Vec::new(),
-        });
+        let mut rep = empty_report(None, ExternalSyncOutcome::Completed, "skipped_excluded", 1);
+        rep.messages_deleted = deleted;
+        return Ok(rep);
     }
+
+    let schema = match detect_opencode_schema_short_tx(pool, opencode_db_path, &opts.open_config)? {
+        Ok(s) => s,
+        Err(reason) => {
+            return Ok(empty_report(
+                None,
+                ExternalSyncOutcome::Deferred(reason),
+                "unknown",
+                0,
+            ));
+        }
+    };
 
     let _stage_guard = StageMetaCleanupGuard::new(pool, source_id);
 
-    if let Err(reason) =
-        stream_opencode_meta_and_queue_pending(pool, opencode_db_path, source_id, opts, exclusion)?
-    {
-        return Ok(OpencodeExperienceIngestReport {
-            outcome: ExternalSyncOutcome::Deferred(reason),
-            external_journal_mode: "unknown".to_owned(),
-            messages_upserted: 0,
-            messages_updated: 0,
-            messages_deleted: 0,
-            actions_upserted: 0,
-            excluded_records: 0,
-            telemetry: ExternalSyncTelemetry::default(),
-            windows: Vec::new(),
-        });
+    if let Err(reason) = stream_opencode_meta_and_queue_pending(
+        pool,
+        opencode_db_path,
+        source_id,
+        opts,
+        exclusion,
+        &schema,
+    )? {
+        return Ok(empty_report(
+            Some(schema.version),
+            ExternalSyncOutcome::Deferred(reason),
+            "unknown",
+            0,
+        ));
     }
 
     let ctx = ExtractCtx {
@@ -173,37 +200,52 @@ pub fn ingest_opencode_sqlite_and_extract(
         budget,
         rule_version,
     };
-    let mut report = OpencodeExperienceIngestReport {
-        outcome: ExternalSyncOutcome::Completed,
-        external_journal_mode: "unknown".to_owned(),
-        messages_upserted: 0,
-        messages_updated: 0,
-        messages_deleted: 0,
-        actions_upserted: 0,
-        excluded_records: 0,
-        telemetry: ExternalSyncTelemetry::default(),
-        windows: Vec::new(),
-    };
+    let mut report = empty_report(
+        Some(schema.version),
+        ExternalSyncOutcome::Completed,
+        "unknown",
+        0,
+    );
 
-    let sync_rep = sync_external_sqlite_source(
-        pool,
-        OPENCODE_HOST,
-        source_id,
-        opencode_db_path,
-        &opts.table_spec,
-        &opts.open_config,
-        |conn, changes| {
-            let stats = ctx.apply_batch(conn, changes)?;
-            accumulate_report(&mut report, stats);
-            Ok(())
-        },
-    )?;
+    let sync_rep = match schema.version {
+        OpencodeSchemaVersion::V1 => sync_external_sqlite_source(
+            pool,
+            OPENCODE_HOST,
+            source_id,
+            opencode_db_path,
+            &opts.table_spec,
+            &opts.open_config,
+            |conn, changes| {
+                let stats = ctx.apply_batch(conn, changes)?;
+                accumulate_report(&mut report, stats);
+                Ok(())
+            },
+        )?,
+        OpencodeSchemaVersion::V2 => {
+            let mut v2_cursor = OpencodeV2PageCursor::new(None);
+            sync_external_sqlite_rows_with_fingerprint(
+                pool,
+                OPENCODE_HOST,
+                source_id,
+                opencode_db_path,
+                &opts.open_config,
+                |conn, max_rows, max_bytes| {
+                    read_opencode_v2_next_page(conn, &schema, &mut v2_cursor, max_rows, max_bytes)
+                },
+                |conn, changes| {
+                    let stats = ctx.apply_batch(conn, changes)?;
+                    accumulate_report(&mut report, stats);
+                    Ok(())
+                },
+            )?
+        }
+    };
     report.outcome = sync_rep.outcome;
     report.external_journal_mode = sync_rep.external_journal_mode;
     report.telemetry = sync_rep.telemetry;
 
     if report.outcome == ExternalSyncOutcome::Completed {
-        drain_pending_sessions(pool, opencode_db_path, &ctx, &mut report)?;
+        drain_pending_sessions(pool, opencode_db_path, &schema, &ctx, &mut report)?;
     }
 
     Ok(report)
@@ -212,6 +254,7 @@ pub fn ingest_opencode_sqlite_and_extract(
 fn drain_pending_sessions(
     pool: &StoragePool,
     opencode_db_path: &Path,
+    schema: &OpencodeDetectedSchema,
     ctx: &ExtractCtx<'_>,
     report: &mut OpencodeExperienceIngestReport,
 ) -> Result<(), RsvuError> {
@@ -231,11 +274,13 @@ fn drain_pending_sessions(
             SessionReconcileState::Active(fp) => fp,
         };
 
-        let outcome = stream_opencode_session_parts_short_tx(
+        let sess_id = SessionId::parse(&sid)?;
+        let outcome = stream_opencode_session_parts_for_schema_short_tx(
             pool,
             opencode_db_path,
             &ctx.opts.open_config,
-            &sid,
+            schema,
+            &sess_id,
             |page| {
                 let stats = pool.with_writer(|w| {
                     let tx = w
