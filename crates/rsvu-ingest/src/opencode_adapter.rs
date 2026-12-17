@@ -11,6 +11,7 @@ use rsvu_storage::{
 };
 
 use crate::codex_parser::{build_compact_summary, hash_message_fields, remap_cwd_path};
+use crate::codex_tool_parse::{MAX_STORED_TOOL_OUTPUT_BYTES, bound_tool_output_utf8};
 use crate::cursor_parser::{decode_workspace_path, normalize_rel_path};
 use crate::opencode_parser::{
     OPENCODE_HOST, OpencodeMessageMeta, OpencodeProjectMeta, OpencodeSessionMeta,
@@ -332,7 +333,11 @@ pub fn stage_opencode_part(
     let turn = TurnSeq::new(turn_seq);
     let offset = opencode_evidence_offset(&parsed.part_id);
     let (redacted_cow, _) = redactor.redact(&parsed.raw_text);
-    let redacted_content = redacted_cow.into_owned();
+    let redacted_content = if parsed.role == "tool" {
+        bound_tool_output_utf8(redacted_cow.as_ref(), MAX_STORED_TOOL_OUTPUT_BYTES)
+    } else {
+        redacted_cow.into_owned()
+    };
     let summary = build_compact_summary(&redacted_content, 240);
     let content_hash = hash_message_fields(&parsed.role, turn.as_u32(), &redacted_content);
 

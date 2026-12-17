@@ -4,22 +4,131 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, Row, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Row, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 use rsvu_core::{ByteOffset, RsvuError, SourceId};
 use rsvu_sqlite_ffi::current_heap_limits;
 
 use crate::external_wal::{
-    ExternalDbCursor, ExternalRow, ExternalRowChange, ExternalSqlErr, ExternalSyncTelemetry,
-    SqlKeyValue, classify_external_sql_err,
+    ExternalDbCursor, ExternalOpenConfig, ExternalRow, ExternalRowChange, ExternalSyncDeferReason,
+    ExternalSyncTelemetry, SqlKeyValue, open_external_readonly,
 };
+use crate::external_wal_backup::create_bounded_cold_snapshot;
 use crate::ingest_store::write_source_progress;
 use crate::ingest_types::SourceCursor;
 use crate::pool::StoragePool;
 use crate::schema::map_sql_err;
 
 const EXTERNAL_SOURCE_PARSER_VERSION: u32 = 1;
+
+/// Classification of an external SQLite error into a safe defer reason or fatal error.
+#[derive(Debug)]
+pub enum ExternalSqlErr {
+    /// Recoverable contention or access issue where local cursors must remain unchanged.
+    Defer(ExternalSyncDeferReason),
+    /// Non-recoverable schema, encoding, memory, or storage failure.
+    Fatal(RsvuError),
+}
+
+impl From<ExternalSqlErr> for RsvuError {
+    fn from(value: ExternalSqlErr) -> Self {
+        match value {
+            ExternalSqlErr::Defer(ExternalSyncDeferReason::Busy) => Self::SqliteBusy,
+            ExternalSqlErr::Defer(ExternalSyncDeferReason::ReadOnlyAccessUnavailable) => {
+                Self::Storage {
+                    category: "external_readonly_unavailable",
+                    detail: "external database lacks read-only access".to_owned(),
+                }
+            }
+            ExternalSqlErr::Defer(ExternalSyncDeferReason::BackupBudgetExceeded) => Self::Storage {
+                category: "external_backup_budget_exceeded",
+                detail: "cold backup snapshot exceeded configured time/restart budget".to_owned(),
+            },
+            ExternalSqlErr::Fatal(e) => e,
+        }
+    }
+}
+
+/// Maps a [`rusqlite::Error`] from an external read-only connection into [`ExternalSqlErr`].
+#[must_use]
+pub fn classify_external_sql_err(err: rusqlite::Error) -> ExternalSqlErr {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, msg) => match ffi.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
+                ExternalSqlErr::Defer(ExternalSyncDeferReason::Busy)
+            }
+            ErrorCode::OutOfMemory => ExternalSqlErr::Fatal(RsvuError::SqliteNoMem {
+                committed_items: 0,
+                remaining_items: 1,
+                retries: 0,
+            }),
+            ErrorCode::CannotOpen | ErrorCode::ReadOnly | ErrorCode::PermissionDenied => {
+                ExternalSqlErr::Defer(ExternalSyncDeferReason::ReadOnlyAccessUnavailable)
+            }
+            _ => ExternalSqlErr::Fatal(RsvuError::Storage {
+                category: "external_sqlite",
+                detail: msg.unwrap_or_else(|| format!("sqlite code {:?}", ffi.code)),
+            }),
+        },
+        other => ExternalSqlErr::Fatal(RsvuError::Storage {
+            category: "external_sqlite",
+            detail: other.to_string(),
+        }),
+    }
+}
+
+/// Computes the deterministic length-prefixed SHA-256 digest of optional text payload fields.
+#[must_use]
+pub fn hash_external_row_fields(fields: &[Option<String>]) -> String {
+    let mut hasher = Sha256::new();
+    for field in fields {
+        match field {
+            None => hasher.update([0x00]),
+            Some(text) => {
+                let bytes = text.as_bytes();
+                hasher.update([0x03]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) struct ExternalOpenedConn {
+    pub(crate) conn: Connection,
+    pub(crate) journal_mode: String,
+    pub(crate) used_backup_fallback: bool,
+    pub(crate) backup_restarts: u32,
+}
+
+pub(crate) fn open_wal_or_cold_snapshot(
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    reader_cache_kib: u32,
+) -> Result<ExternalOpenedConn, ExternalSyncDeferReason> {
+    let (primary_conn, journal_mode) =
+        open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib)?;
+    if journal_mode.eq_ignore_ascii_case("wal") {
+        Ok(ExternalOpenedConn {
+            conn: primary_conn,
+            journal_mode,
+            used_backup_fallback: false,
+            backup_restarts: 0,
+        })
+    } else {
+        let (mem_snap, restarts) =
+            create_bounded_cold_snapshot(&primary_conn, reader_cache_kib, &cfg.backup_policy)?;
+        drop(primary_conn);
+        Ok(ExternalOpenedConn {
+            conn: mem_snap,
+            journal_mode,
+            used_backup_fallback: true,
+            backup_restarts: restarts,
+        })
+    }
+}
 
 pub(crate) struct SyncTargetCtx<'a> {
     pub(crate) pool: &'a StoragePool,

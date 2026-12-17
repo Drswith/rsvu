@@ -27,15 +27,20 @@ pub use external_records::{
 };
 pub use external_wal::{
     EXTERNAL_DB_CURSOR_VERSION, ExternalDbCursor, ExternalOpenConfig, ExternalRow,
-    ExternalRowChange, ExternalSyncDeferReason, ExternalSyncOutcome, ExternalSyncReport,
-    ExternalSyncTelemetry, ExternalTableSpec, SqlKeyValue, can_use_apfs_clonefile,
-    open_external_readonly, validate_sql_ident,
+    ExternalRowChange, ExternalSqlErr, ExternalSyncDeferReason, ExternalSyncOutcome,
+    ExternalSyncReport, ExternalSyncTelemetry, ExternalTableSpec, SqlKeyValue,
+    can_use_apfs_clonefile, classify_external_sql_err, open_external_readonly, validate_sql_ident,
 };
 pub use external_wal_backup::BackupFallbackPolicy;
-pub use external_wal_read::{ExternalTableReadQuery, stream_external_table_pages};
-pub use external_wal_sync::{
-    ExternalKvPrefixQuery, read_external_kv_prefix_rows, sync_external_sqlite_source,
+pub use external_wal_read::{
+    ExternalSchemaProbe, ExternalTableReadQuery, probe_external_schema_short_tx,
+    stream_external_rows_short_tx, stream_external_table_pages,
 };
+pub use external_wal_sync::{
+    ExternalKvPrefixQuery, read_external_kv_prefix_rows,
+    sync_external_sqlite_rows_with_fingerprint, sync_external_sqlite_source,
+};
+pub use external_wal_tx::hash_external_row_fields;
 pub use ingest_store::{
     apply_purge_source_rows_in_tx, apply_source_batch_in_tx, commit_source_batch,
     load_source_cursor, load_source_resume_state, purge_source_rows_except, verify_fts_integrity,

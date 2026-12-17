@@ -5,8 +5,9 @@ use sha2::{Digest, Sha256};
 
 use rsvu_core::{RsvuError, SourceId};
 use rsvu_ingest::{
-    ExclusionPolicy, OPENCODE_HOST, OpencodeIngestOptions, stream_opencode_messages_short_tx,
-    stream_opencode_projects_short_tx, stream_opencode_sessions_short_tx,
+    ExclusionPolicy, OPENCODE_HOST, OpencodeDetectedSchema, OpencodeIngestOptions,
+    stream_opencode_messages_for_schema_short_tx, stream_opencode_projects_short_tx,
+    stream_opencode_sessions_for_schema_short_tx,
 };
 use rsvu_storage::{ExternalSyncDeferReason, ExternalSyncOutcome, StoragePool};
 
@@ -26,16 +27,21 @@ pub(crate) fn stream_opencode_meta_and_queue_pending(
     source_id: &SourceId,
     opts: &OpencodeIngestOptions,
     exclusion: &ExclusionPolicy,
+    schema: &OpencodeDetectedSchema,
 ) -> Result<Result<(), ExternalSyncDeferReason>, RsvuError> {
     cleanup_stage_meta(pool, source_id)?;
 
     if let Some(reason) = stage_projects(pool, opencode_db_path, source_id, opts, exclusion)? {
         return Ok(Err(reason));
     }
-    if let Some(reason) = stage_sessions(pool, opencode_db_path, source_id, opts, exclusion)? {
+    if let Some(reason) =
+        stage_sessions(pool, opencode_db_path, source_id, opts, exclusion, schema)?
+    {
         return Ok(Err(reason));
     }
-    if let Some(reason) = stage_messages(pool, opencode_db_path, source_id, opts, exclusion)? {
+    if let Some(reason) =
+        stage_messages(pool, opencode_db_path, source_id, opts, exclusion, schema)?
+    {
         return Ok(Err(reason));
     }
 
@@ -113,11 +119,13 @@ fn stage_sessions(
     source_id: &SourceId,
     opts: &OpencodeIngestOptions,
     exclusion: &ExclusionPolicy,
+    schema: &OpencodeDetectedSchema,
 ) -> Result<Option<ExternalSyncDeferReason>, RsvuError> {
-    if let ExternalSyncOutcome::Deferred(reason) = stream_opencode_sessions_short_tx(
+    if let ExternalSyncOutcome::Deferred(reason) = stream_opencode_sessions_for_schema_short_tx(
         pool,
         opencode_db_path,
         &opts.open_config,
+        schema,
         |page| {
             pool.with_writer(|w| {
                 let tx = w
@@ -190,11 +198,13 @@ fn stage_messages(
     source_id: &SourceId,
     opts: &OpencodeIngestOptions,
     exclusion: &ExclusionPolicy,
+    schema: &OpencodeDetectedSchema,
 ) -> Result<Option<ExternalSyncDeferReason>, RsvuError> {
-    if let ExternalSyncOutcome::Deferred(reason) = stream_opencode_messages_short_tx(
+    if let ExternalSyncOutcome::Deferred(reason) = stream_opencode_messages_for_schema_short_tx(
         pool,
         opencode_db_path,
         &opts.open_config,
+        schema,
         |page| {
             pool.with_writer(|w| {
                 let tx = w

@@ -7,6 +7,7 @@ use serde_json::Value;
 use rsvu_core::{ByteOffset, SessionId};
 
 use crate::cursor_parser::{ParsedCursorAction, cursor_evidence_offset, decode_workspace_path};
+use crate::opencode_v2::extract_opencode_tool_output_text;
 
 /// Normalized upstream host identifier for OpenCode sessions.
 pub const OPENCODE_HOST: &str = "opencode";
@@ -85,14 +86,27 @@ pub(crate) fn parse_opencode_message_meta(
     time_created_raw: Option<i64>,
     data_json: &str,
 ) -> OpencodeMessageMeta {
+    parse_opencode_message_meta_with_type(message_id, session_id, None, time_created_raw, data_json)
+}
+
+pub(crate) fn parse_opencode_message_meta_with_type(
+    message_id: String,
+    session_id: String,
+    msg_type: Option<&str>,
+    time_created_raw: Option<i64>,
+    data_json: &str,
+) -> OpencodeMessageMeta {
     let parsed = serde_json::from_str::<Value>(data_json).ok();
     let obj = parsed.as_ref().and_then(Value::as_object);
-    let role = match obj
-        .and_then(|m| m.get("role"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
+    let raw_role = msg_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.and_then(|m| m.get("role").or_else(|| m.get("type")))
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim().to_ascii_lowercase());
+    let role = match raw_role.as_deref() {
         Some("user" | "human") => "user".to_owned(),
         Some("system") => "system".to_owned(),
         _ => "assistant".to_owned(),
@@ -154,10 +168,46 @@ pub fn parse_opencode_part_json(
     session_workdir: Option<&Path>,
     now_unix: i64,
 ) -> Option<ParsedOpencodePart> {
+    parse_opencode_part_json_with_hints(
+        part_id,
+        message_id,
+        session_id_raw,
+        time_created_raw,
+        data_json,
+        msg_meta,
+        session_workdir,
+        now_unix,
+        None,
+        None,
+    )
+}
+
+/// Parses an OpenCode v1 `part` or v2 `session_part` JSON payload using optional schema column hints
+/// (`part_type_hint`, `call_id_hint`), enforcing strict `session_id` ownership on `msg_meta`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn parse_opencode_part_json_with_hints(
+    part_id: &str,
+    message_id: &str,
+    session_id_raw: &str,
+    time_created_raw: Option<i64>,
+    data_json: &str,
+    msg_meta: Option<&OpencodeMessageMeta>,
+    session_workdir: Option<&Path>,
+    now_unix: i64,
+    part_type_hint: Option<&str>,
+    call_id_hint: Option<&str>,
+) -> Option<ParsedOpencodePart> {
     let session_id = SessionId::parse(session_id_raw).ok()?;
     let val: Value = serde_json::from_str(data_json).ok()?;
     let obj = val.as_object()?;
-    let part_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let part_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| part_type_hint.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
 
     // P1-2: Never trust message metadata whose session_id disagrees with this part's session_id.
     let owned_msg =
@@ -202,6 +252,7 @@ pub fn parse_opencode_part_json(
             created_at,
             workdir_hint,
             obj,
+            call_id_hint,
         ),
         "patch" => parse_opencode_patch_part(
             part_id,
@@ -222,9 +273,11 @@ fn parse_opencode_tool_part(
     created_at: i64,
     workdir_hint: Option<PathBuf>,
     obj: &serde_json::Map<String, Value>,
+    call_id_hint: Option<&str>,
 ) -> Option<ParsedOpencodePart> {
     let tool = obj
         .get("tool")
+        .or_else(|| obj.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("tool")
         .trim()
@@ -232,9 +285,11 @@ fn parse_opencode_tool_part(
     let call_id = obj
         .get("callID")
         .or_else(|| obj.get("callId"))
+        .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| call_id_hint.map(str::trim).filter(|s| !s.is_empty()))
         .map_or_else(|| part_id.to_owned(), str::to_owned);
     let state = obj.get("state").and_then(Value::as_object);
     let status = state
@@ -270,19 +325,18 @@ fn parse_opencode_tool_part(
         check_paths.push(raw_in.to_string());
     }
 
-    let is_cmd =
-        matches!(tool.as_str(), "bash" | "shell" | "command" | "run_command") || command.is_some();
+    let is_cmd = matches!(
+        tool.as_str(),
+        "bash" | "shell" | "command" | "run_command" | "execute"
+    ) || command.is_some();
     let is_edit = matches!(
         tool.as_str(),
         "edit" | "write" | "multiedit" | "patch" | "apply_patch" | "str_replace"
     );
 
     let output = state
-        .and_then(|s| s.get("output").or_else(|| s.get("error")))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+        .map(extract_opencode_tool_output_text)
+        .unwrap_or_default();
     let title = state
         .and_then(|s| s.get("title"))
         .and_then(Value::as_str)

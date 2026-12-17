@@ -11,14 +11,12 @@ use rsvu_core::{RsvuError, SourceId};
 use crate::external_wal::{
     ExternalDbCursor, ExternalOpenConfig, ExternalRow, ExternalRowChange, ExternalSqlErr,
     ExternalSyncDeferReason, ExternalSyncOutcome, ExternalSyncReport, ExternalSyncTelemetry,
-    ExternalTableSpec, SqlKeyValue, classify_external_sql_err, open_external_readonly,
-    validate_sql_ident,
+    ExternalTableSpec, SqlKeyValue, classify_external_sql_err, validate_sql_ident,
 };
-use crate::external_wal_backup::create_bounded_cold_snapshot;
-use crate::external_wal_pk::sync_monotonic_pk_fingerprint;
+use crate::external_wal_pk::{sync_monotonic_pk_fingerprint, sync_pk_fingerprint_paged};
 use crate::external_wal_tx::{
-    SyncTargetCtx, collect_bounded_rows, commit_local_delta_with_state, record_heap_highwater,
-    run_short_read_tx,
+    SyncTargetCtx, collect_bounded_rows, commit_local_delta_with_state, open_wal_or_cold_snapshot,
+    record_heap_highwater, run_short_read_tx,
 };
 use crate::ingest_store::load_source_cursor;
 use crate::pool::StoragePool;
@@ -38,6 +36,100 @@ where
     F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
 {
     spec.validate()?;
+    run_external_sync_session(
+        pool,
+        host,
+        source_id,
+        ext_db_path,
+        cfg,
+        |ctx, read_conn, cursor, telemetry| match spec {
+            ExternalTableSpec::IndexedWatermark {
+                table,
+                seq_col,
+                pk_col,
+                payload_cols,
+            } => sync_indexed_watermark(
+                ctx,
+                read_conn,
+                table,
+                seq_col,
+                pk_col,
+                payload_cols,
+                cfg,
+                cursor,
+                telemetry,
+                &mut on_batch,
+            ),
+            ExternalTableSpec::MonotonicPkWithFingerprint {
+                table,
+                pk_col,
+                payload_cols,
+            } => sync_monotonic_pk_fingerprint(
+                ctx,
+                read_conn,
+                table,
+                pk_col,
+                payload_cols,
+                cfg,
+                cursor,
+                telemetry,
+                &mut on_batch,
+            ),
+        },
+    )
+}
+
+/// Synchronizes rows from an external SQLite database using a caller-supplied short-tx page
+/// producer `next_page(conn, max_rows, max_bytes)` and generation-epoch PK fingerprint tracking.
+pub fn sync_external_sqlite_rows_with_fingerprint<P, F>(
+    pool: &StoragePool,
+    host: &str,
+    source_id: &SourceId,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    mut next_page: P,
+    mut on_batch: F,
+) -> Result<ExternalSyncReport, RsvuError>
+where
+    P: FnMut(&Connection, usize, usize) -> Result<Option<Vec<ExternalRow>>, ExternalSqlErr>,
+    F: FnMut(&Connection, &[ExternalRowChange]) -> Result<(), RsvuError>,
+{
+    run_external_sync_session(
+        pool,
+        host,
+        source_id,
+        ext_db_path,
+        cfg,
+        |ctx, read_conn, cursor, telemetry| {
+            sync_pk_fingerprint_paged(
+                ctx,
+                read_conn,
+                cfg,
+                cursor,
+                telemetry,
+                &mut next_page,
+                &mut on_batch,
+            )
+        },
+    )
+}
+
+fn run_external_sync_session<R>(
+    pool: &StoragePool,
+    host: &str,
+    source_id: &SourceId,
+    ext_db_path: &Path,
+    cfg: &ExternalOpenConfig,
+    run: R,
+) -> Result<ExternalSyncReport, RsvuError>
+where
+    R: FnOnce(
+        &SyncTargetCtx<'_>,
+        &Connection,
+        &mut ExternalDbCursor,
+        &mut ExternalSyncTelemetry,
+    ) -> Result<ExternalSyncOutcome, RsvuError>,
+{
     let existing_cursor = match pool.with_reader_timeout(cfg.slot_acquire_timeout, |r| {
         load_source_cursor(r, host, source_id)
     }) {
@@ -70,65 +162,17 @@ where
     };
 
     let outcome = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
-        let (primary_conn, journal_mode) =
-            match open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib) {
-                Ok(pair) => pair,
-                Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
-            };
-        host_journal_mode.clone_from(&journal_mode);
-
-        let read_conn = if journal_mode.eq_ignore_ascii_case("wal") {
-            primary_conn
-        } else {
-            let (mem_snap, restarts) = match create_bounded_cold_snapshot(
-                &primary_conn,
-                reader_cache_kib,
-                &cfg.backup_policy,
-            ) {
-                Ok(res) => res,
-                Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
-            };
-            drop(primary_conn);
-            telemetry.used_backup_fallback = true;
-            telemetry.backup_restarts = restarts;
-            cursor.fallback_snapshot_count = cursor.fallback_snapshot_count.saturating_add(1);
-            mem_snap
+        let opened = match open_wal_or_cold_snapshot(ext_db_path, cfg, reader_cache_kib) {
+            Ok(v) => v,
+            Err(reason) => return Ok(ExternalSyncOutcome::Deferred(reason)),
         };
-
-        match spec {
-            ExternalTableSpec::IndexedWatermark {
-                table,
-                seq_col,
-                pk_col,
-                payload_cols,
-            } => sync_indexed_watermark(
-                &ctx,
-                &read_conn,
-                table,
-                seq_col,
-                pk_col,
-                payload_cols,
-                cfg,
-                &mut cursor,
-                &mut telemetry,
-                &mut on_batch,
-            ),
-            ExternalTableSpec::MonotonicPkWithFingerprint {
-                table,
-                pk_col,
-                payload_cols,
-            } => sync_monotonic_pk_fingerprint(
-                &ctx,
-                &read_conn,
-                table,
-                pk_col,
-                payload_cols,
-                cfg,
-                &mut cursor,
-                &mut telemetry,
-                &mut on_batch,
-            ),
+        host_journal_mode = opened.journal_mode;
+        if opened.used_backup_fallback {
+            telemetry.used_backup_fallback = true;
+            telemetry.backup_restarts = opened.backup_restarts;
+            cursor.fallback_snapshot_count = cursor.fallback_snapshot_count.saturating_add(1);
         }
+        run(&ctx, &opened.conn, &mut cursor, &mut telemetry)
     })?;
 
     record_heap_highwater(&mut telemetry);
@@ -277,25 +321,11 @@ pub fn read_external_kv_prefix_rows(
 
     let mut telemetry = ExternalSyncTelemetry::default();
     let res = pool.with_external_reader_slot(cfg.slot_acquire_timeout, |reader_cache_kib| {
-        let (primary_conn, journal_mode) =
-            match open_external_readonly(ext_db_path, cfg.busy_timeout_ms, reader_cache_kib) {
-                Ok(pair) => pair,
-                Err(reason) => return Ok(Err(reason)),
-            };
-        let read_conn = if journal_mode.eq_ignore_ascii_case("wal") {
-            primary_conn
-        } else {
-            let (mem_snap, _) = match create_bounded_cold_snapshot(
-                &primary_conn,
-                reader_cache_kib,
-                &cfg.backup_policy,
-            ) {
-                Ok(snap) => snap,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            drop(primary_conn);
-            mem_snap
+        let opened = match open_wal_or_cold_snapshot(ext_db_path, cfg, reader_cache_kib) {
+            Ok(v) => v,
+            Err(reason) => return Ok(Err(reason)),
         };
+        let read_conn = opened.conn;
 
         let table_exists = match read_conn.query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",

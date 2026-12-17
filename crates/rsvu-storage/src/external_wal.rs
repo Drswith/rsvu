@@ -4,12 +4,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::types::{ToSqlOutput, Value as SqlValue, ValueRef};
-use rusqlite::{Connection, ErrorCode, OpenFlags, ToSql};
+use rusqlite::{Connection, OpenFlags, ToSql};
 use serde::{Deserialize, Serialize};
 
 use rsvu_core::RsvuError;
 
 use crate::external_wal_backup::BackupFallbackPolicy;
+pub use crate::external_wal_tx::{ExternalSqlErr, classify_external_sql_err};
 
 /// Current JSON schema version persisted inside `source_progress.db_cursor` for external SQLite sources.
 pub const EXTERNAL_DB_CURSOR_VERSION: u32 = 1;
@@ -375,57 +376,6 @@ pub struct ExternalSyncReport {
     pub outcome: ExternalSyncOutcome,
     /// Quantified batch, duration, and heap telemetry.
     pub telemetry: ExternalSyncTelemetry,
-}
-
-#[derive(Debug)]
-pub(crate) enum ExternalSqlErr {
-    Defer(ExternalSyncDeferReason),
-    Fatal(RsvuError),
-}
-
-impl From<ExternalSqlErr> for RsvuError {
-    fn from(value: ExternalSqlErr) -> Self {
-        match value {
-            ExternalSqlErr::Defer(ExternalSyncDeferReason::Busy) => Self::SqliteBusy,
-            ExternalSqlErr::Defer(ExternalSyncDeferReason::ReadOnlyAccessUnavailable) => {
-                Self::Storage {
-                    category: "external_readonly_unavailable",
-                    detail: "external database lacks read-only access".to_owned(),
-                }
-            }
-            ExternalSqlErr::Defer(ExternalSyncDeferReason::BackupBudgetExceeded) => Self::Storage {
-                category: "external_backup_budget_exceeded",
-                detail: "cold backup snapshot exceeded configured time/restart budget".to_owned(),
-            },
-            ExternalSqlErr::Fatal(e) => e,
-        }
-    }
-}
-
-pub(crate) fn classify_external_sql_err(err: rusqlite::Error) -> ExternalSqlErr {
-    match err {
-        rusqlite::Error::SqliteFailure(ffi, msg) => match ffi.code {
-            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
-                ExternalSqlErr::Defer(ExternalSyncDeferReason::Busy)
-            }
-            ErrorCode::OutOfMemory => ExternalSqlErr::Fatal(RsvuError::SqliteNoMem {
-                committed_items: 0,
-                remaining_items: 1,
-                retries: 0,
-            }),
-            ErrorCode::CannotOpen | ErrorCode::ReadOnly | ErrorCode::PermissionDenied => {
-                ExternalSqlErr::Defer(ExternalSyncDeferReason::ReadOnlyAccessUnavailable)
-            }
-            _ => ExternalSqlErr::Fatal(RsvuError::Storage {
-                category: "external_sqlite",
-                detail: msg.unwrap_or_else(|| format!("sqlite code {:?}", ffi.code)),
-            }),
-        },
-        other => ExternalSqlErr::Fatal(RsvuError::Storage {
-            category: "external_sqlite",
-            detail: other.to_string(),
-        }),
-    }
 }
 
 /// Opens `db_path` strictly with `SQLITE_OPEN_READ_ONLY`, configures non-invasive PRAGMAs
