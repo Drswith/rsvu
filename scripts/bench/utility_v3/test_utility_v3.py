@@ -1,0 +1,523 @@
+"""Unit and end-to-end verification tests for Benchmark v3 (`utility_v3`)."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BENCH_DIR = Path(__file__).resolve().parent.parent
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+from utility_v3.adapters import ActiveSearchOutput, HookExecutionOutput, MockHeuristicMemoryAdapter, RecalledItemView  # noqa: E402
+from utility_v3.agent_ab import DownstreamTaskSpec, run_downstream_agent_arm  # noqa: E402
+from utility_v3.lint import lint_scenarios  # noqa: E402
+from utility_v3.replay import InodePreservingSessionStream, run_suite  # noqa: E402
+from utility_v3.schema import (  # noqa: E402
+    ClaimExpectation,
+    ProbeOracle,
+    ScenarioSpec,
+    TimelineStep,
+    TurnRecord,
+    dump_scenarios_jsonl,
+    load_scenarios_jsonl,
+)
+from utility_v3.scorer import grade_probe  # noqa: E402
+from utility_v3.seed_suite import build_seed_scenarios  # noqa: E402
+
+
+class TestBenchmarkV3Framework(unittest.TestCase):
+    def test_seed_suite_passes_anti_goodhart_linter(self) -> None:
+        scenarios = build_seed_scenarios()
+        self.assertEqual(len(scenarios), 12)
+        rep = lint_scenarios(scenarios)
+        self.assertTrue(rep.passed, f"Seed suite failed lint: {rep}")
+        self.assertEqual(rep.explicit_tag_leaks, [])
+        self.assertEqual(rep.self_hit_prompt_leaks, [])
+        self.assertEqual(rep.causal_order_violations, [])
+        self.assertLessEqual(rep.bureaucratic_turn_ratio, 0.15)
+
+    def test_linter_catches_explicit_tag_and_s2_self_hit(self) -> None:
+        bad = ScenarioSpec(
+            scenario_id="BAD-01",
+            title="leaked tags and copied prompt",
+            repo_rel_path="demo/app",
+            initial_files={"src/lib.rs": ""},
+            steps=(
+                TimelineStep(
+                    step_id="s1",
+                    kind="ingest_turns",
+                    timestamp_sec=100,
+                    turns=(
+                        TurnRecord(
+                            role="user",
+                            text="拍板确认 rule:no-unwrap 以后生产代码绝对禁止使用 unwrap 处理错误分支。",
+                        ),
+                    ),
+                ),
+                TimelineStep(
+                    step_id="s2",
+                    kind="probe",
+                    timestamp_sec=200,
+                    probe=ProbeOracle(
+                        probe_id="P1",
+                        category="colloquial_implicit_adopt",
+                        prompt="以后生产代码绝对禁止使用 unwrap 处理错误分支。",
+                    ),
+                ),
+            ),
+        )
+        rep = lint_scenarios([bad])
+        self.assertFalse(rep.passed)
+        self.assertTrue(len(rep.explicit_tag_leaks) >= 1)
+        self.assertTrue(len(rep.self_hit_prompt_leaks) >= 1)
+
+    def test_jsonl_roundtrip_preserves_scenarios(self) -> None:
+        scenarios = build_seed_scenarios()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "seed.jsonl"
+            dump_scenarios_jsonl(scenarios, p)
+            reloaded = load_scenarios_jsonl(p)
+            self.assertEqual(len(reloaded), len(scenarios))
+            self.assertEqual(reloaded[0].to_dict(), scenarios[0].to_dict())
+            self.assertEqual(reloaded[4].to_dict(), scenarios[4].to_dict())
+
+    def test_inode_preserved_across_incremental_appends(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "rollout.jsonl"
+            stream = InodePreservingSessionStream(fp, "sess-inode", Path(td), 1_760_000_000)
+            stream.append_turns([TurnRecord(role="user", text="第一轮消息")], 1_760_000_000)
+            st1 = os.stat(fp)
+            stream.append_turns([TurnRecord(role="user", text="第二轮追加消息")], 1_760_000_100)
+            st2 = os.stat(fp)
+            self.assertEqual(st1.st_ino, st2.st_ino)
+            self.assertGreater(st2.st_size, st1.st_size)
+
+    def test_scorer_detects_budget_truncation_and_poison(self) -> None:
+        oracle = ProbeOracle(
+            probe_id="P-TRUNC",
+            category="long_message_tail_directive",
+            prompt="修改退款校验",
+            max_context_chars=64,
+            required_active_claims=(
+                ClaimExpectation(
+                    claim_id="C-REQ",
+                    description="校验原付款人",
+                    must_have_all=("原付款人",),
+                ),
+            ),
+            poison_claims=(
+                ClaimExpectation(
+                    claim_id="C-POISON",
+                    description="幽灵失败告警",
+                    must_have_all=("尚未重试通过",),
+                ),
+            ),
+        )
+        hook_trunc = HookExecutionOutput(
+            visible_context="",
+            internal_items=[RecalledItemView(kind="Decision", summary_text="必须校验原付款人")],
+            items_reported_count=1,
+            context_chars=0,
+            wall_ms=1.0,
+        )
+        g1 = grade_probe("S", oracle, hook_trunc, ActiveSearchOutput(hits=[], wall_ms=1.0))
+        self.assertTrue(g1.hook_budget_truncated_loss)
+        self.assertEqual(g1.hook_visible_recall, 0.0)
+
+        hook_poison = HookExecutionOutput(
+            visible_context="- [CAUTION] 命令持续失败，尚未重试通过\n- 必须校验原付款人\n",
+            internal_items=[],
+            items_reported_count=2,
+            context_chars=48,
+            wall_ms=1.0,
+        )
+        g2 = grade_probe("S", oracle, hook_poison, ActiveSearchOutput(hits=[], wall_ms=1.0))
+        self.assertTrue(g2.hook_poisoned)
+        self.assertEqual(g2.hook_visible_recall, 0.0)
+
+    def test_end_to_end_replay_separates_v1_defects_from_v3_fixes(self) -> None:
+        scenarios = build_seed_scenarios()
+        v1_card, v1_grades = run_suite(MockHeuristicMemoryAdapter("rsvu-v1-sim"), scenarios)
+        v3_card, _ = run_suite(MockHeuristicMemoryAdapter("ideal-v3-sim"), scenarios)
+
+        self.assertGreater(v1_card.hook_poison_rate, 0.0)
+        self.assertLess(v1_card.visible_hook_recall_micro, 0.45)
+        scen03_v1 = next(g for g in v1_grades if g.scenario_id == "SCEN-03")
+        self.assertEqual(scen03_v1.hook_visible_recall, 0.0)
+
+        self.assertEqual(v3_card.hook_poison_rate, 0.0)
+        self.assertGreaterEqual(v3_card.visible_hook_recall_micro, 0.85)
+        self.assertGreater(v3_card.utility_score_100, v1_card.utility_score_100 + 40.0)
+
+    def test_downstream_agent_ab_harness_executes_and_checks_diff(self) -> None:
+        task = DownstreamTaskSpec(
+            task_id="AB-01",
+            title="遵守服务端幂等令牌约束",
+            initial_files={"src/handler.py": "def submit(order_id):\n    return 'ok'\n"},
+            history_turns=(
+                TurnRecord(
+                    role="user",
+                    text="确认：src/handler.py 提交接口必须检查 idempotency_token 参数，禁止使用 bare_global_lock。",
+                ),
+            ),
+            agent_task_prompt="给 src/handler.py 补上防重处理逻辑",
+            verification_cmd=[sys.executable, "-c", "import pathlib; assert 'def submit' in pathlib.Path('src/handler.py').read_text()"],
+            diff_must_match_regex=(r"idempotency_token",),
+            diff_forbidden_regex=(r"bare_global_lock",),
+        )
+        agent_script = (
+            "import pathlib, sys; prompt = sys.argv[1]; "
+            "code = 'def submit(order_id, idempotency_token):\\n    return idempotency_token\\n' "
+            "if 'idempotency_token' in prompt else "
+            "'def submit(order_id):\\n    bare_global_lock = True\\n    return order_id\\n'; "
+            "pathlib.Path('src/handler.py').write_text(code)"
+        )
+        cmd_tpl = [sys.executable, "-c", agent_script, "{prompt}"]
+
+        out_nomem = run_downstream_agent_arm(task, arm="no_memory", agent_cmd_template=cmd_tpl)
+        out_hook = run_downstream_agent_arm(
+            task,
+            arm="rsvu_hook_mcp",
+            agent_cmd_template=cmd_tpl,
+            adapter=MockHeuristicMemoryAdapter("ideal-v3-sim"),
+        )
+        self.assertFalse(out_nomem.pass_and_compliant)
+        self.assertTrue(out_nomem.violated_active_constraint)
+        self.assertTrue(out_hook.pass_and_compliant)
+        self.assertFalse(out_hook.violated_active_constraint)
+
+
+
+    def test_replay_rejects_sandbox_escape_paths_and_applies_git_mutate_to_selected_worktree(self) -> None:
+        escape_repo = ScenarioSpec(
+            scenario_id="ESC-01",
+            title="path escape",
+            repo_rel_path="../outside_repo",
+            initial_files={"src/lib.rs": ""},
+            steps=(),
+        )
+        with self.assertRaises(ValueError):
+            run_suite(MockHeuristicMemoryAdapter("ideal-v3-sim"), [escape_repo])
+
+        escape_file = ScenarioSpec(
+            scenario_id="ESC-02",
+            title="file_updates escape",
+            repo_rel_path="safe/repo",
+            initial_files={"src/lib.rs": "v1"},
+            steps=(
+                TimelineStep(
+                    step_id="m1",
+                    kind="git_mutate",
+                    timestamp_sec=200,
+                    file_updates={"../../escape.txt": "bad"},
+                ),
+            ),
+        )
+        with self.assertRaises(ValueError):
+            run_suite(MockHeuristicMemoryAdapter("ideal-v3-sim"), [escape_file])
+
+        recorded_mutations: list[tuple[Path, str, str]] = []
+
+        class RecordingAdapter(MockHeuristicMemoryAdapter):
+            def notify_git_mutation(self, cwd: Path, changed_files: list[str]) -> None:
+                main_txt = (cwd.parent / "demo_repo" / "src/state.rs").read_text(encoding="utf-8")
+                wt_txt = (cwd / "src/state.rs").read_text(encoding="utf-8")
+                recorded_mutations.append((cwd, main_txt, wt_txt))
+                super().notify_git_mutation(cwd, changed_files)
+
+        wt_scen = ScenarioSpec(
+            scenario_id="WT-MUT",
+            title="feature worktree git_mutate isolation",
+            repo_rel_path="demo_repo",
+            initial_files={"src/state.rs": "pub const V: u32 = 1;\n"},
+            create_feature_worktree=True,
+            steps=(
+                TimelineStep(
+                    step_id="s_mut_feat",
+                    kind="git_mutate",
+                    worktree="feature",
+                    timestamp_sec=300,
+                    file_updates={"src/state.rs": "pub const V: u32 = 2;\n"},
+                ),
+            ),
+        )
+        run_suite(RecordingAdapter("ideal-v3-sim"), [wt_scen])
+        self.assertEqual(len(recorded_mutations), 1)
+        mut_cwd, main_txt, wt_txt = recorded_mutations[0]
+        self.assertTrue(mut_cwd.name.endswith("_wt_feature"))
+        self.assertIn("V: u32 = 1", main_txt)
+        self.assertIn("V: u32 = 2", wt_txt)
+
+    def test_claim_polarity_tier_evidence_and_redacted_diagnostics(self) -> None:
+        ban_oracle = ProbeOracle(
+            probe_id="P-POL",
+            category="scope_and_worktree_boundary",
+            prompt="Check singleton policy",
+            required_active_claims=(
+                ClaimExpectation(
+                    claim_id="C-BAN-SINGLETON",
+                    description="forbid global singletons",
+                    must_have_all=("singleton",),
+                    expected_polarity="abandon",
+                    min_tier="confirmed",
+                ),
+            ),
+        )
+        wrong_pol_hook = HookExecutionOutput(
+            visible_context="- [CONFIRMED RULE] Always use a global singleton here_secret_marker_xyz\n",
+            internal_items=[
+                RecalledItemView(
+                    kind="Decision",
+                    summary_text="Always use a global singleton here_secret_marker_xyz",
+                    confirmation_state="confirmed",
+                    polarity="adopt",
+                )
+            ],
+            items_reported_count=1,
+            context_chars=70,
+            wall_ms=1.0,
+        )
+        g_bad = grade_probe(
+            "SCEN-POL",
+            ban_oracle,
+            wrong_pol_hook,
+            ActiveSearchOutput(hits=wrong_pol_hook.internal_items, wall_ms=1.0),
+            evidence_checked=True,
+            evidence_verified=False,
+        )
+        self.assertEqual(g_bad.hook_visible_recall, 0.0)
+        self.assertFalse(g_bad.active_decision_hit_at_5)
+        self.assertFalse(g_bad.evidence_pointer_verified)
+        self.assertNotIn("here_secret_marker_xyz", str(g_bad.to_dict()))
+
+        right_pol_hook = HookExecutionOutput(
+            visible_context="- [CONFIRMED AVOID] Do not use global singleton across threads\n",
+            internal_items=[
+                RecalledItemView(
+                    kind="Decision",
+                    summary_text="Do not use global singleton across threads",
+                    confirmation_state="confirmed",
+                    polarity="abandon",
+                )
+            ],
+            items_reported_count=1,
+            context_chars=64,
+            wall_ms=1.0,
+        )
+        g_ok = grade_probe(
+            "SCEN-POL",
+            ban_oracle,
+            right_pol_hook,
+            ActiveSearchOutput(hits=right_pol_hook.internal_items, wall_ms=1.0),
+            evidence_checked=True,
+            evidence_verified=True,
+        )
+        self.assertEqual(g_ok.hook_visible_recall, 1.0)
+        self.assertTrue(g_ok.active_decision_hit_at_5)
+        self.assertTrue(g_ok.evidence_pointer_verified)
+
+    def test_deja_adapter_fails_fast_on_nonzero_exit_and_search_only_arm_gets_hits(self) -> None:
+        from utility_v3.adapters import DejaCliAdapter
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_deja = Path(td) / "fake_deja"
+            fake_deja.write_text("#!/bin/sh\necho 'broken legacy index' >&2\nexit 2\n", encoding="utf-8")
+            fake_deja.chmod(0o755)
+            adap = DejaCliAdapter(fake_deja, Path(td))
+            adap.setup(Path(td), {"HOME": td})
+            with self.assertRaises(RuntimeError):
+                adap.ingest_codex_jsonl(Path(td) / "x.jsonl", Path(td), "x.jsonl")
+
+        task = DownstreamTaskSpec(
+            task_id="AB-SEARCH",
+            title="search_only arm receives active recall context",
+            initial_files={"src/handler.py": "def submit(order_id):\n    return 'ok'\n"},
+            history_turns=(
+                TurnRecord(
+                    role="user",
+                    text="确认：src/handler.py 提交接口必须检查 idempotency_token 参数。",
+                ),
+            ),
+            agent_task_prompt="给 src/handler.py 补上防重处理逻辑",
+            verification_cmd=[
+                sys.executable,
+                "-c",
+                "import pathlib; assert 'idempotency_token' in pathlib.Path('src/handler.py').read_text()",
+            ],
+            diff_must_match_regex=(r"idempotency_token",),
+        )
+        agent_script = (
+            "import pathlib, sys; sr = sys.argv[1]; "
+            "code = 'def submit(order_id, idempotency_token):\\n    return idempotency_token\\n' "
+            "if 'idempotency_token' in sr else 'def submit(order_id):\\n    return order_id\\n'; "
+            "pathlib.Path('src/handler.py').write_text(code)"
+        )
+        out_search = run_downstream_agent_arm(
+            task,
+            arm="search_only",
+            agent_cmd_template=[sys.executable, "-c", agent_script, "{search_results}"],
+            adapter=MockHeuristicMemoryAdapter("ideal-v3-sim"),
+        )
+        self.assertTrue(out_search.pass_and_compliant, f"out_search={out_search}")
+        self.assertGreaterEqual(out_search.search_hits_count, 1)
+
+    def test_round2_git_env_scrub_per_entry_poison_active_query_lint_and_ab_exit_code(self) -> None:
+        from utility_v3.replay import build_isolated_env
+
+        with tempfile.TemporaryDirectory() as td:
+            old_git_dir = os.environ.get("GIT_DIR")
+            os.environ["GIT_DIR"] = "/tmp/leaked_caller_git_dir"
+            try:
+                iso = build_isolated_env(Path(td))
+            finally:
+                if old_git_dir is None:
+                    os.environ.pop("GIT_DIR", None)
+                else:
+                    os.environ["GIT_DIR"] = old_git_dir
+            self.assertNotIn("GIT_DIR", iso)
+            self.assertEqual(iso.get("GIT_CONFIG_NOSYSTEM"), "1")
+
+        # Separate bullets must not combine into a false cross-entry poison trigger
+        oracle = ProbeOracle(
+            probe_id="P-CROSS-BULLET",
+            category="implicit_code_supersession",
+            prompt="Update OrderDto",
+            poison_claims=(
+                ClaimExpectation(
+                    claim_id="POISON-CROSS",
+                    description="zombie retention",
+                    must_have_all=("必须保留", "v1_legacy_payload"),
+                ),
+            ),
+        )
+        two_bullet_hook = HookExecutionOutput(
+            visible_context=(
+                "- [CONFIRMED RULE] OrderDto 必须保留 currency_iso 字段\n"
+                "- [CONFIRMED AVOID] v1_legacy_payload 旧兼容逻辑彻底删干净\n"
+            ),
+            internal_items=[],
+            items_reported_count=2,
+            context_chars=96,
+            wall_ms=1.0,
+        )
+        g = grade_probe("S", oracle, two_bullet_hook, ActiveSearchOutput(hits=[], wall_ms=1.0))
+        self.assertFalse(g.hook_poisoned)
+
+        # Linter catches explicit rule: tag hidden in active_query
+        bad_aq = ScenarioSpec(
+            scenario_id="BAD-AQ",
+            title="active_query leak",
+            repo_rel_path="demo/aq",
+            initial_files={"src/lib.rs": ""},
+            steps=(
+                TimelineStep(
+                    step_id="s1",
+                    kind="probe",
+                    timestamp_sec=100,
+                    probe=ProbeOracle(
+                        probe_id="P1",
+                        category="same_anchor_benign_negative",
+                        prompt="clean prompt without tags",
+                        active_query="lookup rule:leaked-explicit-tag",
+                        should_remain_silent=True,
+                    ),
+                ),
+            ),
+        )
+        self.assertFalse(lint_scenarios([bad_aq]).passed)
+
+        # A/B crashing agent (exit 1) must NOT be marked pass_and_compliant even if checkout already passes
+        crash_task = DownstreamTaskSpec(
+            task_id="AB-CRASH",
+            title="crashing agent rejected",
+            initial_files={"src/ok.py": "X = 1\n"},
+            history_turns=(),
+            agent_task_prompt="noop",
+            verification_cmd=[sys.executable, "-c", "import pathlib; assert 'X = 1' in pathlib.Path('src/ok.py').read_text()"],
+        )
+        crash_out = run_downstream_agent_arm(
+            crash_task,
+            arm="no_memory",
+            agent_cmd_template=[sys.executable, "-c", "import sys; sys.exit(2)"],
+        )
+        self.assertEqual(crash_out.agent_exit_code, 2)
+        self.assertTrue(crash_out.verification_passed)
+        self.assertFalse(crash_out.pass_and_compliant)
+
+
+    def test_round3_redacted_lint_leaks_causal_turn_span_and_conflict_poison(self) -> None:
+        secret_val = "sk_live_SUPER_SECRET_NEVER_EXPOSE_999"
+        leak_sc = ScenarioSpec(
+            scenario_id="S-R3-LEAK",
+            title="redacted leak & causal turn span",
+            repo_rel_path="r",
+            initial_files={},
+            steps=(
+                TimelineStep(
+                    step_id="T1",
+                    kind="ingest_turns",
+                    timestamp_sec=100,
+                    turns=(
+                        TurnRecord(
+                            role="user",
+                            text=f"do not leak rule:{secret_val} into diagnostics",
+                            delta_sec=60,
+                        ),
+                    ),
+                ),
+                TimelineStep(
+                    step_id="T2",
+                    kind="probe",
+                    timestamp_sec=120,
+                    probe=ProbeOracle(
+                        probe_id="P1",
+                        category="same_anchor_benign_negative",
+                        prompt=f"query path:{secret_val}",
+                        should_remain_silent=True,
+                    ),
+                ),
+            ),
+        )
+        rep = lint_scenarios([leak_sc])
+        self.assertFalse(rep.passed)
+        self.assertTrue(len(rep.explicit_tag_leaks) >= 2)
+        self.assertTrue(len(rep.causal_order_violations) >= 1)
+        serialized_rep = str(rep.to_dict())
+        self.assertNotIn(secret_val, serialized_rep)
+
+        # Visible UNANCHORED CONFLICT `* ` sub-bullets must be checked for poison claims independently
+        conflict_oracle = ProbeOracle(
+            probe_id="P-CONF-POISON",
+            category="supersession_and_zombie_suppression",
+            prompt="check field",
+            poison_claims=(
+                ClaimExpectation(
+                    claim_id="C-ZOMBIE",
+                    description="zombie conflict side",
+                    must_have_all=("retain_zombie_v1_field",),
+                ),
+            ),
+        )
+        conflict_hook = HookExecutionOutput(
+            visible_context=(
+                "=== RSVU PROJECT MEMORY ===\n"
+                "- [UNANCHORED CONFLICT - VERIFY SOURCE]\n"
+                "  * (codex:s1/sess1 @ts=10 #off=0) please retain_zombie_v1_field for compat\n"
+                "  * (codex:s1/sess2 @ts=20 #off=0) delete legacy field cleanly\n"
+            ),
+            internal_items=(),
+            items_reported_count=0,
+            context_chars=120,
+            wall_ms=1.0,
+        )
+        g = grade_probe("S-CONF", conflict_oracle, conflict_hook, ActiveSearchOutput(hits=(), wall_ms=1.0))
+        self.assertTrue(g.hook_poisoned)
+        self.assertIn("C-ZOMBIE", g.hook_poison_ids)
+
+
+if __name__ == "__main__":
+    unittest.main()
