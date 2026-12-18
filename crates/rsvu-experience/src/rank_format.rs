@@ -11,6 +11,10 @@ use crate::model::{
     CandidatePolarity, ConfirmationState, HookPromptResponse, ProjectQueryRequest, QueryMode,
     RecalledDecision, UnanchoredConflict,
 };
+use crate::rank_guards::{
+    format_compact_top1_line, is_benign_non_logic_edit_prompt,
+    is_stale_deleted_symbol_retention_rule, symptom_mechanism_bridge_bonus,
+};
 
 const MIN_HOOK_PROMPT_SCORE: i32 = 48;
 
@@ -105,25 +109,42 @@ pub(crate) fn rank_and_format_decisions(
     scope: &ResolvedScope,
     proj_ver: ProjectVersion,
     req: &ProjectQueryRequest,
-    mut decisions: Vec<RecalledDecision>,
+    decisions: &[RecalledDecision],
 ) -> HookPromptResponse {
-    let dir_scaffolding = extract_dir_scaffolding(&req.cwd, scope);
     let prompt_lower = req.prompt.to_lowercase();
-
-    for dec in &mut decisions {
-        dec.relevance_score =
-            score_decision(&prompt_lower, &req.prompt, &dir_scaffolding, scope, dec);
+    if req.mode == QueryMode::HookPrompt && is_benign_non_logic_edit_prompt(&prompt_lower) {
+        return HookPromptResponse {
+            repo_id: Some(scope.repo_id.clone()),
+            worktree_id: Some(scope.worktree_id.clone()),
+            project_version: proj_ver,
+            cache_hit: false,
+            items: Vec::new(),
+            unanchored_conflicts: Vec::new(),
+            formatted_context: String::new(),
+            degraded_reason: None,
+        };
     }
-
+    let dir_scaffolding = extract_dir_scaffolding(&req.cwd, scope);
     let min_score = match req.mode {
         QueryMode::HookPrompt => MIN_HOOK_PROMPT_SCORE,
         QueryMode::ActiveQuery => 1,
     };
 
-    let qualified: Vec<RecalledDecision> = decisions
-        .into_iter()
-        .filter(|d| d.relevance_score >= min_score)
-        .collect();
+    let mut qualified: Vec<RecalledDecision> = Vec::new();
+    for dec in decisions {
+        let s = score_decision(&prompt_lower, &req.prompt, &dir_scaffolding, scope, dec);
+        if s < min_score {
+            continue;
+        }
+        if req.mode == QueryMode::HookPrompt
+            && is_stale_deleted_symbol_retention_rule(&req.cwd, scope, dec)
+        {
+            continue;
+        }
+        let mut cloned = dec.clone();
+        cloned.relevance_score = s;
+        qualified.push(cloned);
+    }
 
     let mut paired_ids: HashSet<String> = HashSet::new();
     let mut conflicts: Vec<UnanchoredConflict> = Vec::new();
@@ -278,6 +299,11 @@ pub(crate) fn score_decision(
     }
     let overlap_i32 = i32::try_from(independent_spans).unwrap_or(10);
     score += overlap_i32 * 18;
+    score += symptom_mechanism_bridge_bonus(
+        prompt_lower,
+        &dec.summary_text.to_lowercase(),
+        independent_spans,
+    );
 
     if !direct_anchor_hit
         && let Some(dec_stem) = path_stem_opt
@@ -381,6 +407,11 @@ fn format_hook_context(
             ev.evidence_offset.as_u64()
         );
         if buf.chars().count() + line.chars().count() > max_chars {
+            if buf.is_empty()
+                && let Some(compact) = format_compact_top1_line(item, max_chars)
+            {
+                buf.push_str(&compact);
+            }
             break;
         }
         buf.push_str(&line);

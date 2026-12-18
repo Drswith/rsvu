@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rsvu_core::{
     ByteOffset, MessageId, ProjectVersion, QueryFingerprint, RepoId, ResolvedScope, RsvuError,
@@ -19,7 +19,39 @@ use crate::rank_format::rank_and_format_decisions;
 use crate::recall::{RecallQueryRequest, RecallResponse};
 use crate::recall_cache::{CachedRecallEntry, recall_cached_with_conn};
 
-const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_SCOPE_CORPUS_ENTRIES: usize = 64;
+const MAX_SCOPE_CORPUS_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn decode_stored_summary_polarity(raw_summary: String) -> (CandidatePolarity, String) {
+    if let Some(rest) = raw_summary.strip_prefix("[ABANDON] ") {
+        (CandidatePolarity::Abandon, rest.to_owned())
+    } else if let Some(rest) = raw_summary.strip_prefix("[ADOPT] ") {
+        (CandidatePolarity::Adopt, rest.to_owned())
+    } else {
+        (CandidatePolarity::Adopt, raw_summary)
+    }
+}
+
+fn approx_decision_bytes(dec: &RecalledDecision) -> usize {
+    let ev_bytes: usize = dec
+        .evidence
+        .iter()
+        .map(|e| {
+            96 + e.host.len()
+                + e.source_id.as_str().len()
+                + e.session_id.as_str().len()
+                + e.message_id.as_str().len()
+        })
+        .sum();
+    128 + dec.decision_id.len()
+        + dec.topic_key.as_ref().map_or(0, |t| t.as_str().len())
+        + dec.summary_text.len()
+        + ev_bytes
+}
+
+fn approx_corpus_bytes(items: &[RecalledDecision]) -> usize {
+    items.iter().map(approx_decision_bytes).sum()
+}
 
 const SCOPED_ACTIVE_DECISIONS_LOCAL_SQL: &str = "
     SELECT decision_id, scope_kind, topic_key, confirmation_state, summary_text, valid_from
@@ -63,15 +95,32 @@ pub(crate) struct CacheKey {
     pub(crate) query_fingerprint: QueryFingerprint,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ScopeCorpusKey {
+    repo_id: RepoId,
+    worktree_id: WorktreeId,
+    project_version: ProjectVersion,
+    include_global_rules: bool,
+}
+
 #[derive(Debug, Clone)]
-struct CachedEntry {
+struct CachedScopeCorpus {
     policy_versions: GlobalPolicyVersions,
-    response: HookPromptResponse,
+    candidates: Arc<[RecalledDecision]>,
+    approx_bytes: usize,
+    last_used_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct ScopeCorpusStore {
+    entries: HashMap<ScopeCorpusKey, CachedScopeCorpus>,
+    total_bytes: usize,
+    clock: u64,
 }
 
 /// Stateful project experience engine wrapping `StoragePool` or a read-only `Connection`.
 pub struct ProjectExperienceEngine {
-    cache: Mutex<HashMap<CacheKey, CachedEntry>>,
+    cache: Mutex<ScopeCorpusStore>,
     recall_cache: Mutex<HashMap<CacheKey, CachedRecallEntry>>,
     last_privacy_version: Mutex<u64>,
     last_recall_privacy_version: Mutex<u64>,
@@ -89,7 +138,7 @@ impl ProjectExperienceEngine {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(ScopeCorpusStore::default()),
             recall_cache: Mutex::new(HashMap::new()),
             last_privacy_version: Mutex::new(0),
             last_recall_privacy_version: Mutex::new(0),
@@ -189,58 +238,57 @@ impl ProjectExperienceEngine {
         req: &ProjectQueryRequest,
     ) -> Result<(HookPromptResponse, AuditSnapshot), RsvuError> {
         let scope = resolve_scope(&req.cwd)?;
-        let normalized_q = format!(
-            "mode={:?}|glob={}|max={}|chars={}|q={}",
-            req.mode,
-            req.include_global_rules,
-            req.max_items,
-            req.max_context_chars,
-            req.prompt.trim()
-        );
-        let q_fp = QueryFingerprint::compute(
-            &scope.repo_id,
-            &scope.worktree_id,
-            scope.subpath.as_deref(),
-            &normalized_q,
-        );
-
         let global_ver = read_global_versions(conn)?;
         let proj_ver = read_project_version(conn, &scope.repo_id, &scope.worktree_id)?;
 
         if let Ok(mut last_pv) = self.last_privacy_version.lock() {
             if *last_pv != 0
                 && global_ver.privacy_policy_version != *last_pv
-                && let Ok(mut map) = self.cache.lock()
+                && let Ok(mut store) = self.cache.lock()
             {
-                map.clear();
+                store.entries.clear();
+                store.total_bytes = 0;
             }
             *last_pv = global_ver.privacy_policy_version;
         }
 
-        let cache_key = CacheKey {
+        let corpus_key = ScopeCorpusKey {
             repo_id: scope.repo_id.clone(),
             worktree_id: scope.worktree_id.clone(),
             project_version: proj_ver,
-            query_fingerprint: q_fp,
+            include_global_rules: req.include_global_rules,
         };
 
-        if let Ok(map) = self.cache.lock()
-            && let Some(hit) = map.get(&cache_key)
-        {
-            let global_ok = hit.policy_versions.privacy_policy_version
-                == global_ver.privacy_policy_version
-                && hit.policy_versions.extractor_rule_version == global_ver.extractor_rule_version
-                && (!req.include_global_rules
-                    || hit.policy_versions.global_rule_version == global_ver.global_rule_version);
-            if global_ok {
-                let mut out = hit.response.clone();
-                out.cache_hit = true;
-                return Ok((out, AuditSnapshot::default()));
-            }
+        let cached_arc = if let Ok(mut store) = self.cache.lock() {
+            store.clock = store.clock.saturating_add(1);
+            let tick = store.clock;
+            store.entries.get_mut(&corpus_key).and_then(|hit| {
+                let global_ok = hit.policy_versions.privacy_policy_version
+                    == global_ver.privacy_policy_version
+                    && hit.policy_versions.extractor_rule_version
+                        == global_ver.extractor_rule_version
+                    && (!req.include_global_rules
+                        || hit.policy_versions.global_rule_version
+                            == global_ver.global_rule_version);
+                if global_ok {
+                    hit.last_used_seq = tick;
+                    Some(Arc::clone(&hit.candidates))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        if let Some(shared_candidates) = cached_arc {
+            let mut out = rank_and_format_decisions(&scope, proj_ver, req, &shared_candidates);
+            out.cache_hit = true;
+            return Ok((out, AuditSnapshot::default()));
         }
 
         let audit_key = format!("{}:{}", scope.repo_id.as_str(), scope.worktree_id.as_str());
-        let (candidates, rows_scanned) =
+        let (candidates_vec, rows_scanned) =
             load_scoped_active_decisions(conn, &scope, req.include_global_rules)?;
         self.audit.record_reload_and_scan(&audit_key, rows_scanned);
         let mut req_audit = AuditSnapshot::default();
@@ -251,22 +299,53 @@ impl ProjectExperienceEngine {
             .experience_rows_scanned
             .insert(audit_key, rows_scanned);
 
-        let response = rank_and_format_decisions(&scope, proj_ver, req, candidates);
+        let shared_candidates: Arc<[RecalledDecision]> = Arc::from(candidates_vec);
+        let response = rank_and_format_decisions(&scope, proj_ver, req, &shared_candidates);
 
-        if let Ok(mut map) = self.cache.lock() {
-            map.retain(|k, _| {
-                !(k.repo_id == scope.repo_id
+        let entry_bytes = approx_corpus_bytes(&shared_candidates);
+        if entry_bytes <= MAX_SCOPE_CORPUS_BYTES
+            && let Ok(mut store) = self.cache.lock()
+        {
+            let mut reclaimed = 0_usize;
+            store.entries.retain(|k, v| {
+                let stale = k.repo_id == scope.repo_id
                     && k.worktree_id == scope.worktree_id
-                    && k.project_version != proj_ver)
+                    && k.project_version != proj_ver;
+                if stale {
+                    reclaimed = reclaimed.saturating_add(v.approx_bytes);
+                }
+                !stale
             });
-            if map.len() >= MAX_CACHE_ENTRIES {
-                map.clear();
+            store.total_bytes = store.total_bytes.saturating_sub(reclaimed);
+            if let Some(prev) = store.entries.remove(&corpus_key) {
+                store.total_bytes = store.total_bytes.saturating_sub(prev.approx_bytes);
             }
-            map.insert(
-                cache_key,
-                CachedEntry {
+            while !store.entries.is_empty()
+                && (store.entries.len() >= MAX_SCOPE_CORPUS_ENTRIES
+                    || store.total_bytes.saturating_add(entry_bytes) > MAX_SCOPE_CORPUS_BYTES)
+            {
+                let Some(evict_key) = store
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = store.entries.remove(&evict_key) {
+                    store.total_bytes = store.total_bytes.saturating_sub(removed.approx_bytes);
+                }
+            }
+            store.clock = store.clock.saturating_add(1);
+            let tick = store.clock;
+            store.total_bytes = store.total_bytes.saturating_add(entry_bytes);
+            store.entries.insert(
+                corpus_key,
+                CachedScopeCorpus {
                     policy_versions: global_ver,
-                    response: response.clone(),
+                    candidates: shared_candidates,
+                    approx_bytes: entry_bytes,
+                    last_used_seq: tick,
                 },
             );
         }
@@ -381,13 +460,7 @@ pub(crate) fn load_scoped_active_decisions(
         } else {
             ConfirmationState::Inferred
         };
-        let (polarity, clean_summary) = if let Some(rest) = raw_summary.strip_prefix("[ABANDON] ") {
-            (CandidatePolarity::Abandon, rest.to_owned())
-        } else if let Some(rest) = raw_summary.strip_prefix("[ADOPT] ") {
-            (CandidatePolarity::Adopt, rest.to_owned())
-        } else {
-            (CandidatePolarity::Adopt, raw_summary)
-        };
+        let (polarity, clean_summary) = decode_stored_summary_polarity(raw_summary);
         let topic_key = tk_opt
             .as_deref()
             .and_then(|s| TopicKey::from_persisted(s).ok());

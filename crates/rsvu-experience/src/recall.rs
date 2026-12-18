@@ -11,7 +11,9 @@ use rsvu_core::{ByteOffset, RepoId, RsvuError, SessionId, TopicKey, WorktreeId, 
 use rsvu_ingest::tokenize_code_zh;
 use rsvu_sqlite_ffi::Fts5TokenizeMode;
 
-use crate::model::{ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision};
+use crate::model::{
+    CandidatePolarity, ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision,
+};
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
 use crate::recall_candidates::append_message_candidates;
 use crate::recall_format::normalize_harness_alias;
@@ -65,6 +67,9 @@ pub struct RecallHit {
     pub topic_key: Option<TopicKey>,
     /// `"confirmed"`, `"inferred"`, or `"history"`.
     pub confirmation_state: String,
+    /// Structured decision stance (`Some(Adopt | Abandon)` for `Decision` hits, `None` for `Message`).
+    #[serde(default)]
+    pub polarity: Option<CandidatePolarity>,
     /// Host producing the primary evidence (`"codex"`, `"cursor"`, `"rsvu-note"`, ...).
     pub host: String,
     /// Session identifier of the primary evidence.
@@ -263,6 +268,7 @@ pub(crate) fn recall_with_conn_internal(
                 scope_kind: Some(tier_str.to_owned()),
                 topic_key: dec.topic_key,
                 confirmation_state: conf_str.to_owned(),
+                polarity: Some(dec.polarity),
                 host: primary_ev.host.clone(),
                 session_id: primary_ev.session_id.clone(),
                 created_at: ts,
