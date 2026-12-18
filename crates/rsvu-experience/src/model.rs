@@ -39,6 +39,17 @@ impl Default for WindowBudget {
 }
 
 impl WindowBudget {
+    /// Effective turn horizon used identically across command-retry suppression, window lookback,
+    /// and segmented offline catch-up context loading so online, offline, and full rebuild match.
+    #[must_use]
+    pub const fn effective_action_horizon_turns(self) -> u32 {
+        if self.max_candidate_span_turns > 16 {
+            self.max_candidate_span_turns
+        } else {
+            16
+        }
+    }
+
     /// Effective minimum turn lookback ensuring multi-turn spans never split across the freeze boundary.
     #[must_use]
     pub fn effective_lookback_turns(self) -> u32 {

@@ -1,6 +1,6 @@
 //! SQLite topic superseding, version invalidation, and human formatters for `rsvu note` (`DRS-213`).
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use rsvu_core::{RepoId, RsvuError, WorktreeId};
 
@@ -59,33 +59,54 @@ pub(crate) fn supersede_matching_topic_in_tx(
     new_decision_id: &str,
     now_unix: i64,
 ) -> Result<(), RsvuError> {
-    match scope_kind {
+    let newer_head: Option<(String, i64)> = match scope_kind {
         NoteScopeKind::Global => {
             tx.execute(
                 "UPDATE decisions
                  SET status = 'superseded', superseded_by = ?1, valid_until = ?2
                  WHERE scope_kind = 'global' AND topic_key = ?3 AND status = 'active'
-                   AND decision_id != ?1",
+                   AND decision_id != ?1 AND valid_from <= ?2",
                 params![new_decision_id, now_unix, topic_key],
             )
             .map_err(map_tx_err)?;
+            tx.query_row(
+                "SELECT decision_id, valid_from FROM decisions
+                 WHERE scope_kind = 'global' AND topic_key = ?1 AND decision_id != ?2
+                   AND valid_from > ?3
+                 ORDER BY valid_from ASC, decision_id ASC LIMIT 1",
+                params![topic_key, new_decision_id, now_unix],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_tx_err)?
         }
         NoteScopeKind::Repo => {
             tx.execute(
                 "UPDATE decisions
                  SET status = 'superseded', superseded_by = ?1, valid_until = ?2
                  WHERE repo_id = ?3 AND scope_kind = 'repo' AND topic_key = ?4
-                   AND status = 'active' AND decision_id != ?1",
+                   AND status = 'active' AND decision_id != ?1 AND valid_from <= ?2",
                 params![new_decision_id, now_unix, repo_id.as_str(), topic_key],
             )
             .map_err(map_tx_err)?;
+            tx.query_row(
+                "SELECT decision_id, valid_from FROM decisions
+                 WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2
+                   AND decision_id != ?3 AND valid_from > ?4
+                 ORDER BY valid_from ASC, decision_id ASC LIMIT 1",
+                params![repo_id.as_str(), topic_key, new_decision_id, now_unix],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_tx_err)?
         }
         NoteScopeKind::Worktree => {
             tx.execute(
                 "UPDATE decisions
                  SET status = 'superseded', superseded_by = ?1, valid_until = ?2
                  WHERE repo_id = ?3 AND scope_kind = 'worktree' AND worktree_id = ?4
-                   AND topic_key = ?5 AND status = 'active' AND decision_id != ?1",
+                   AND topic_key = ?5 AND status = 'active' AND decision_id != ?1
+                   AND valid_from <= ?2",
                 params![
                     new_decision_id,
                     now_unix,
@@ -95,7 +116,33 @@ pub(crate) fn supersede_matching_topic_in_tx(
                 ],
             )
             .map_err(map_tx_err)?;
+            tx.query_row(
+                "SELECT decision_id, valid_from FROM decisions
+                 WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2
+                   AND topic_key = ?3 AND decision_id != ?4 AND valid_from > ?5
+                 ORDER BY valid_from ASC, decision_id ASC LIMIT 1",
+                params![
+                    repo_id.as_str(),
+                    worktree_id.as_str(),
+                    topic_key,
+                    new_decision_id,
+                    now_unix
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_tx_err)?
         }
+    };
+
+    if let Some((newer_id, newer_vf)) = newer_head {
+        tx.execute(
+            "UPDATE decisions
+             SET status = 'superseded', superseded_by = ?1, valid_until = ?2
+             WHERE decision_id = ?3",
+            params![newer_id, newer_vf, new_decision_id],
+        )
+        .map_err(map_tx_err)?;
     }
     Ok(())
 }

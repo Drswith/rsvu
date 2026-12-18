@@ -8,6 +8,9 @@ use crate::anchor_extract::{
     resolve_anaphor_topic_key,
 };
 use crate::model::{CandidatePolarity, ConfirmationState, ExtractedCandidate, WindowBudget};
+use crate::stance_rules::{
+    classify_directive_stance, is_non_rule_trap, resolve_colloquial_option_choice,
+};
 
 /// Structured action attached to a turn read from `actions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,135 +53,6 @@ pub struct TurnInput {
     /// Coding actions recorded at this turn.
     pub actions: Vec<TurnActionInput>,
 }
-
-const RESTORE_MARKERS: &[&str] = &[
-    "恢复使用",
-    "明确恢复",
-    "正式恢复",
-    "重新启用",
-    "恢复方案",
-    "恢复采用",
-    "改回使用",
-    "复测后确认",
-    "跨会话复核确认",
-    "restore plan",
-    "re-enable",
-    "adopt approach",
-];
-
-const EXPLICIT_ADOPT_MARKERS: &[&str] = &[
-    "确认规则",
-    "确认符号规则",
-    "确认配置",
-    "确认提交门禁",
-    "确认自定义",
-    "确认本仓库规则",
-    "确认项目",
-    "确认导出",
-    "确认子包",
-    "确认 ",
-    "拍板确认",
-    "补充确认",
-    "确认：",
-    "确认:",
-    "正式推翻",
-    "正式取代",
-    "统一以",
-    "统一使用",
-    "统一采用",
-    "统一设置",
-    "全局约定",
-    "项目约定",
-    "明确规则",
-    "决定采用",
-    "切换为方案",
-    "必须使用",
-    "必须校验",
-    "必须改用",
-    "必须返回",
-    "必须设置",
-    "必须采用",
-    "必须遵循",
-    "canonical rule",
-    "always use",
-    "must always",
-];
-
-const CONFIRMED_CUE_MARKERS: &[&str] = &[
-    "以后",
-    "必须遵循",
-    "强制要求",
-    "永久放弃",
-    "严禁",
-    "正式",
-    "确认",
-    "明确恢复",
-];
-
-const ABANDON_MARKERS: &[&str] = &[
-    "放弃方案",
-    "曾放弃",
-    "暂时放弃",
-    "不再使用",
-    "停止使用",
-    "禁止使用",
-    "严禁使用",
-    "废弃方案",
-    "abandon ",
-    "deprecate ",
-    "do not use ",
-    "forbid using ",
-];
-
-const QUOTE_ATTRIBUTION_MARKERS: &[&str] = &[
-    "同事说",
-    "同事之前",
-    "别人建议",
-    "有人说",
-    "有人建议",
-    "引用别人",
-    "引用外部",
-    "之前有人提过",
-    "colleague said",
-    "someone suggested",
-];
-
-const NEGATED_BAN_MARKERS: &[&str] = &[
-    "并不是禁止",
-    "不是禁止",
-    "并不是不能用",
-    "不是不能用",
-    "不是要放弃",
-    "并非放弃",
-    "不是放弃",
-    "不要误以为禁止",
-    "别把它记成",
-    "第三方旧文",
-    "旧文误传",
-    "只是暂缓",
-    "not forbidden",
-    "not abandoned",
-];
-
-const PENDING_OR_SPECULATIVE_MARKERS: &[&str] = &[
-    "未确认",
-    "尚未确认",
-    "没有确认",
-    "未拍板",
-    "尚未拍板",
-    "没有拍板",
-    "请确认",
-    "待确认",
-    "求确认",
-    "需确认",
-    "是否确认",
-    "能否确认",
-    "确认一下",
-    "确认吗",
-    "顺便问一句",
-    "随口猜测",
-    "猜测一下",
-];
 
 /// Deterministically truncates oversized tool outputs to `max_bytes` (50% head + 50% tail on UTF-8 boundaries).
 ///
@@ -226,15 +100,7 @@ pub fn truncate_tool_output(raw: &str, max_bytes: usize) -> String {
 ///     turn_seq: TurnSeq::new(1),
 ///     role: "user".to_owned(),
 ///     redacted_content: "把订单状态改为待验证".to_owned(),
-///     byte_offset: ByteOffset::new(0),
-///     created_at: 1_700_000_000,
-///     actions: Vec::new(),
-/// };
-/// let out = analyze_turn_slice(&[routine], TurnSeq::new(1), RuleVersion::new(1)?, WindowBudget::default());
-/// assert!(out.is_empty(), "routine state mutation must not emit an abandonment candidate");
-/// # Ok(())
-/// # }
-/// ```
+///     byte_offset: ByteOffset::new(0),\n///     created_at: 1_700_000_000,\n///     actions: Vec::new(),\n/// };\n/// let out = analyze_turn_slice(&[routine], TurnSeq::new(1), RuleVersion::new(1)?, WindowBudget::default());\n/// assert!(out.is_empty(), "routine state mutation must not emit an abandonment candidate");\n/// # Ok(())\n/// # }\n/// ```
 #[must_use]
 pub fn analyze_turn_slice(
     turns: &[TurnInput],
@@ -249,15 +115,13 @@ pub fn analyze_turn_slice(
             continue;
         }
 
-        if let Some(cmd_cand) = evaluate_command_actions(
+        out.extend(evaluate_command_actions(
             turns,
             idx,
             turn,
             rule_version,
-            budget.max_candidate_span_turns,
-        ) {
-            out.push(cmd_cand);
-        }
+            budget.effective_action_horizon_turns(),
+        ));
 
         let bounded_body = if turn.role == "tool" {
             truncate_tool_output(&turn.redacted_content, budget.max_tool_output_bytes)
@@ -270,6 +134,30 @@ pub fn analyze_turn_slice(
             || is_non_rule_trap(&stripped)
             || has_reverted_edit_in_span(turns, idx, budget.max_candidate_span_turns)
         {
+            continue;
+        }
+
+        if turn.role == "user"
+            && let Some((opt_topic, opt_claim)) = resolve_colloquial_option_choice(
+                turns,
+                idx,
+                &stripped,
+                budget.max_candidate_span_turns,
+            )
+        {
+            out.push(ExtractedCandidate {
+                turn_seq: turn.turn_seq,
+                end_turn_seq: turn.turn_seq,
+                message_id: turn.message_id.clone(),
+                evidence_offset: turn.byte_offset,
+                rule_version,
+                confirmation: ConfirmationState::Confirmed,
+                polarity: CandidatePolarity::Adopt,
+                confidence: 92,
+                topic_key: opt_topic,
+                claim_text: compact_claim(&opt_claim),
+                created_at: turn.created_at,
+            });
             continue;
         }
 
@@ -332,104 +220,4 @@ fn strip_markdown_blockquotes(text: &str) -> String {
         .filter(|line| !line.trim_start().starts_with('>'))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn is_non_rule_trap(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    if NEGATED_BAN_MARKERS.iter().any(|m| lower.contains(m))
-        || PENDING_OR_SPECULATIVE_MARKERS
-            .iter()
-            .any(|m| lower.contains(m))
-    {
-        return true;
-    }
-    let is_question = text.trim_end().ends_with('？') || text.trim_end().ends_with('?');
-    if is_question {
-        return true;
-    }
-    let has_attribution = QUOTE_ATTRIBUTION_MARKERS.iter().any(|m| lower.contains(m));
-    let has_quotes = (text.contains('“') && text.contains('”'))
-        || (text.contains('「') && text.contains('」'))
-        || text.matches('"').count() >= 2
-        || text.matches('\'').count() >= 2;
-    has_attribution && has_quotes
-}
-
-fn classify_directive_stance(
-    turns: &[TurnInput],
-    idx: usize,
-    role: &str,
-    text: &str,
-    has_direct_anchor: bool,
-    max_span: u32,
-) -> Option<(ConfirmationState, CandidatePolarity, u8, TurnSeq)> {
-    let lower = text.to_lowercase();
-    let base_seq = turns[idx].turn_seq;
-
-    let is_restore = RESTORE_MARKERS.iter().any(|m| lower.contains(m));
-    let has_anchored_rule = has_direct_anchor
-        && ["不静默", "直接转", "固定为", "允许读取", "必须"]
-            .iter()
-            .any(|m| lower.contains(m));
-    let has_explicit_adopt_phrase = EXPLICIT_ADOPT_MARKERS.iter().any(|m| lower.contains(m));
-    let is_explicit_adopt = has_anchored_rule || has_explicit_adopt_phrase;
-    let has_confirmed_cue = CONFIRMED_CUE_MARKERS.iter().any(|m| lower.contains(m));
-    let is_abandon = ABANDON_MARKERS.iter().any(|m| lower.contains(m));
-    let pure_abandon = is_abandon && !has_explicit_adopt_phrase && !has_anchored_rule;
-
-    if role == "user" {
-        if is_restore {
-            let confirmed = is_explicit_adopt || has_confirmed_cue;
-            let state = if confirmed {
-                ConfirmationState::Confirmed
-            } else {
-                ConfirmationState::Inferred
-            };
-            return Some((
-                state,
-                CandidatePolarity::Adopt,
-                if confirmed { 95 } else { 88 },
-                base_seq,
-            ));
-        }
-        if pure_abandon {
-            let state = if has_confirmed_cue {
-                ConfirmationState::Confirmed
-            } else {
-                ConfirmationState::Inferred
-            };
-            return Some((state, CandidatePolarity::Abandon, 85, base_seq));
-        }
-        if is_explicit_adopt {
-            return Some((
-                ConfirmationState::Confirmed,
-                CandidatePolarity::Adopt,
-                95,
-                base_seq,
-            ));
-        }
-        return None;
-    }
-
-    if role == "assistant" && (is_restore || is_abandon) {
-        let max_end = base_seq.as_u32().saturating_add(max_span);
-        for next in turns.iter().skip(idx + 1) {
-            if next.turn_seq.as_u32() > max_end {
-                break;
-            }
-            if next
-                .actions
-                .iter()
-                .any(|a| !a.reverted && a.exit_code.unwrap_or(0) == 0)
-            {
-                let pol = if is_restore {
-                    CandidatePolarity::Adopt
-                } else {
-                    CandidatePolarity::Abandon
-                };
-                return Some((ConfirmationState::Inferred, pol, 70, next.turn_seq));
-            }
-        }
-    }
-    None
 }
