@@ -326,6 +326,8 @@ pub(crate) fn is_boolean_flag(flag: &str) -> bool {
             | "--from-deja"
             | "--rollback"
             | "--skip-sync"
+            | "--no-guidance"
+            | "--with-guidance"
             | "--strict"
             | "--require-daemon"
             | "-h"

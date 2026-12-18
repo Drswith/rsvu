@@ -11,9 +11,11 @@ pub(crate) fn evaluate_command_actions(
     idx: usize,
     turn: &TurnInput,
     rule_version: RuleVersion,
-    max_span: u32,
-) -> Option<ExtractedCandidate> {
-    let max_end = turn.turn_seq.as_u32().saturating_add(max_span);
+    retry_span: u32,
+) -> Vec<ExtractedCandidate> {
+    let retry_horizon = turn.turn_seq.as_u32().saturating_add(retry_span);
+    let mut emitted = Vec::new();
+
     for (act_idx, act) in turn.actions.iter().enumerate() {
         if act.action_kind != "command" || act.exit_code.is_none_or(|c| c == 0) {
             continue;
@@ -40,14 +42,14 @@ pub(crate) fn evaluate_command_actions(
             || turns
                 .iter()
                 .skip(idx + 1)
-                .take_while(|t| t.turn_seq.as_u32() <= max_end)
+                .take_while(|t| t.turn_seq.as_u32() <= retry_horizon)
                 .flat_map(|t| t.actions.iter())
                 .any(is_retry_ok)
         {
             continue;
         }
 
-        return Some(ExtractedCandidate {
+        emitted.push(ExtractedCandidate {
             turn_seq: turn.turn_seq,
             end_turn_seq: turn.turn_seq,
             message_id: turn.message_id.clone(),
@@ -61,7 +63,7 @@ pub(crate) fn evaluate_command_actions(
             created_at: act.created_at,
         });
     }
-    None
+    emitted
 }
 
 pub(crate) fn has_reverted_edit_in_span(turns: &[TurnInput], idx: usize, max_span: u32) -> bool {

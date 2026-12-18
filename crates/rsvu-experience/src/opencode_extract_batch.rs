@@ -55,8 +55,12 @@ pub(crate) fn apply_opencode_batch_on_conn(
     budget: WindowBudget,
     rule_version: RuleVersion,
 ) -> Result<OpencodeBatchStats, RsvuError> {
-    let turn_windows =
-        collect_batch_turn_windows(conn, source_id, changes, budget.max_candidate_span_turns)?;
+    let turn_windows = collect_batch_turn_windows(
+        conn,
+        source_id,
+        changes,
+        budget.effective_action_horizon_turns(),
+    )?;
     let pre_topics =
         collect_turn_window_candidate_topics(conn, OPENCODE_HOST, source_id, &turn_windows)?;
     let mut next_seq_cache: BTreeMap<String, u32> = BTreeMap::new();

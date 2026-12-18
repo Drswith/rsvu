@@ -39,36 +39,73 @@ pub(crate) fn compute_window_start_seq(
         return Ok(TurnSeq::new(0));
     }
 
+    let span = budget.max_candidate_span_turns;
+    let action_horizon = budget.effective_action_horizon_turns();
     let mut start = match mode {
-        IngestExtractMode::PrefixPenetratingRecompute { from_turn } => from_turn,
-        IngestExtractMode::OfflineCatchup { .. } => {
-            appended_min_seq.window_start(budget.max_candidate_span_turns)
+        IngestExtractMode::PrefixPenetratingRecompute { from_turn } => {
+            from_turn.window_start(action_horizon)
         }
+        IngestExtractMode::OfflineCatchup { .. } => appended_min_seq.window_start(span),
         IngestExtractMode::OnlineAppend => {
             let lookback = budget.effective_lookback_turns();
             appended_min_seq
-                .window_start(budget.max_candidate_span_turns)
+                .window_start(span)
                 .min(latest_seq.window_start(lookback))
         }
     };
+
+    let retry_floor = appended_min_seq.window_start(action_horizon);
+    if retry_floor < start {
+        let (src_s, sid_s, rep_s, wt_s) = (
+            source_id.as_str(),
+            session_id.as_str(),
+            repo_id.as_str(),
+            worktree_id.as_str(),
+        );
+        let (lo_i64, hi_i64) = (retry_floor.to_sqlite_i64(), start.to_sqlite_i64());
+        let prior_cmd_sql = "SELECT MIN(seq) FROM (
+            SELECT MIN(turn_seq) AS seq FROM experience_candidates
+             WHERE host=?1 AND source_id=?2 AND session_id=?3 AND repo_id=?4 AND worktree_id=?5
+               AND turn_seq>=?6 AND turn_seq<?7 AND topic_key LIKE 'cmd:%'
+            UNION ALL
+            SELECT MIN(turn_seq) AS seq FROM actions
+             WHERE host=?1 AND source_id=?2 AND session_id=?3 AND repo_id=?4 AND worktree_id=?5
+               AND turn_seq>=?6 AND turn_seq<?7 AND action_kind='command' AND COALESCE(exit_code,0)!=0)";
+        let cmd_prior_min: Option<i64> = tx
+            .query_row(
+                prior_cmd_sql,
+                params![host, src_s, sid_s, rep_s, wt_s, lo_i64, hi_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_tx_err)?
+            .flatten();
+        if let Some(cmd_raw) = cmd_prior_min {
+            let cmd_seq = TurnSeq::from_sqlite_i64(cmd_raw)?;
+            if cmd_seq < start {
+                start = cmd_seq.window_start(span);
+            }
+        }
+    }
 
     loop {
         if start.as_u32() == 0 {
             break;
         }
+        let cur_i64 = start.to_sqlite_i64();
+        let straddling_sql = "SELECT MIN(turn_seq) FROM experience_candidates
+            WHERE host=?1 AND source_id=?2 AND session_id=?3 AND repo_id=?4 AND worktree_id=?5
+              AND turn_seq<?6 AND end_turn_seq>=?6";
         let straddling_min: Option<i64> = tx
             .query_row(
-                "SELECT MIN(turn_seq) FROM experience_candidates
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-                   AND repo_id = ?4 AND worktree_id = ?5
-                   AND turn_seq < ?6 AND end_turn_seq >= ?6",
+                straddling_sql,
                 params![
                     host,
                     source_id.as_str(),
                     session_id.as_str(),
                     repo_id.as_str(),
                     worktree_id.as_str(),
-                    start.to_sqlite_i64()
+                    cur_i64
                 ],
                 |r| r.get(0),
             )
@@ -83,7 +120,7 @@ pub(crate) fn compute_window_start_seq(
         if earlier >= start {
             break;
         }
-        start = earlier.window_start(budget.max_candidate_span_turns);
+        start = earlier.window_start(span);
     }
 
     Ok(start)

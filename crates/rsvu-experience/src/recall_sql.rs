@@ -8,9 +8,7 @@ use rsvu_core::{
     WorktreeId,
 };
 
-use crate::model::{
-    CandidatePolarity, ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision,
-};
+use crate::model::{ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision};
 use crate::search_fts::map_fts_sql_err;
 
 const CROSS_PROJECT_DECISION_LIMIT: i64 = 512;
@@ -147,15 +145,17 @@ pub(crate) fn load_bounded_cross_project_decisions(
         } else {
             ConfirmationState::Inferred
         };
+        let (polarity, clean_summary) =
+            crate::query_cache::decode_stored_summary_polarity(raw_summary);
         let dec = RecalledDecision {
             decision_id: did,
             scope: d_scope,
             confirmation,
-            polarity: CandidatePolarity::Adopt,
+            polarity,
             topic_key: tk_opt
                 .as_deref()
                 .and_then(|s| TopicKey::from_persisted(s).ok()),
-            summary_text: raw_summary,
+            summary_text: clean_summary,
             relevance_score: 0,
             evidence,
         };

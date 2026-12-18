@@ -12,6 +12,7 @@ mod cutover_backup;
 mod cutover_cmds;
 mod cutover_grok;
 mod cutover_grok_toml;
+mod cutover_guidance;
 mod cutover_hooks;
 mod cutover_toml;
 mod cutover_transform;

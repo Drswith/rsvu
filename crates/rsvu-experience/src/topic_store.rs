@@ -57,9 +57,7 @@ pub(crate) enum ChainStep {
 }
 
 fn is_supersession_override(claim: &str) -> bool {
-    ["正式推翻", "正式取代", "改为", "切换为"]
-        .iter()
-        .any(|m| claim.contains(m))
+    crate::topic_orthogonality::is_explicit_override_claim(claim)
 }
 
 pub(crate) fn classify_chain_step(

@@ -294,9 +294,24 @@ pub(crate) fn canonical_command_head(cmd: &str) -> &str {
     if (first == "cargo" || first == "git")
         && let Some(sub) = iter.next()
     {
-        let end_offset = (sub.as_ptr() as usize)
+        let mut end_offset = (sub.as_ptr() as usize)
             .saturating_sub(trimmed.as_ptr() as usize)
             .saturating_add(sub.len());
+        if first == "cargo"
+            && matches!(sub, "test" | "bench")
+            && let Some(target_arg) = iter.next()
+            && !target_arg.starts_with('-')
+            && target_arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '/' | '.' | '-'))
+        {
+            let target_end = (target_arg.as_ptr() as usize)
+                .saturating_sub(trimmed.as_ptr() as usize)
+                .saturating_add(target_arg.len());
+            if target_end <= trimmed.len() {
+                end_offset = target_end;
+            }
+        }
         if end_offset <= trimmed.len() {
             return &trimmed[..end_offset];
         }
@@ -304,11 +319,77 @@ pub(crate) fn canonical_command_head(cmd: &str) -> &str {
     first
 }
 
+const DIRECTIVE_CLAIM_CUES: &[&str] = &[
+    "确认：",
+    "确认:",
+    "确认规则",
+    "拍板",
+    "必须",
+    "严禁",
+    "禁止",
+    "不允许",
+    "一律",
+    "统一以",
+    "统一使用",
+    "彻底删",
+    "正式恢复",
+    "恢复使用",
+    "放弃方案",
+    "定位到",
+    "死锁根因",
+    "root cause",
+    "let's go with",
+    "settled on",
+    "revert to",
+    "do not use",
+    "always use",
+    "must always",
+];
+
 pub(crate) fn compact_claim(text: &str) -> String {
-    let single_line: String = text
+    let collapsed: String = text
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .take(220)
         .collect();
-    single_line.trim().to_owned()
+    let trimmed = collapsed.trim();
+    if trimmed.chars().count() <= 200 {
+        return trimmed.to_owned();
+    }
+
+    let clauses: Vec<&str> = text
+        .split(['\n', '\r', '。', '；'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clauses.len() >= 2 {
+        let directive_clauses: Vec<&str> = clauses
+            .iter()
+            .copied()
+            .filter(|cl| {
+                let low = cl.to_lowercase();
+                DIRECTIVE_CLAIM_CUES.iter().any(|cue| low.contains(cue))
+            })
+            .collect();
+        if !directive_clauses.is_empty() && directive_clauses.len() < clauses.len() {
+            let joined = directive_clauses.join("。");
+            let count = joined.chars().count();
+            if count <= 210 {
+                return joined;
+            }
+            let skip = count.saturating_sub(210);
+            return joined
+                .chars()
+                .skip(skip)
+                .collect::<String>()
+                .trim()
+                .to_owned();
+        }
+    }
+
+    trimmed
+        .chars()
+        .take(220)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }

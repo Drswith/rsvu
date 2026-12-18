@@ -1,16 +1,21 @@
-//! Interactive / scripted one-command setup and rollback wizard (`rsvu setup`, `DRS-216`).
+//! Interactive / scripted one-command setup, agent guidance installation, and rollback (`rsvu setup` / `rsvu install`).
 
 use std::ffi::OsString;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsvu_core::RsvuError;
 
+use crate::cutover_backup::{ensure_existing_real_dir, load_and_verify_manifest};
+use crate::cutover_cmds::{CutoverRollbackReport, execute_rollback_for_client};
+use crate::cutover_transform::{ClientKind, inspect_client_dir};
+
 use crate::cli_context::write_text_stdout;
 use crate::legacy_cmds::{parse_repeated_path_flags, parse_repeated_str_flags};
 use crate::query_cmds::{has_flag, parse_memory_profile_flag, parse_path_flag, write_json_stdout};
 use crate::setup_ops::{
     SetupReport, SetupRunConfig, apply_clients_transactional, execute_setup_db_and_sync,
-    preview_clients_cutover, preview_legacy_migration, rollback_clients, run_isolation_preflight,
+    preview_clients_cutover, preview_legacy_migration, resolve_client_dir_or_err,
+    run_isolation_preflight,
 };
 use crate::setup_paths::{
     SetupResolvedPaths, detect_clients_with_backups, detect_present_client_dirs, parse_abs_opt,
@@ -18,14 +23,15 @@ use crate::setup_paths::{
 };
 use crate::sync_cmd::parse_sync_options;
 
-pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
+pub(crate) fn run_setup_with_verb(verb: &str, flags: &[OsString]) -> Result<(), RsvuError> {
     if crate::cli_help::has_help_flag(flags) {
-        return crate::cli_help::write_setup_help();
+        return crate::cli_help::write_setup_help_for_verb(verb);
     }
     let rollback = has_flag(flags, "--rollback");
     let dry_run = has_flag(flags, "--dry-run");
     let from_deja = has_flag(flags, "--from-deja");
     let skip_sync = has_flag(flags, "--skip-sync");
+    let include_guidance = !has_flag(flags, "--no-guidance");
     let json_mode = has_flag(flags, "--json");
     let memory_profile = parse_memory_profile_flag(flags)?;
 
@@ -53,6 +59,7 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
             dry_run,
             rollback: true,
             from_deja,
+            guidance_enabled: include_guidance,
             db_path: paths.db_path.to_string_lossy().into_owned(),
             runtime_dir: paths.runtime_dir.to_string_lossy().into_owned(),
             backup_root: paths.backup_root.to_string_lossy().into_owned(),
@@ -65,7 +72,7 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
             clients: Vec::new(),
             rollbacks,
         };
-        return emit_setup_report(&report, json_mode);
+        return emit_setup_report(verb, &report, json_mode);
     }
 
     let targets = selected_opt.unwrap_or_else(|| detect_present_client_dirs(&paths));
@@ -92,6 +99,7 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
         from_deja,
         dry_run,
         skip_sync,
+        include_guidance,
         json_mode,
         explicit_clients,
         memory_profile,
@@ -123,11 +131,17 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
                 &cfg.sync_opts,
             )?)
         };
-        let clients = preview_clients_cutover(&paths, &targets, cfg.project_cwd.as_deref())?;
+        let clients = preview_clients_cutover(
+            &paths,
+            &targets,
+            cfg.project_cwd.as_deref(),
+            cfg.include_guidance,
+        )?;
         let report = SetupReport {
             dry_run: true,
             rollback: false,
             from_deja: cfg.from_deja,
+            guidance_enabled: cfg.include_guidance,
             db_path: paths.db_path.to_string_lossy().into_owned(),
             runtime_dir: paths.runtime_dir.to_string_lossy().into_owned(),
             backup_root: paths.backup_root.to_string_lossy().into_owned(),
@@ -140,13 +154,14 @@ pub(crate) fn run_setup(flags: &[OsString]) -> Result<(), RsvuError> {
             clients,
             rollbacks: Vec::new(),
         };
-        return emit_setup_report(&report, cfg.json_mode);
+        return emit_setup_report(verb, &report, cfg.json_mode);
     }
 
-    execute_live_setup(&paths, &cfg, isolation, &targets)
+    execute_live_setup(verb, &paths, &cfg, isolation, &targets)
 }
 
 fn execute_live_setup(
+    verb: &str,
     paths: &SetupResolvedPaths,
     cfg: &SetupRunConfig,
     isolation: crate::legacy_cmds::IsolationReport,
@@ -158,11 +173,13 @@ fn execute_live_setup(
         targets,
         cfg.explicit_clients,
         cfg.project_cwd.as_deref(),
+        cfg.include_guidance,
     )?;
     let report = SetupReport {
         dry_run: false,
         rollback: false,
         from_deja: cfg.from_deja,
+        guidance_enabled: cfg.include_guidance,
         db_path: paths.db_path.to_string_lossy().into_owned(),
         runtime_dir: paths.runtime_dir.to_string_lossy().into_owned(),
         backup_root: paths.backup_root.to_string_lossy().into_owned(),
@@ -175,10 +192,10 @@ fn execute_live_setup(
         clients,
         rollbacks: Vec::new(),
     };
-    emit_setup_report(&report, cfg.json_mode)
+    emit_setup_report(verb, &report, cfg.json_mode)
 }
 
-fn emit_setup_report(report: &SetupReport, json_mode: bool) -> Result<(), RsvuError> {
+fn emit_setup_report(verb: &str, report: &SetupReport, json_mode: bool) -> Result<(), RsvuError> {
     if json_mode {
         return write_json_stdout(report);
     }
@@ -191,8 +208,8 @@ fn emit_setup_report(report: &SetupReport, json_mode: bool) -> Result<(), RsvuEr
         "apply"
     };
     out.push_str(&format!(
-        "rsvu setup ({mode}): isolated={} from_deja={} db={}\n",
-        report.isolation.isolated, report.from_deja, report.db_path
+        "rsvu {verb} ({mode}): isolated={} from_deja={} guidance={} db={}\n",
+        report.isolation.isolated, report.from_deja, report.guidance_enabled, report.db_path
     ));
     if let Some(lp) = &report.legacy_preview {
         out.push_str(&format!(
@@ -223,8 +240,13 @@ fn emit_setup_report(report: &SetupReport, json_mode: bool) -> Result<(), RsvuEr
     }
     for c in &report.clients {
         out.push_str(&format!(
-            "  client {}: written={} removed={} idempotent={}\n",
-            c.client, c.files_written, c.files_removed, c.idempotent_reapply
+            "  client {}: written={} removed={} guidance={} ({}) idempotent={}\n",
+            c.client,
+            c.files_written,
+            c.files_removed,
+            c.guidance_active,
+            c.guidance_file,
+            c.idempotent_reapply
         ));
     }
     for r in &report.rollbacks {
@@ -234,4 +256,35 @@ fn emit_setup_report(report: &SetupReport, json_mode: bool) -> Result<(), RsvuEr
         ));
     }
     write_text_stdout(&out)
+}
+
+fn rollback_clients(
+    paths: &SetupResolvedPaths,
+    targets: &[ClientKind],
+    dry_run: bool,
+) -> Result<Vec<CutoverRollbackReport>, RsvuError> {
+    let mut reports = Vec::with_capacity(targets.len());
+    for &client in targets {
+        let client_dir = resolve_client_dir_or_err(paths, client)?;
+        ensure_existing_real_dir("--client-dir", client_dir)?;
+        let backup_dir = paths.backup_dir_for(client);
+        if dry_run {
+            let (manifest, _) = load_and_verify_manifest(client, client_dir, &backup_dir)?;
+            let audit = inspect_client_dir(client, client_dir)?;
+            reports.push(CutoverRollbackReport {
+                client: client.as_str().to_owned(),
+                files_restored: manifest.files.iter().filter(|f| f.existed).count(),
+                files_removed: manifest.files.iter().filter(|f| !f.existed).count(),
+                all_sha256_matched: true,
+                audit,
+            });
+        } else {
+            reports.push(execute_rollback_for_client(
+                client,
+                client_dir,
+                &backup_dir,
+            )?);
+        }
+    }
+    Ok(reports)
 }

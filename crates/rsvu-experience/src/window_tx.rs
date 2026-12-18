@@ -407,8 +407,9 @@ pub(crate) fn recompute_session_segment_in_tx(
         .map_err(map_tx_err)?;
 
     let load_from = window_start.window_start(budget.max_candidate_span_turns);
-    let load_to = window_end_inclusive
-        .map(|e| TurnSeq::new(e.as_u32().saturating_add(budget.max_candidate_span_turns)));
+    let forward_horizon = budget.effective_action_horizon_turns();
+    let load_to =
+        window_end_inclusive.map(|e| TurnSeq::new(e.as_u32().saturating_add(forward_horizon)));
     let turns = load_window_turns(
         tx,
         host,

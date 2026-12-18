@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 
 /// Cancellation state shared between a worker thread and the connection monitor loop.
 pub(crate) struct InFlightEntry {
-    pub cancel: AtomicBool,
+    pub cancel: Arc<AtomicBool>,
     interrupt: Mutex<Option<InterruptHandle>>,
 }
 
 impl InFlightEntry {
     fn new() -> Self {
         Self {
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             interrupt: Mutex::new(None),
         }
     }

@@ -1,0 +1,162 @@
+"""Anti-Goodhart blind-corpus linter preventing synthetic/frozen oracle leakage."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from .schema import ScenarioSpec
+
+EXPLICIT_TAG_RE = re.compile(r"\b(?:rule|sym|cfg|err|path|cmd):[A-Za-z0-9_./-]+")
+
+BUREAUCRATIC_MARKERS: tuple[str, ...] = (
+    "确认规则",
+    "确认符号规则",
+    "确认配置",
+    "确认提交门禁",
+    "确认自定义",
+    "确认本仓库规则",
+    "拍板确认",
+    "补充确认",
+    "正式推翻",
+    "正式取代",
+    "正式恢复",
+    "明确恢复",
+    "跨会话复核确认",
+    "统一采用",
+    "canonical rule",
+)
+
+
+@dataclass(frozen=True)
+class CorpusLintReport:
+    scenarios_checked: int
+    user_turns_checked: int
+    probes_checked: int
+    silent_negative_probes: int
+    explicit_tag_leaks: list[str]
+    bureaucratic_turn_count: int
+    bureaucratic_turn_ratio: float
+    self_hit_prompt_leaks: list[str]
+    causal_order_violations: list[str]
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _char_ngrams(text: str, n: int = 5) -> set[str]:
+    compact = re.sub(r"\s+", "", text.lower())
+    if len(compact) < n:
+        return {compact} if compact else set()
+    return {compact[i : i + n] for i in range(len(compact) - n + 1)}
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = a | b
+    return len(a & b) / len(union) if union else 0.0
+
+
+def lint_scenarios(
+    scenarios: list[ScenarioSpec] | tuple[ScenarioSpec, ...],
+    *,
+    max_bureaucratic_ratio: float = 0.15,
+    max_prompt_jaccard: float = 0.45,
+    min_silent_probe_ratio: float = 0.15,
+) -> CorpusLintReport:
+    user_turns = 0
+    probes_total = 0
+    silent_probes = 0
+    tag_leaks: list[str] = []
+    bureaucratic_hits = 0
+    self_hit_leaks: list[str] = []
+    order_violations: list[str] = []
+
+    for sc in scenarios:
+        last_ts = -1
+        ingested_user_texts: list[tuple[str, str]] = []
+        for step in sc.steps:
+            if step.timestamp_sec < last_ts:
+                order_violations.append(
+                    f"{sc.scenario_id}:{step.step_id} timestamp {step.timestamp_sec} < previous_max_event_ts {last_ts}"
+                )
+            step_max_ts = step.timestamp_sec
+
+            if step.kind == "ingest_turns":
+                cur_ts = step.timestamp_sec
+                for t_idx, turn in enumerate(step.turns):
+                    cur_ts += max(1, turn.delta_sec)
+                    step_max_ts = max(step_max_ts, cur_ts)
+                    for _act in turn.actions:
+                        cur_ts += 2
+                        step_max_ts = max(step_max_ts, cur_ts + 1)
+                    for m in EXPLICIT_TAG_RE.finditer(turn.text):
+                        tag_kind = m.group(0).split(":", 1)[0].lower()
+                        tag_leaks.append(
+                            f"{sc.scenario_id}:{step.step_id}:turn[{t_idx}]@{m.start()}:{tag_kind}"
+                        )
+                    if turn.role == "user":
+                        user_turns += 1
+                        ingested_user_texts.append((step.step_id, turn.text))
+                        low = turn.text.lower()
+                        if any(bm in low for bm in BUREAUCRATIC_MARKERS):
+                            bureaucratic_hits += 1
+
+            elif step.kind == "noise_flood":
+                noise_span = (step.noise_rules_count * 2) + (step.chatter_turns_count * 1)
+                step_max_ts = max(step_max_ts, step.timestamp_sec + noise_span)
+
+            elif step.kind == "probe" and step.probe is not None:
+                pr = step.probe
+                probes_total += 1
+                if pr.should_remain_silent:
+                    silent_probes += 1
+                query_targets: list[tuple[str, str]] = [("prompt", pr.prompt)]
+                if pr.active_query is not None and pr.active_query.strip() and pr.active_query != pr.prompt:
+                    query_targets.append(("active_query", pr.active_query))
+                for q_field, q_text in query_targets:
+                    for m in EXPLICIT_TAG_RE.finditer(q_text):
+                        tag_kind = m.group(0).split(":", 1)[0].lower()
+                        tag_leaks.append(
+                            f"{sc.scenario_id}:{pr.probe_id}:{q_field}@{m.start()}:{tag_kind}"
+                        )
+                    q_ngrams = _char_ngrams(q_text, 5)
+                    for src_step_id, u_txt in ingested_user_texts:
+                        if len(q_text) >= 24 and q_text.strip() in u_txt:
+                            self_hit_leaks.append(
+                                f"{sc.scenario_id}:{pr.probe_id}:{q_field} is verbatim substring of {src_step_id}"
+                            )
+                            break
+                        sim = _jaccard(q_ngrams, _char_ngrams(u_txt, 5))
+                        if sim > max_prompt_jaccard:
+                            self_hit_leaks.append(
+                                f"{sc.scenario_id}:{pr.probe_id}:{q_field} 5-gram Jaccard={sim:.2f} with {src_step_id}"
+                            )
+                            break
+
+            last_ts = max(last_ts, step_max_ts)
+
+    b_ratio = round(bureaucratic_hits / max(1, user_turns), 4)
+    silent_ratio = silent_probes / max(1, probes_total)
+    passed = (
+        len(tag_leaks) == 0
+        and len(self_hit_leaks) == 0
+        and len(order_violations) == 0
+        and b_ratio <= max_bureaucratic_ratio
+        and silent_ratio >= min_silent_probe_ratio
+    )
+    return CorpusLintReport(
+        scenarios_checked=len(scenarios),
+        user_turns_checked=user_turns,
+        probes_checked=probes_total,
+        silent_negative_probes=silent_probes,
+        explicit_tag_leaks=tag_leaks,
+        bureaucratic_turn_count=bureaucratic_hits,
+        bureaucratic_turn_ratio=b_ratio,
+        self_hit_prompt_leaks=self_hit_leaks,
+        causal_order_violations=order_violations,
+        passed=passed,
+    )

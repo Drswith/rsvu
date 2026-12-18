@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use rsvu_core::RsvuError;
 
+use crate::cutover_guidance::{
+    build_mcp_args, guidance_relative_file, has_active_rsvu_guidance, render_client_guidance,
+};
 use crate::cutover_hooks::{
     count_flat_cursor_hooks, count_nested_hooks, encode_json_pretty, extract_optional_object,
     json_flat_event_has_rsvu, json_nested_event_has_rsvu, parse_json_doc, parse_optional_json_map,
@@ -86,6 +89,24 @@ impl ClientKind {
             ],
         }
     }
+
+    pub(crate) fn guidance_relative_file(self) -> &'static str {
+        guidance_relative_file(self)
+    }
+
+    pub(crate) fn managed_relative_files_with_options(
+        self,
+        include_guidance: bool,
+    ) -> Vec<&'static str> {
+        let mut files = self.managed_relative_files().to_vec();
+        if include_guidance {
+            let g = self.guidance_relative_file();
+            if !files.contains(&g) {
+                files.push(g);
+            }
+        }
+        files
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +129,7 @@ pub(crate) struct SingleHookAudit {
     pub legacy_active: bool,
     pub rsvu_active: bool,
     pub rsvu_prompt_hook_active: bool,
+    pub rsvu_guidance_active: bool,
     pub dual_active: bool,
 }
 
@@ -127,7 +149,7 @@ pub(crate) fn inspect_rendered_cutover(
     client_dir: &Path,
     updates: &[(&'static str, Option<String>)],
 ) -> Result<SingleHookAudit, RsvuError> {
-    let staged = |rel: &str| -> Option<&Option<String>> {
+    let staged = |rel: &str| {
         updates
             .iter()
             .rev()
@@ -158,10 +180,7 @@ where
     R: FnMut(&str) -> Result<Option<String>, RsvuError>,
     E: FnMut(&str) -> bool,
 {
-    let mut legacy_mcp = 0_usize;
-    let mut legacy_hook = 0_usize;
-    let mut rsvu_mcp = 0_usize;
-    let mut rsvu_hook = 0_usize;
+    let (mut legacy_mcp, mut legacy_hook, mut rsvu_mcp, mut rsvu_hook) = (0, 0, 0, 0);
     let mut prompt_hook_present = false;
 
     match client {
@@ -244,6 +263,7 @@ where
         }
     }
 
+    let rsvu_guidance_active = has_active_rsvu_guidance(client, &mut read_rel).unwrap_or(false);
     let legacy_active = legacy_mcp + legacy_hook > 0;
     let rsvu_active = rsvu_mcp + rsvu_hook > 0;
     let rsvu_prompt_hook_active = match client {
@@ -261,19 +281,21 @@ where
         legacy_active,
         rsvu_active,
         rsvu_prompt_hook_active,
+        rsvu_guidance_active,
         dual_active: legacy_active && rsvu_active,
     })
 }
 
-pub(crate) fn render_client_cutover(
+pub(crate) fn render_client_cutover_with_options(
     client: ClientKind,
     client_dir: &Path,
     target: &CutoverTargetConfig,
+    include_guidance: bool,
 ) -> Result<Vec<(&'static str, Option<String>)>, RsvuError> {
     let bin_str = target.rsvu_bin.to_string_lossy().into_owned();
     let mcp_args = build_mcp_args(target, client.as_str());
 
-    match client {
+    let mut updates = match client {
         ClientKind::Codex => {
             let old_toml = read_optional_utf8(&client_dir.join("config.toml"))?.unwrap_or_default();
             let new_toml = transform_codex_toml_to_rsvu(&old_toml, &bin_str, &mcp_args);
@@ -284,27 +306,21 @@ pub(crate) fn render_client_cutover(
                 "hook-codex",
                 "UserPromptSubmit",
             )?;
-            Ok(vec![
+            vec![
                 ("config.toml", Some(new_toml)),
                 ("hooks.json", Some(new_hooks)),
-            ])
+            ]
         }
         ClientKind::Cursor => {
             let old_mcp = read_optional_utf8(&client_dir.join("mcp.json"))?;
             let new_mcp = transform_json_mcp_object(
                 old_mcp.as_deref(),
                 "mcpServers",
-                json!({
-                    "command": bin_str,
-                    "args": mcp_args,
-                }),
+                json!({ "command": bin_str, "args": mcp_args }),
             )?;
             let old_hooks = read_optional_utf8(&client_dir.join("hooks.json"))?;
             let new_hooks = transform_flat_cursor_hooks(old_hooks.as_deref(), target)?;
-            Ok(vec![
-                ("mcp.json", Some(new_mcp)),
-                ("hooks.json", Some(new_hooks)),
-            ])
+            vec![("mcp.json", Some(new_mcp)), ("hooks.json", Some(new_hooks))]
         }
         ClientKind::ClaudeCode => {
             let old_settings = read_optional_utf8(&client_dir.join("settings.json"))?;
@@ -316,7 +332,7 @@ pub(crate) fn render_client_cutover(
             )?;
             let new_settings =
                 rewrite_optional_mcp_servers_deja(&hooks_rewritten, &bin_str, &mcp_args)?;
-            Ok(vec![("settings.json", Some(new_settings))])
+            vec![("settings.json", Some(new_settings))]
         }
         ClientKind::Opencode => {
             let mut full_cmd = Vec::with_capacity(1 + mcp_args.len());
@@ -326,50 +342,22 @@ pub(crate) fn render_client_cutover(
             let new_oc = transform_json_mcp_object(
                 old_oc.as_deref(),
                 "mcp",
-                json!({
-                    "type": "local",
-                    "command": full_cmd,
-                }),
+                json!({ "type": "local", "command": full_cmd }),
             )?;
-            Ok(vec![
-                ("opencode.json", Some(new_oc)),
-                ("plugins/deja.js", None),
-            ])
+            vec![("opencode.json", Some(new_oc)), ("plugins/deja.js", None)]
         }
         ClientKind::Grok => {
-            crate::cutover_grok::render_grok_cutover(client_dir, target, &bin_str, &mcp_args)
+            crate::cutover_grok::render_grok_cutover(client_dir, target, &bin_str, &mcp_args)?
         }
-    }
-}
+    };
 
-fn build_mcp_args(target: &CutoverTargetConfig, host: &str) -> Vec<String> {
-    let mut args = vec![
-        "mcp-stdio".to_owned(),
-        "--host".to_owned(),
-        host.to_owned(),
-        "--runtime-dir".to_owned(),
-        target.runtime_dir.to_string_lossy().into_owned(),
-        "--spawn-db".to_owned(),
-        target.db_path.to_string_lossy().into_owned(),
-        "--require-migrated-policy".to_owned(),
-        "--auto-discover-sources".to_owned(),
-        "--session-auto".to_owned(),
-    ];
-    if let Some(ref home) = target.discovery_home {
-        args.push("--home-dir".to_owned());
-        args.push(home.to_string_lossy().into_owned());
+    if include_guidance {
+        let rel = client.guidance_relative_file();
+        let existing = read_optional_utf8(&client_dir.join(rel))?;
+        let rendered = render_client_guidance(client, existing.as_deref(), target)?;
+        updates.push((rel, Some(rendered)));
     }
-    for (flag, path) in &target.source_overrides {
-        args.push((*flag).to_owned());
-        args.push(path.to_string_lossy().into_owned());
-    }
-    if let Some(ref cwd) = target.project_cwd {
-        args.push("--cwd".to_owned());
-        args.push(cwd.to_string_lossy().into_owned());
-    } else {
-        args.push("--cwd-from-host-process".to_owned());
-    }
-    args
+    Ok(updates)
 }
 
 fn transform_json_mcp_object(
@@ -394,17 +382,13 @@ fn rewrite_optional_mcp_servers_deja(
     let Some(Value::Object(mut servers)) = root.remove("mcpServers") else {
         return Ok(raw_settings.to_owned());
     };
-    let had_deja = servers.remove("deja").is_some();
-    if !had_deja {
+    if servers.remove("deja").is_none() {
         root.insert("mcpServers".to_owned(), Value::Object(servers));
         return encode_json_pretty(&Value::Object(root));
     }
     servers.insert(
         "rsvu".to_owned(),
-        json!({
-            "command": rsvu_bin,
-            "args": mcp_args,
-        }),
+        json!({ "command": rsvu_bin, "args": mcp_args }),
     );
     root.insert("mcpServers".to_owned(), Value::Object(servers));
     encode_json_pretty(&Value::Object(root))
@@ -414,19 +398,14 @@ fn count_object_mcp_servers(val: &Value, key: &str) -> (usize, usize) {
     let Some(obj) = val.get(key).and_then(Value::as_object) else {
         return (0, 0);
     };
-    let mut legacy = 0_usize;
-    let mut rsvu = 0_usize;
+    let (mut legacy, mut rsvu) = (0, 0);
     for (name, cfg) in obj {
-        if let Some(enabled) = cfg.get("enabled").and_then(Value::as_bool)
-            && !enabled
-        {
+        if cfg.get("enabled").and_then(Value::as_bool) == Some(false) {
             continue;
         }
-        let cmd_is_rsvu = mcp_entry_uses_bin(cfg, is_rsvu_command);
-        let cmd_is_legacy = mcp_entry_uses_bin(cfg, is_legacy_deja_command);
-        if name == "deja" || cmd_is_legacy {
+        if name == "deja" || mcp_entry_uses_bin(cfg, is_legacy_deja_command) {
             legacy += 1;
-        } else if name == "rsvu" || cmd_is_rsvu {
+        } else if name == "rsvu" || mcp_entry_uses_bin(cfg, is_rsvu_command) {
             rsvu += 1;
         }
     }
@@ -442,37 +421,30 @@ fn mcp_entry_uses_bin(cfg: &Value, pred: fn(&str) -> bool) -> bool {
 }
 
 pub(crate) fn is_legacy_deja_command(cmd: &str) -> bool {
-    if is_rsvu_command(cmd) {
-        return false;
-    }
-    command_tokens_match_bin(cmd, &["deja", "deja-hook"])
+    !is_rsvu_command(cmd) && command_tokens_match_bin(cmd, &["deja", "deja-hook"], 0)
 }
 
 pub(crate) fn is_rsvu_command(cmd: &str) -> bool {
-    command_tokens_match_bin(cmd, &["rsvu"])
+    command_tokens_match_bin(cmd, &["rsvu"], 0)
 }
 
-fn command_tokens_match_bin(cmd: &str, targets: &[&str]) -> bool {
-    command_tokens_match_bin_depth(cmd, targets, 0)
-}
-
-fn command_tokens_match_bin_depth(cmd: &str, targets: &[&str], depth: usize) -> bool {
+fn command_tokens_match_bin(cmd: &str, targets: &[&str], depth: usize) -> bool {
     if depth > 4 {
         return false;
     }
     for tok in split_shell_tokens(cmd) {
         let cleaned = tok.trim_matches(|c| c == '"' || c == '\'');
-        for seg in cleaned.split([';', '|', '&']) {
-            let trimmed = seg.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.chars().any(char::is_whitespace)
-                && command_tokens_match_bin_depth(trimmed, targets, depth + 1)
+        for seg in cleaned
+            .split([';', '|', '&'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if seg.chars().any(char::is_whitespace)
+                && command_tokens_match_bin(seg, targets, depth + 1)
             {
                 return true;
             }
-            if let Some(base) = Path::new(trimmed).file_name().and_then(|s| s.to_str())
+            if let Some(base) = Path::new(seg).file_name().and_then(|s| s.to_str())
                 && targets.contains(&base)
             {
                 return true;

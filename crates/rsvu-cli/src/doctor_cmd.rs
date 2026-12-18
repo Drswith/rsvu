@@ -294,7 +294,15 @@ fn format_doctor_human(r: &DoctorReport) -> String {
     ));
     out.push_str("  [5/6] clients:\n");
     for c in &r.clients {
-        out.push_str(&format!("        - {}: {}\n", c.client, c.status));
+        let guidance_tag = match c.audit.as_ref().map(|a| a.rsvu_guidance_active) {
+            Some(true) => " (guidance=active)",
+            Some(false) if c.status == "rsvu_only" => " (guidance=absent)",
+            _ => "",
+        };
+        out.push_str(&format!(
+            "        - {}: {}{guidance_tag}\n",
+            c.client, c.status
+        ));
     }
     out.push_str(&format!(
         "  [6/6] sqlite_guard: profile={} fts5={} mem_mgmt={} hard_heap_limit64={} B\n",

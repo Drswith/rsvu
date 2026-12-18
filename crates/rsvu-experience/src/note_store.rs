@@ -281,18 +281,6 @@ pub fn write_confirmed_note(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_tx_err)?;
 
-        if req.topic_key.is_some() {
-            supersede_matching_topic_in_tx(
-                &tx,
-                req.scope_kind,
-                &repo_id,
-                &worktree_id,
-                &topic_str,
-                &decision_id,
-                now_unix,
-            )?;
-        }
-
         upsert_imported_entry_in_tx(
             &tx,
             &ImportedEntry {
@@ -314,6 +302,18 @@ pub fn write_confirmed_note(
                 summary_text: &summary_text,
             },
         )?;
+
+        if req.topic_key.is_some() {
+            supersede_matching_topic_in_tx(
+                &tx,
+                req.scope_kind,
+                &repo_id,
+                &worktree_id,
+                &topic_str,
+                &decision_id,
+                now_unix,
+            )?;
+        }
 
         bump_note_scope_version(&tx, req.scope_kind, &repo_id, &worktree_id)?;
         tx.commit().map_err(map_tx_err)?;

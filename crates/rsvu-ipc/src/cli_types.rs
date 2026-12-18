@@ -70,6 +70,9 @@ pub struct NoteWriteIpcRequest {
     /// Optional topic anchor string.
     #[serde(default)]
     pub topic_key: Option<String>,
+    /// Optional explicit Unix timestamp override for deterministic replay testing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// IPC payload for listing active confirmed notes (`rsvu note list`).
