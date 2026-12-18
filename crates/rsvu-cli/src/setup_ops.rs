@@ -1,4 +1,4 @@
-//! Core step executors and transactional multi-client cutover/rollback helpers for `rsvu setup` (`DRS-216`).
+//! Core step executors and transactional multi-client cutover/rollback helpers for `rsvu setup` / `rsvu install` (`DRS-216`).
 
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -13,17 +13,17 @@ use rsvu_ingest::{
 };
 use rsvu_storage::{MemoryBudgetProfile, read_privacy_migration_state};
 
-use crate::cutover_backup::{
-    ensure_existing_real_dir, execute_backup, load_and_verify_manifest,
-    verify_live_matches_manifest,
-};
+use crate::cutover_backup::{ensure_existing_real_dir, execute_backup_with_options};
 use crate::cutover_cmds::{
     CutoverApplyParams, CutoverRollbackReport, ensure_single_hook_ready, execute_apply_for_client,
     execute_rollback_for_client,
 };
+use crate::cutover_guidance::{
+    AppliedClientUndo, prepare_existing_manifest_cutover, prevalidate_client_guidance_file,
+    restore_reapply_snapshot,
+};
 use crate::cutover_transform::{
-    ClientKind, CutoverTargetConfig, inspect_client_dir, inspect_rendered_cutover,
-    render_client_cutover,
+    ClientKind, CutoverTargetConfig, inspect_rendered_cutover, render_client_cutover_with_options,
 };
 use crate::legacy_cmds::{
     ImportAssetsCliReport, IsolationReport, MigratePolicyReport,
@@ -44,6 +44,8 @@ pub(crate) struct SetupClientCutoverResult {
     pub manifest_sha256: Option<String>,
     pub files_written: usize,
     pub files_removed: usize,
+    pub guidance_file: &'static str,
+    pub guidance_active: bool,
     pub idempotent_reapply: bool,
     pub single_hook_verified: bool,
 }
@@ -66,6 +68,7 @@ pub(crate) struct SetupReport {
     pub dry_run: bool,
     pub rollback: bool,
     pub from_deja: bool,
+    pub guidance_enabled: bool,
     pub db_path: String,
     pub runtime_dir: String,
     pub backup_root: String,
@@ -83,6 +86,7 @@ pub(crate) struct SetupRunConfig {
     pub from_deja: bool,
     pub dry_run: bool,
     pub skip_sync: bool,
+    pub include_guidance: bool,
     pub json_mode: bool,
     pub explicit_clients: bool,
     pub memory_profile: MemoryBudgetProfile,
@@ -159,6 +163,7 @@ pub(crate) fn preview_clients_cutover(
     paths: &SetupResolvedPaths,
     targets: &[ClientKind],
     project_cwd: Option<&Path>,
+    include_guidance: bool,
 ) -> Result<Vec<SetupClientCutoverResult>, RsvuError> {
     let target_cfg = CutoverTargetConfig {
         rsvu_bin: paths.rsvu_bin.clone(),
@@ -174,7 +179,8 @@ pub(crate) fn preview_clients_cutover(
         if fs::symlink_metadata(client_dir).is_ok() {
             ensure_existing_real_dir("--client-dir", client_dir)?;
         }
-        let updates = render_client_cutover(client, client_dir, &target_cfg)?;
+        let updates =
+            render_client_cutover_with_options(client, client_dir, &target_cfg, include_guidance)?;
         let audit = inspect_rendered_cutover(client, client_dir, &updates)?;
         ensure_single_hook_ready(&audit, client, "dry-run")?;
         let files_written = updates.iter().filter(|(_, v)| v.is_some()).count();
@@ -186,6 +192,8 @@ pub(crate) fn preview_clients_cutover(
             manifest_sha256: None,
             files_written,
             files_removed,
+            guidance_file: client.guidance_relative_file(),
+            guidance_active: audit.rsvu_guidance_active,
             idempotent_reapply: false,
             single_hook_verified: true,
         });
@@ -216,7 +224,6 @@ pub(crate) fn execute_setup_db_and_sync(
     let (migrate_report, reused_existing, import_report) = {
         let pool = open_pool_with_budget(&paths.db_path, cfg.memory_profile.budget())?;
         let _ = pool.self_check()?;
-
         let existing = pool.with_reader(read_privacy_migration_state)?;
         let has_extra_rules = !cfg.extra_prefixes.is_empty()
             || !cfg.extra_harnesses.is_empty()
@@ -292,48 +299,89 @@ pub(crate) fn execute_setup_db_and_sync(
     })
 }
 
+fn undo_client(paths: &SetupResolvedPaths, act: &AppliedClientUndo) -> Option<&'static str> {
+    match act {
+        AppliedClientUndo::Full {
+            client,
+            remove_fresh_backup,
+            restore_manifest,
+        } => {
+            let c_dir = resolve_client_dir_or_err(paths, *client).ok()?;
+            let b_dir = paths.backup_dir_for(*client);
+            let ok = execute_rollback_for_client(*client, c_dir, &b_dir).is_ok();
+            if ok {
+                if *remove_fresh_backup {
+                    let _ = fs::remove_dir_all(&b_dir);
+                } else if let Some((m_path, m_bytes, added_opt)) = restore_manifest {
+                    if let Some(added) = added_opt {
+                        let _ = fs::remove_file(added);
+                    }
+                    let _ = crate::path_guard::write_atomic_file(m_path, m_bytes, Some(0o600));
+                }
+                Some(client.as_str())
+            } else {
+                None
+            }
+        }
+        AppliedClientUndo::ReapplySnapshot {
+            client,
+            client_dir,
+            prior_files,
+            manifest_path,
+            prior_manifest,
+            added_backup_file,
+        } => restore_reapply_snapshot(
+            client_dir,
+            prior_files,
+            manifest_path,
+            prior_manifest,
+            added_backup_file.as_deref(),
+        )
+        .then_some(client.as_str()),
+    }
+}
+
 pub(crate) fn apply_clients_transactional(
     paths: &SetupResolvedPaths,
     targets: &[ClientKind],
     explicit_clients: bool,
     project_cwd: Option<&Path>,
+    include_guidance: bool,
 ) -> Result<Vec<SetupClientCutoverResult>, RsvuError> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
     ensure_dir_chain_no_symlinks("--backup-root", &paths.backup_root, Some(0o700))?;
     let mut results = Vec::with_capacity(targets.len());
-    let mut newly_applied: Vec<ClientKind> = Vec::new();
+    let mut undo_stack: Vec<AppliedClientUndo> = Vec::new();
     let mut unique = BTreeSet::new();
 
     for &client in targets {
         if !unique.insert(client.as_str()) {
             continue;
         }
-        let step_res = apply_one_client(paths, client, explicit_clients, project_cwd);
-        match step_res {
-            Ok((res, switched_this_run)) => {
-                if switched_this_run {
-                    newly_applied.push(client);
-                }
+        match apply_one_client(
+            paths,
+            client,
+            explicit_clients,
+            project_cwd,
+            include_guidance,
+        ) {
+            Ok((res, undo)) => {
+                undo_stack.push(undo);
                 results.push(res);
             }
             Err(err) => {
-                let mut rolled = Vec::new();
-                for prev in newly_applied.iter().rev() {
-                    if let Ok(c_dir) = resolve_client_dir_or_err(paths, *prev)
-                        && execute_rollback_for_client(*prev, c_dir, &paths.backup_dir_for(*prev))
-                            .is_ok()
-                    {
-                        rolled.push(prev.as_str());
-                    }
-                }
+                let rolled: Vec<&str> = undo_stack
+                    .iter()
+                    .rev()
+                    .filter_map(|u| undo_client(paths, u))
+                    .collect();
                 return Err(RsvuError::InvalidDomainValue {
                     field: "setup_cutover",
                     reason: format!(
-                        "client '{}' cutover failed ({err}); auto_rolled_back={:?}",
-                        client.as_str(),
-                        rolled
+                        "client '{}' cutover failed ({err}); auto_rolled_back={rolled:?}",
+                        client.as_str()
                     ),
                 });
             }
@@ -347,7 +395,8 @@ fn apply_one_client(
     client: ClientKind,
     explicit_clients: bool,
     project_cwd: Option<&Path>,
-) -> Result<(SetupClientCutoverResult, bool), RsvuError> {
+    include_guidance: bool,
+) -> Result<(SetupClientCutoverResult, AppliedClientUndo), RsvuError> {
     let client_dir = resolve_client_dir_or_err(paths, client)?;
     if explicit_clients && fs::symlink_metadata(client_dir).is_err() {
         ensure_dir_chain_no_symlinks("--client-dir", client_dir, Some(0o700))?;
@@ -355,36 +404,26 @@ fn apply_one_client(
     ensure_existing_real_dir("--client-dir", client_dir)?;
 
     let backup_dir = paths.backup_dir_for(client);
-    let manifest_exists = fs::symlink_metadata(backup_dir.join("manifest.sha256.json")).is_ok();
-    let legacy_cfg = paths.legacy_cfg_dir.as_deref();
-    let legacy_data = paths.legacy_data_dir.as_deref();
-    let legacy_idx_roots = &paths.legacy_idx_roots;
-
-    let (require_live_match, switched_this_run, idempotent_reapply) = if !manifest_exists {
-        let _ = execute_backup(client, client_dir, &backup_dir, false)?;
-        (true, true, false)
-    } else {
-        let (manifest, _) = load_and_verify_manifest(client, client_dir, &backup_dir)?;
-        if verify_live_matches_manifest(client_dir, &manifest).is_ok() {
-            (true, true, false)
-        } else {
-            let live_audit = inspect_client_dir(client, client_dir)?;
-            if live_audit.rsvu_active
-                && live_audit.rsvu_prompt_hook_active
-                && !live_audit.legacy_active
-                && !live_audit.dual_active
-            {
-                (false, false, true)
-            } else {
-                return Err(RsvuError::InvalidDomainValue {
-                    field: "backup_stale",
-                    reason: format!(
-                        "existing backup manifest for '{}' does not match modified live config",
-                        client.as_str()
-                    ),
-                });
-            }
+    let manifest_path = backup_dir.join("manifest.sha256.json");
+    let (require_live_match, undo_act, idempotent_reapply) = if fs::symlink_metadata(&manifest_path)
+        .is_err()
+    {
+        if include_guidance {
+            prevalidate_client_guidance_file(client, client_dir)?;
         }
+        let _ =
+            execute_backup_with_options(client, client_dir, &backup_dir, false, include_guidance)?;
+        (
+            true,
+            AppliedClientUndo::Full {
+                client,
+                remove_fresh_backup: true,
+                restore_manifest: None,
+            },
+            false,
+        )
+    } else {
+        prepare_existing_manifest_cutover(client, client_dir, &backup_dir, include_guidance)?
     };
 
     let rep = match execute_apply_for_client(&CutoverApplyParams {
@@ -397,16 +436,15 @@ fn apply_one_client(
         project_cwd: project_cwd.map(Path::to_path_buf),
         discovery_home: paths.explicit_home_dir.clone(),
         source_overrides: paths.source_overrides.clone(),
-        legacy_cfg,
-        legacy_data,
-        legacy_idx_roots,
+        legacy_cfg: paths.legacy_cfg_dir.as_deref(),
+        legacy_data: paths.legacy_data_dir.as_deref(),
+        legacy_idx_roots: &paths.legacy_idx_roots,
         require_live_match_manifest: require_live_match,
+        include_guidance,
     }) {
         Ok(r) => r,
         Err(err) => {
-            if switched_this_run {
-                let _ = execute_rollback_for_client(client, client_dir, &backup_dir);
-            }
+            let _ = undo_client(paths, &undo_act);
             return Err(err);
         }
     };
@@ -419,45 +457,16 @@ fn apply_one_client(
             manifest_sha256: Some(rep.backup_manifest_sha256),
             files_written: rep.files_written,
             files_removed: rep.files_removed,
+            guidance_file: client.guidance_relative_file(),
+            guidance_active: rep.audit.rsvu_guidance_active,
             idempotent_reapply,
             single_hook_verified: true,
         },
-        switched_this_run,
+        undo_act,
     ))
 }
 
-pub(crate) fn rollback_clients(
-    paths: &SetupResolvedPaths,
-    targets: &[ClientKind],
-    dry_run: bool,
-) -> Result<Vec<CutoverRollbackReport>, RsvuError> {
-    let mut reports = Vec::with_capacity(targets.len());
-    for &client in targets {
-        let client_dir = resolve_client_dir_or_err(paths, client)?;
-        ensure_existing_real_dir("--client-dir", client_dir)?;
-        let backup_dir = paths.backup_dir_for(client);
-        if dry_run {
-            let (manifest, _) = load_and_verify_manifest(client, client_dir, &backup_dir)?;
-            let audit = inspect_client_dir(client, client_dir)?;
-            reports.push(CutoverRollbackReport {
-                client: client.as_str().to_owned(),
-                files_restored: manifest.files.iter().filter(|f| f.existed).count(),
-                files_removed: manifest.files.iter().filter(|f| !f.existed).count(),
-                all_sha256_matched: true,
-                audit,
-            });
-        } else {
-            reports.push(execute_rollback_for_client(
-                client,
-                client_dir,
-                &backup_dir,
-            )?);
-        }
-    }
-    Ok(reports)
-}
-
-fn resolve_client_dir_or_err(
+pub(crate) fn resolve_client_dir_or_err(
     paths: &SetupResolvedPaths,
     client: ClientKind,
 ) -> Result<&Path, RsvuError> {
