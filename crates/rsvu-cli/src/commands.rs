@@ -190,8 +190,8 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
     if subcmd == "doctor" {
         return crate::doctor_cmd::run_doctor(flags);
     }
-    if subcmd == "setup" {
-        return crate::setup_cmd::run_setup(flags);
+    if subcmd == "setup" || subcmd == "install" {
+        return crate::setup_cmd::run_setup_with_verb(subcmd, flags);
     }
     if subcmd == "recall" {
         return crate::recall_cmd::run_recall(flags);

@@ -15,11 +15,11 @@ use crate::cutover_backup::{
 };
 use crate::cutover_transform::{
     ClientKind, CutoverTargetConfig, SingleHookAudit, inspect_client_dir, inspect_rendered_cutover,
-    render_client_cutover,
+    render_client_cutover_with_options,
 };
 use crate::legacy_cmds::collect_isolation_report_with_extras;
 use crate::path_guard::{reject_user_symlinks_in_path, resolve_path_strict, write_atomic_file};
-use crate::query_cmds::{parse_path_flag, parse_str_flag, write_json_stdout};
+use crate::query_cmds::{has_flag, parse_path_flag, parse_str_flag, write_json_stdout};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CutoverApplyReport {
@@ -53,6 +53,7 @@ pub(crate) struct CutoverApplyParams<'a> {
     pub legacy_data: Option<&'a Path>,
     pub legacy_idx_roots: &'a [PathBuf],
     pub require_live_match_manifest: bool,
+    pub include_guidance: bool,
 }
 
 pub(crate) fn run_cutover(args: &[OsString]) -> Result<(), RsvuError> {
@@ -150,30 +151,8 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
             field: "--rsvu-bin",
             reason: "missing required --rsvu-bin <PATH> argument".to_owned(),
         })?;
-    let project_cwd = match parse_path_flag(flags, "--project-cwd") {
-        Some(p) => {
-            if !p.is_absolute() {
-                return Err(RsvuError::InvalidDomainValue {
-                    field: "--project-cwd",
-                    reason: "--project-cwd must be absolute".to_owned(),
-                });
-            }
-            Some(p)
-        }
-        None => None,
-    };
-    let discovery_home = match parse_path_flag(flags, "--home-dir") {
-        Some(p) => {
-            if !p.is_absolute() {
-                return Err(RsvuError::InvalidDomainValue {
-                    field: "--home-dir",
-                    reason: "--home-dir must be absolute".to_owned(),
-                });
-            }
-            Some(p)
-        }
-        None => None,
-    };
+    let project_cwd = crate::setup_paths::parse_abs_opt(flags, "--project-cwd")?;
+    let discovery_home = crate::setup_paths::parse_abs_opt(flags, "--home-dir")?;
     let legacy_cfg = parse_path_flag(flags, "--legacy-config-dir");
     let legacy_data = parse_path_flag(flags, "--legacy-data-dir");
     let legacy_idx_roots: Vec<PathBuf> = parse_path_flag(flags, "--legacy-index-dir")
@@ -195,6 +174,7 @@ fn run_apply(flags: &[OsString]) -> Result<(), RsvuError> {
         legacy_data: legacy_data.as_deref(),
         legacy_idx_roots: &legacy_idx_roots,
         require_live_match_manifest: true,
+        include_guidance: has_flag(flags, "--with-guidance"),
     })?;
     write_json_stdout(&rep)
 }
@@ -214,7 +194,6 @@ pub(crate) fn execute_apply_for_client(
         });
     }
 
-    // Gate 1: storage isolation against legacy deja paths (including client destination).
     let iso = collect_isolation_report_with_extras(
         params.db_path,
         Some(params.rt_dir),
@@ -233,7 +212,6 @@ pub(crate) fn execute_apply_for_client(
         });
     }
 
-    // Gate 2: migrated privacy rules must already be committed to DB.
     if !params.db_path.is_file() {
         return Err(RsvuError::Storage {
             category: "db_missing",
@@ -251,9 +229,18 @@ pub(crate) fn execute_apply_for_client(
     }
     drop(conn);
 
-    // Gate 3: valid verified backup manifest must exist before mutating configs.
     let (manifest, backup_manifest_sha256) =
         load_and_verify_manifest(client, client_dir, &backup_dir)?;
+    let guidance_rel = client.guidance_relative_file();
+    if params.include_guidance && !manifest.files.iter().any(|f| f.rel_path == guidance_rel) {
+        return Err(RsvuError::InvalidDomainValue {
+            field: "manifest",
+            reason: format!(
+                "backup manifest for '{}' does not cover '{guidance_rel}'; re-run backup with --with-guidance",
+                client.as_str()
+            ),
+        });
+    }
     if params.require_live_match_manifest {
         verify_live_matches_manifest(client_dir, &manifest)?;
     }
@@ -269,12 +256,12 @@ pub(crate) fn execute_apply_for_client(
         discovery_home: params.discovery_home.clone(),
         source_overrides: params.source_overrides.clone(),
     };
-    let updates = render_client_cutover(client, client_dir, &target)?;
+    let updates =
+        render_client_cutover_with_options(client, client_dir, &target, params.include_guidance)?;
     let pre_audit = inspect_rendered_cutover(client, client_dir, &updates)?;
     ensure_single_hook_ready(&pre_audit, client, "pre-commit")?;
 
-    let mut files_written = 0_usize;
-    let mut files_removed = 0_usize;
+    let (mut files_written, mut files_removed) = (0_usize, 0_usize);
     for (rel, content_opt) in updates {
         ensure_relative_path_no_symlinks(client_dir, Path::new(rel))?;
         let dst = client_dir.join(rel);
@@ -347,8 +334,7 @@ pub(crate) fn execute_rollback_for_client(
     let (manifest, _) = load_and_verify_manifest(client, client_dir, &backup_dir)?;
 
     let files_dir = backup_dir.join("files");
-    let mut files_restored = 0_usize;
-    let mut files_removed = 0_usize;
+    let (mut files_restored, mut files_removed) = (0_usize, 0_usize);
 
     for entry in &manifest.files {
         let rel = Path::new(&entry.rel_path);
@@ -382,6 +368,12 @@ pub(crate) fn execute_rollback_for_client(
             files_restored += 1;
         } else if remove_regular_file_if_exists(&dst)? {
             files_removed += 1;
+            if entry.parent_dir_existed == Some(false)
+                && let Some(parent) = dst.parent()
+                && parent != client_dir
+            {
+                let _ = fs::remove_dir(parent);
+            }
         }
     }
 

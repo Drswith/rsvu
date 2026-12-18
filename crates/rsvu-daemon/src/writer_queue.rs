@@ -3,7 +3,7 @@
 use rusqlite::params;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -80,6 +80,7 @@ pub(crate) struct ForgetJob {
 pub(crate) struct NoteWriteJob {
     pub req: NoteWriteRequest,
     pub now_unix: i64,
+    pub cancel: Option<Arc<AtomicBool>>,
     pub reply: SyncSender<Result<NoteRecord, RsvuError>>,
 }
 
@@ -241,17 +242,21 @@ impl WriterQueueHandle {
         rx.recv().map_err(|_| RsvuError::Cancelled)?
     }
 
-    /// Enqueues a confirmed note write on the serial writer thread (`DRS-213`).
-    pub fn enqueue_note_write_sync(
+    /// Enqueues a confirmed note write on the serial writer thread (`DRS-213`), honoring optional cancellation.
+    pub fn enqueue_note_write_cancellable(
         &self,
         req: NoteWriteRequest,
         now_unix: i64,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<NoteRecord, RsvuError> {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(RsvuError::Cancelled);
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let (lock, cvar) = &*self.state;
             let mut guard = lock.lock().map_err(|_| RsvuError::LockPoisoned)?;
-            if guard.closed {
+            if guard.closed || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
                 return Err(RsvuError::Cancelled);
             }
             if guard.items.len() >= guard.max_pending {
@@ -260,6 +265,7 @@ impl WriterQueueHandle {
             guard.items.push_back(QueueItem::NoteWrite(NoteWriteJob {
                 req,
                 now_unix,
+                cancel,
                 reply: tx,
             }));
             cvar.notify_one();
@@ -360,6 +366,14 @@ fn run_writer_loop(
                 let _ = job.reply.send(res);
             }
             QueueItem::NoteWrite(job) => {
+                if job
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Acquire))
+                {
+                    let _ = job.reply.send(Err(RsvuError::Cancelled));
+                    continue;
+                }
                 let res = match load_effective_exclusion_policy(pool, require_migrated_policy) {
                     Ok(exclusion) => {
                         write_confirmed_note(pool, &exclusion, redactor, &job.req, job.now_unix)
