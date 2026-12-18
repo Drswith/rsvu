@@ -100,7 +100,15 @@ pub fn truncate_tool_output(raw: &str, max_bytes: usize) -> String {
 ///     turn_seq: TurnSeq::new(1),
 ///     role: "user".to_owned(),
 ///     redacted_content: "把订单状态改为待验证".to_owned(),
-///     byte_offset: ByteOffset::new(0),\n///     created_at: 1_700_000_000,\n///     actions: Vec::new(),\n/// };\n/// let out = analyze_turn_slice(&[routine], TurnSeq::new(1), RuleVersion::new(1)?, WindowBudget::default());\n/// assert!(out.is_empty(), "routine state mutation must not emit an abandonment candidate");\n/// # Ok(())\n/// # }\n/// ```
+///     byte_offset: ByteOffset::new(0),
+///     created_at: 1_700_000_000,
+///     actions: Vec::new(),
+/// };
+/// let out = analyze_turn_slice(&[routine], TurnSeq::new(1), RuleVersion::new(1)?, WindowBudget::default());
+/// assert!(out.is_empty(), "routine state mutation must not emit an abandonment candidate");
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn analyze_turn_slice(
     turns: &[TurnInput],
