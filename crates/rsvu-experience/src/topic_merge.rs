@@ -1,4 +1,4 @@
-//! Cross-window deterministic `TopicKey` supersession and cross-tier resolution.
+//! Cross-window deterministic `TopicKey` supersession, manual-note durability, and orthogonal coexistence.
 
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use rsvu_core::{RepoId, RsvuError, WorktreeId};
 
 use crate::model::DecisionScope;
+use crate::topic_orthogonality::{
+    MAX_COEXISTING_PATH_RULES, PRESERVE_MANUAL_NOTES_SQL, matches_reaffirm_slot,
+    reset_and_load_latest_note_for_topic, select_superseded_slot_indices,
+    should_supersede_note_on_topic,
+};
 use crate::topic_store::{
     ChainStep, ChronologicalKey, StoredCandidateRow, classify_chain_step,
     deterministic_decision_id, find_next_confirmed_milestone, for_each_topic_candidate,
@@ -64,7 +69,7 @@ pub(crate) fn reconcile_affected_topics_in_tx(
                 anchored_count += 1;
                 reconcile_confirmed_repo_tier(tx, repo_id, topic_str)?;
                 let mut topic_wts = list_topic_candidate_worktrees(tx, repo_id, topic_str)?;
-                topic_wts.insert(worktree_id.as_str().to_owned());
+                topic_wts.extend(worktrees.iter().cloned());
                 for wt_str in topic_wts {
                     let wt_id = WorktreeId::parse(&wt_str)?;
                     reconcile_inferred_worktree_tier(tx, repo_id, &wt_id, topic_str)?;
@@ -93,12 +98,15 @@ fn reconcile_confirmed_repo_tier(
     repo_id: &RepoId,
     topic_str: &str,
 ) -> Result<(), RsvuError> {
-    tx.execute(
+    let del_sql = format!(
         "DELETE FROM decisions
-         WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2",
-        params![repo_id.as_str(), topic_str],
-    )
-    .map_err(map_tx_err)?;
+         WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2
+           AND {PRESERVE_MANUAL_NOTES_SQL}"
+    );
+    tx.execute(&del_sql, params![repo_id.as_str(), topic_str])
+        .map_err(map_tx_err)?;
+
+    let mut active_note = reset_and_load_latest_note_for_topic(tx, repo_id, None, topic_str)?;
 
     struct PendingConfirmed {
         decision_id: String,
@@ -106,30 +114,75 @@ fn reconcile_confirmed_repo_tier(
         last_turn_seq: u32,
     }
 
-    let mut pending: Option<PendingConfirmed> = None;
+    let mut active_slots: Vec<PendingConfirmed> = Vec::new();
     for_each_topic_candidate(tx, repo_id, None, Some(topic_str), |cand| {
-        if let Some(ref mut cur) = pending {
-            match classify_chain_step(&cur.head, cur.last_turn_seq, &cand) {
-                ChainStep::ExactRepeat => {
-                    insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
-                    cur.last_turn_seq = cand.turn_seq;
-                    return Ok(());
-                }
-                ChainStep::SameSessionReaffirm => {
-                    insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
-                    update_decision_on_reaffirm(tx, &cur.decision_id, &cand)?;
-                    cur.last_turn_seq = cand.turn_seq;
-                    cur.head = cand;
-                    return Ok(());
-                }
-                ChainStep::NewEntry => {}
+        if let Some((ref note_did, note_ts, _)) = active_note
+            && cand.created_at <= note_ts
+        {
+            let old_did = deterministic_decision_id(DecisionScope::Repo, &cand);
+            insert_decision_row(
+                tx,
+                repo_id,
+                None,
+                Some(topic_str),
+                DecisionScope::Repo,
+                &old_did,
+                &cand,
+                "superseded",
+                Some(note_did.as_str()),
+                Some(note_ts),
+            )?;
+            insert_decision_evidence_row(tx, &old_did, &cand)?;
+            return Ok(());
+        }
+
+        for cur in &mut active_slots {
+            if cur.head.polarity == cand.polarity && cur.head.claim_text == cand.claim_text {
+                insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+                cur.last_turn_seq = cand.turn_seq;
+                return Ok(());
             }
         }
 
-        let new_did = deterministic_decision_id(DecisionScope::Repo, &cand);
-        if let Some(prev) = pending.take() {
-            supersede_decision_row(tx, &prev.decision_id, &new_did, cand.created_at)?;
+        if let Some(slot_idx) = active_slots.iter().rposition(|cur| {
+            matches!(
+                classify_chain_step(&cur.head, cur.last_turn_seq, &cand),
+                ChainStep::SameSessionReaffirm
+            ) && matches_reaffirm_slot(topic_str, &cur.head, &cand)
+        }) {
+            let cur = &mut active_slots[slot_idx];
+            insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+            update_decision_on_reaffirm(tx, &cur.decision_id, &cand)?;
+            cur.last_turn_seq = cand.turn_seq;
+            cur.head = cand;
+            return Ok(());
         }
+
+        let new_did = deterministic_decision_id(DecisionScope::Repo, &cand);
+        if let Some((ref note_did, note_ts, ref note_summary)) = active_note
+            && cand.created_at > note_ts
+            && should_supersede_note_on_topic(topic_str, note_summary, &cand)
+        {
+            supersede_decision_row(tx, note_did, &new_did, cand.created_at)?;
+            active_note = None;
+        }
+
+        let head_refs: Vec<&StoredCandidateRow> = active_slots.iter().map(|s| &s.head).collect();
+        let to_supersede = select_superseded_slot_indices(topic_str, &head_refs, &cand);
+
+        let mut retained = Vec::with_capacity(active_slots.len() + 1);
+        for (idx, prev) in active_slots.drain(..).enumerate() {
+            if to_supersede.contains(&idx) {
+                supersede_decision_row(tx, &prev.decision_id, &new_did, cand.created_at)?;
+            } else {
+                retained.push(prev);
+            }
+        }
+        if retained.len() >= MAX_COEXISTING_PATH_RULES {
+            let oldest = retained.remove(0);
+            supersede_decision_row(tx, &oldest.decision_id, &new_did, cand.created_at)?;
+        }
+
         insert_decision_row(
             tx,
             repo_id,
@@ -144,11 +197,12 @@ fn reconcile_confirmed_repo_tier(
         )?;
         insert_decision_evidence_row(tx, &new_did, &cand)?;
         let seq = cand.turn_seq;
-        pending = Some(PendingConfirmed {
+        retained.push(PendingConfirmed {
             decision_id: new_did,
             head: cand,
             last_turn_seq: seq,
         });
+        active_slots = retained;
         Ok(())
     })?;
     Ok(())
@@ -160,12 +214,18 @@ fn reconcile_inferred_worktree_tier(
     wt_id: &WorktreeId,
     topic_str: &str,
 ) -> Result<(), RsvuError> {
-    tx.execute(
+    let del_sql = format!(
         "DELETE FROM decisions
-         WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2 AND topic_key = ?3",
+         WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2 AND topic_key = ?3
+           AND {PRESERVE_MANUAL_NOTES_SQL}"
+    );
+    tx.execute(
+        &del_sql,
         params![repo_id.as_str(), wt_id.as_str(), topic_str],
     )
     .map_err(map_tx_err)?;
+
+    let active_wt_note = reset_and_load_latest_note_for_topic(tx, repo_id, Some(wt_id), topic_str)?;
 
     struct PendingInferred {
         decision_id: String,
@@ -176,6 +236,29 @@ fn reconcile_inferred_worktree_tier(
 
     let mut pending: Option<PendingInferred> = None;
     for_each_topic_candidate(tx, repo_id, Some(wt_id), Some(topic_str), |cand| {
+        if let Some((ref note_did, note_ts, _)) = active_wt_note
+            && cand.created_at <= note_ts
+        {
+            if let Some(prev) = pending.take() {
+                supersede_decision_row(tx, &prev.decision_id, note_did, note_ts)?;
+            }
+            let old_did = deterministic_decision_id(DecisionScope::Worktree, &cand);
+            insert_decision_row(
+                tx,
+                repo_id,
+                Some(wt_id),
+                Some(topic_str),
+                DecisionScope::Worktree,
+                &old_did,
+                &cand,
+                "superseded",
+                Some(note_did.as_str()),
+                Some(note_ts),
+            )?;
+            insert_decision_evidence_row(tx, &old_did, &cand)?;
+            return Ok(());
+        }
+
         if let Some(ref mut cur) = pending {
             match classify_chain_step(&cur.head, cur.last_turn_seq, &cand) {
                 ChainStep::ExactRepeat => {
@@ -231,11 +314,16 @@ fn reconcile_inferred_worktree_tier(
         Ok(())
     })?;
 
-    if let Some(last) = pending
-        && let Some((_, cdid, cts)) =
+    if let Some(last) = pending {
+        if let Some((ref note_did, note_ts, _)) = active_wt_note
+            && last.last_ev_key.created_at <= note_ts
+        {
+            supersede_decision_row(tx, &last.decision_id, note_did, note_ts)?;
+        } else if let Some((_, cdid, cts)) =
             find_next_confirmed_milestone(tx, repo_id, topic_str, &last.last_ev_key)?
-    {
-        supersede_decision_row(tx, &last.decision_id, &cdid, cts)?;
+        {
+            supersede_decision_row(tx, &last.decision_id, &cdid, cts)?;
+        }
     }
     Ok(())
 }
@@ -245,13 +333,14 @@ fn sync_unanchored_decisions(
     repo_id: &RepoId,
     worktree_id: &WorktreeId,
 ) -> Result<(), RsvuError> {
-    tx.execute(
+    let del_sql = format!(
         "DELETE FROM decisions
          WHERE repo_id = ?1 AND topic_key IS NULL
-           AND (scope_kind = 'repo' OR (scope_kind = 'worktree' AND worktree_id = ?2))",
-        params![repo_id.as_str(), worktree_id.as_str()],
-    )
-    .map_err(map_tx_err)?;
+           AND (scope_kind = 'repo' OR (scope_kind = 'worktree' AND worktree_id = ?2))
+           AND {PRESERVE_MANUAL_NOTES_SQL}"
+    );
+    tx.execute(&del_sql, params![repo_id.as_str(), worktree_id.as_str()])
+        .map_err(map_tx_err)?;
 
     for local_wt in [None, Some(worktree_id)] {
         let scope_kind = if local_wt.is_none() {
