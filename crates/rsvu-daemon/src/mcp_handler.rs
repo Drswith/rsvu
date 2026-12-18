@@ -19,8 +19,8 @@ use crate::handler_evidence::ReadEvidenceArgs;
 use crate::handler_helpers::error_tag;
 use crate::inflight::InFlightEntry;
 use crate::mcp_schemas::{
-    parse_optional_bool, parse_optional_usize_range, parse_query_mode, parse_read_evidence_args,
-    parse_scope_mode, tools_list_payload,
+    parse_mcp_note_args, parse_mcp_recall_args, parse_optional_bool, parse_optional_usize_range,
+    parse_query_mode, parse_read_evidence_args, parse_scope_mode, tools_list_payload,
 };
 
 const JSONRPC_PAYLOAD_TOO_LARGE: i64 = -32002;
@@ -333,6 +333,34 @@ fn handle_tools_call(
             );
             map_ipc_to_mcp_tool(id, resp)
         }
+        "rsvu_note" => match parse_mcp_note_args(ctx, &args) {
+            Ok(req) => {
+                let probe_min_ack = build_minimal_note_ack_line(id, "note-dec-0000000000000000");
+                if probe_min_ack.len() > handler.config.max_response_bytes {
+                    return (
+                        synthesize_jsonrpc_error_line(
+                            id,
+                            JSONRPC_PAYLOAD_TOO_LARGE,
+                            "rsvu_note acknowledgement exceeds configured max_response_bytes",
+                        ),
+                        Some("payload_too_large"),
+                    );
+                }
+                let resp = handler.handle_note_write_cancellable(req, Some(&entry.cancel));
+                map_note_write_to_mcp_bounded(id, resp, handler.config.max_response_bytes)
+            }
+            Err(msg) => (
+                synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                Some("invalid_params"),
+            ),
+        },
+        "rsvu_recall" => match parse_mcp_recall_args(ctx, &args) {
+            Ok(req) => map_ipc_to_mcp_tool(id, handler.handle_recall(req, entry)),
+            Err(msg) => (
+                synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, msg),
+                Some("invalid_params"),
+            ),
+        },
         _ => (
             synthesize_jsonrpc_error_line(id, JSONRPC_INVALID_PARAMS, "unknown rsvu MCP tool"),
             Some("invalid_params"),
@@ -344,7 +372,9 @@ fn map_ipc_to_mcp_tool(id: &JsonRpcId, resp: IpcResponse) -> (Vec<u8>, Option<&'
     match resp {
         IpcResponse::Search { data, .. }
         | IpcResponse::HookPrompt { data, .. }
-        | IpcResponse::Evidence { data } => {
+        | IpcResponse::Evidence { data }
+        | IpcResponse::NoteWrite { data }
+        | IpcResponse::Recall { data, .. } => {
             let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
             let result = json!({
                 "content": [{ "type": "text", "text": text }],
@@ -381,4 +411,60 @@ fn map_ipc_to_mcp_tool(id: &JsonRpcId, resp: IpcResponse) -> (Vec<u8>, Option<&'
             Some("internal"),
         ),
     }
+}
+
+fn build_minimal_note_ack_line(id: &JsonRpcId, decision_id: &str) -> Vec<u8> {
+    let min_ack = json!({
+        "decision_id": decision_id,
+        "summary_omitted_for_response_budget": true
+    });
+    let txt = serde_json::to_string(&min_ack).unwrap_or_else(|_| "{}".to_owned());
+    let result = json!({
+        "content": [{ "type": "text", "text": txt }],
+        "structuredContent": min_ack,
+        "isError": false
+    });
+    synthesize_jsonrpc_result_line(id, result)
+}
+
+fn map_note_write_to_mcp_bounded(
+    id: &JsonRpcId,
+    resp: IpcResponse,
+    max_response_bytes: usize,
+) -> (Vec<u8>, Option<&'static str>) {
+    if let IpcResponse::NoteWrite { ref data } = resp {
+        let (full_line, tag) =
+            map_ipc_to_mcp_tool(id, IpcResponse::NoteWrite { data: data.clone() });
+        if full_line.len() <= max_response_bytes {
+            return (full_line, tag);
+        }
+        let ack = json!({
+            "decision_id": data.get("decision_id").cloned().unwrap_or(Value::Null),
+            "scope_kind": data.get("scope_kind").cloned().unwrap_or(Value::Null),
+            "repo_id": data.get("repo_id").cloned().unwrap_or(Value::Null),
+            "worktree_id": data.get("worktree_id").cloned().unwrap_or(Value::Null),
+            "topic_key": data.get("topic_key").cloned().unwrap_or(Value::Null),
+            "created_at": data.get("created_at").cloned().unwrap_or(Value::Null),
+            "redacted": data.get("redacted").cloned().unwrap_or(Value::Bool(false)),
+            "summary_omitted_for_response_budget": true,
+        });
+        let ack_txt = serde_json::to_string(&ack).unwrap_or_else(|_| "{}".to_owned());
+        let compact_line = synthesize_jsonrpc_result_line(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": ack_txt }],
+                "structuredContent": ack,
+                "isError": false
+            }),
+        );
+        if compact_line.len() <= max_response_bytes {
+            return (compact_line, None);
+        }
+        let did = data
+            .get("decision_id")
+            .and_then(Value::as_str)
+            .unwrap_or("note-dec-0000000000000000");
+        return (build_minimal_note_ack_line(id, did), None);
+    }
+    map_ipc_to_mcp_tool(id, resp)
 }

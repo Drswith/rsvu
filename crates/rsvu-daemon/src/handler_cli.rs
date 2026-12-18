@@ -1,6 +1,7 @@
 //! Daemon IPC handlers for `recall`, `show`, `stats`, and `note` commands (`DRS-213`).
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{ByteOffset, RsvuError, TurnSeq, resolve_scope};
@@ -202,6 +203,18 @@ impl HandlerState {
     }
 
     pub(crate) fn handle_note_write(&self, req: NoteWriteIpcRequest) -> IpcResponse {
+        self.handle_note_write_cancellable(req, None)
+    }
+
+    pub(crate) fn handle_note_write_cancellable(
+        &self,
+        req: NoteWriteIpcRequest,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> IpcResponse {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            self.metrics.reads_cancelled.fetch_add(1, Ordering::Relaxed);
+            return IpcResponse::Error(map_rsvu_error(RsvuError::Cancelled));
+        }
         if let Err(err) = req.ctx.validate() {
             self.metrics
                 .requests_rejected
@@ -247,9 +260,10 @@ impl HandlerState {
             text: req.text,
             topic_key,
         };
+        let effective_ts = req.created_at.unwrap_or_else(current_unix_secs);
         match self
             .writer
-            .enqueue_note_write_sync(write_req, current_unix_secs())
+            .enqueue_note_write_cancellable(write_req, effective_ts, cancel.cloned())
         {
             Ok(rec) => match serde_json::to_value(rec) {
                 Ok(data) => IpcResponse::NoteWrite { data },

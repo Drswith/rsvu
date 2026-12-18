@@ -210,6 +210,19 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
             reason: "usage: rsvu note [add] <TEXT> | rsvu note list".to_owned(),
         });
     }
+    let created_at = match parse_str_flag(flags, "--created-at") {
+        None => None,
+        Some(raw) => {
+            Some(
+                raw.trim()
+                    .parse::<i64>()
+                    .map_err(|_| RsvuError::InvalidDomainValue {
+                        field: "--created-at",
+                        reason: "expected signed 64-bit Unix timestamp in seconds".to_owned(),
+                    })?,
+            )
+        }
+    };
     let json_mode = has_flag(flags, "--json");
 
     let rec = if should_prefer_direct_db(flags) {
@@ -225,6 +238,7 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
             title,
             text,
             topic_raw.as_deref(),
+            created_at,
         )?
     } else {
         let ctx = build_cli_request_context(flags, cwd.clone())?;
@@ -236,6 +250,7 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
                     title: title.clone(),
                     text: text.clone(),
                     topic_key: topic_raw.clone(),
+                    created_at,
                 }))? {
                     IpcResponse::NoteWrite { data } => serde_json::from_value::<NoteRecord>(data)
                         .map_err(|e| RsvuError::Storage {
@@ -271,6 +286,7 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
                         title,
                         text,
                         topic_raw.as_deref(),
+                        created_at,
                     )?
                 } else {
                     return Err(ipc_err);
@@ -337,6 +353,7 @@ fn note_list_direct_db(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn note_write_direct_db(
     db_path: &Path,
     flags: &[OsString],
@@ -345,6 +362,7 @@ fn note_write_direct_db(
     title: Option<String>,
     text: String,
     topic_raw: Option<&str>,
+    created_at: Option<i64>,
 ) -> Result<NoteRecord, RsvuError> {
     let profile = parse_memory_profile_flag(flags)?;
     let pool = open_pool_with_budget(db_path, profile.budget())?;
@@ -363,7 +381,7 @@ fn note_write_direct_db(
             text,
             topic_key,
         },
-        current_unix_secs(),
+        created_at.unwrap_or_else(current_unix_secs),
     )
 }
 
