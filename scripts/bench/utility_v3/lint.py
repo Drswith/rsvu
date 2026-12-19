@@ -40,7 +40,10 @@ class CorpusLintReport:
     bureaucratic_turn_ratio: float
     self_hit_prompt_leaks: list[str]
     causal_order_violations: list[str]
-    passed: bool
+    confirm_colon_turn_count: int = 0
+    confirm_colon_turn_ratio: float = 0.0
+    unanchored_silent_negative_probes: list[str] = ()
+    passed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -74,10 +77,14 @@ def lint_scenarios(
     bureaucratic_hits = 0
     self_hit_leaks: list[str] = []
     order_violations: list[str] = []
+    confirm_colon_hits = 0
+    unanchored_neg_probes: list[str] = []
+    rel_path_re = re.compile(r"(?<![A-Za-z0-9_/])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)")
 
     for sc in scenarios:
         last_ts = -1
         ingested_user_texts: list[tuple[str, str]] = []
+        scenario_anchors: set[str] = set()
         for step in sc.steps:
             if step.timestamp_sec < last_ts:
                 order_violations.append(
@@ -104,6 +111,16 @@ def lint_scenarios(
                         low = turn.text.lower()
                         if any(bm in low for bm in BUREAUCRATIC_MARKERS):
                             bureaucratic_hits += 1
+                        if "确认：" in low or "确认:" in low:
+                            confirm_colon_hits += 1
+                    for pm in rel_path_re.finditer(turn.text):
+                        scenario_anchors.add(pm.group(1).lower())
+
+            elif step.kind == "manual_note":
+                if step.note_topic and step.note_topic.lower().startswith("path:"):
+                    scenario_anchors.add(step.note_topic.split(":", 1)[1].lower())
+                for pm in rel_path_re.finditer(step.note_text):
+                    scenario_anchors.add(pm.group(1).lower())
 
             elif step.kind == "noise_flood":
                 noise_span = (step.noise_rules_count * 2) + (step.chatter_turns_count * 1)
@@ -114,6 +131,12 @@ def lint_scenarios(
                 probes_total += 1
                 if pr.should_remain_silent:
                     silent_probes += 1
+                    if pr.category == "same_anchor_benign_negative":
+                        probe_paths = {p.lower() for p in pr.target_rel_paths}
+                        for pm in rel_path_re.finditer(pr.prompt):
+                            probe_paths.add(pm.group(1).lower())
+                        if not (probe_paths & scenario_anchors):
+                            unanchored_neg_probes.append(f"{sc.scenario_id}:{pr.probe_id}")
                 query_targets: list[tuple[str, str]] = [("prompt", pr.prompt)]
                 if pr.active_query is not None and pr.active_query.strip() and pr.active_query != pr.prompt:
                     query_targets.append(("active_query", pr.active_query))
@@ -140,11 +163,13 @@ def lint_scenarios(
             last_ts = max(last_ts, step_max_ts)
 
     b_ratio = round(bureaucratic_hits / max(1, user_turns), 4)
+    cc_ratio = round(confirm_colon_hits / max(1, user_turns), 4)
     silent_ratio = silent_probes / max(1, probes_total)
     passed = (
         len(tag_leaks) == 0
         and len(self_hit_leaks) == 0
         and len(order_violations) == 0
+        and len(unanchored_neg_probes) == 0
         and b_ratio <= max_bureaucratic_ratio
         and silent_ratio >= min_silent_probe_ratio
     )
@@ -158,5 +183,8 @@ def lint_scenarios(
         bureaucratic_turn_ratio=b_ratio,
         self_hit_prompt_leaks=self_hit_leaks,
         causal_order_violations=order_violations,
+        confirm_colon_turn_count=confirm_colon_hits,
+        confirm_colon_turn_ratio=cc_ratio,
+        unanchored_silent_negative_probes=unanchored_neg_probes,
         passed=passed,
     )

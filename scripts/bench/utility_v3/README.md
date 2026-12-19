@@ -17,7 +17,7 @@
 - `scripts/bench/utility_v3/lint.py`：**防古德哈特盲测集审计器**——自动拦截对话中夹带 `rule:/sym:/cfg:` 标签、公文词（`拍板确认`/`正式恢复`）占比超标、`S2` 式原句拷贝自命中，以及缺少同锚点静默负例。
 - `scripts/bench/utility_v3/replay.py`：在 `/tmp` 隔离 `HOME`/`CODEX_HOME`/`XDG_*` 构建真实 Git 仓库与双 Worktree，以 **`ab` 保 inode 追加**模拟真实长会话流式演进，杜绝未来信息穿越。
 - `scripts/bench/utility_v3/scorer.py`：直接对用户/Agent **实际可见的 `formatted_context`**（计入 `--max-chars` 截断后）打分，单独统计**记忆毒化率（Poison Rate）**、**字符预算截断丢失率**、**同仓兄弟文件凑数噪声占比**、**主动检索 `Decision` 提炼命中 vs `Message` 原始日志兜底占比**，并输出按仓库聚类的 Bootstrap 95% 置信区间。
-- `scripts/bench/utility_v3/seed_suite.py`：内置 12 组全新跨领域纵深场景（16 个因果探针），100% 覆盖口语序号拍板、>5 轮排障转绿假报错、异目标测试误消警、`rsvu note` 重算抹除、同文件三规则并存、90 天代码重构僵尸规则、220 字截头丢尾、无锚点业务红线、同义异词、英文试探句与跨 Worktree 禁令、单仓 120 规则高密度抗噪。
+- `scripts/bench/utility_v3/seed_suite.py`：内置 12 组跨领域纵深公开回归场景（17 个因果探针；注：内置种子集用于公开确定性回归，外部独立泛化须通过未参与开发的隔离盲测集评估），100% 覆盖口语序号拍板、>5 轮排障转绿假报错、异目标测试误消警、`rsvu note` 重算抹除、同文件三规则并存、90 天代码重构僵尸规则、220 字截头丢尾、无锚点业务红线、同义异词、英文试探句与跨 Worktree 禁令、单仓 120 规则高密度抗噪。
 - `scripts/bench/utility_v3/agent_ab.py`：下游 Coding Agent 四臂交叉端到端任务评测器（`no_memory` / `search_only` / `rsvu_hook_mcp` / `deja_hook_mcp`），用隐藏测试与 `git diff` 约束正则检验记忆是否真正减少了违约与返工。
 
 ## 3. 快速上手命令

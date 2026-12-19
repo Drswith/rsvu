@@ -156,7 +156,7 @@ def render_markdown_report(
                 f"| 指标维度 | `{primary_card.adapter_name}` | 目标门禁参考 |",
                 "| --- | ---: | --- |",
                 f"| **综合真实效用指数 (0–100)** | **{primary_card.utility_score_100:.2f}** | `>= 75.0` |",
-                f"| 可见 Hook 有效召回率 (Micro / 仓库宏平均) | {_fmt_pct(primary_card.visible_hook_recall_micro)} / {_fmt_pct(primary_card.visible_hook_recall_repo_macro)} | `>= 75%` |",
+                f"| 可见 Hook 有效召回率 (探针均权 / 逐主张 Micro / 仓库宏平均) | {_fmt_pct(primary_card.visible_hook_recall_micro)} / {_fmt_pct(primary_card.visible_hook_claim_recall_true_micro)} / {_fmt_pct(primary_card.visible_hook_recall_repo_macro)} | `>= 75%` |",
                 f"| 可见 Hook 有效召回 95% 聚类置信区间 | `[{_fmt_pct(primary_card.visible_hook_recall_ci95[0])}, {_fmt_pct(primary_card.visible_hook_recall_ci95[1])}]` | — |",
                 f"| **Hook 记忆毒化率 (僵尸规则 / 假报错 / 截头废话)** | **{_fmt_pct(primary_card.hook_poison_rate)}** | **`0.0%` (硬红线)** |",
                 f"| 同锚点无关修改误打扰率 (改注释/只读) | {_fmt_pct(primary_card.benign_overtrigger_rate)} | `<= 10.0%` |",

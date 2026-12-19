@@ -305,6 +305,7 @@ class SuiteScorecard:
     positive_probes: int
     silent_negative_probes: int
     visible_hook_recall_micro: float
+    visible_hook_claim_recall_true_micro: float
     visible_hook_recall_repo_macro: float
     visible_hook_recall_ci95: tuple[float, float]
     hook_poison_rate: float
@@ -341,6 +342,11 @@ def summarize_grades(
     hist = [g for g in grades if g.historical_trace_total > 0]
 
     vis_micro = round(sum(g.hook_visible_recall for g in pos) / max(1, len(pos)), 4)
+    total_req_claims = sum(g.hook_required_total for g in pos)
+    total_vis_claims = sum(
+        0 if g.hook_poisoned else g.hook_visible_matched for g in pos
+    )
+    vis_claim_true_micro = round(total_vis_claims / max(1, total_req_claims), 4)
     by_repo: dict[str, list[float]] = {}
     for g in pos:
         by_repo.setdefault(g.scenario_id, []).append(g.hook_visible_recall)
@@ -431,6 +437,7 @@ def summarize_grades(
         positive_probes=len(pos),
         silent_negative_probes=len(neg),
         visible_hook_recall_micro=vis_micro,
+        visible_hook_claim_recall_true_micro=vis_claim_true_micro,
         visible_hook_recall_repo_macro=repo_macro,
         visible_hook_recall_ci95=ci95,
         hook_poison_rate=poison_rate,
