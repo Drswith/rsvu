@@ -1,7 +1,8 @@
-//! Bilingual directive stance markers, speculative traps, and multi-turn option resolution.
+//! Bilingual directive stance markers, speculative/temporary traps, and multi-turn option resolution.
 
 use rsvu_core::TurnSeq;
 
+pub(crate) use crate::stance_colloquial::resolve_colloquial_unnumbered_choice;
 pub(crate) use crate::stance_options::resolve_colloquial_option_choice;
 
 use crate::analyzer::TurnInput;
@@ -46,6 +47,9 @@ pub(crate) const EXPLICIT_ADOPT_MARKERS: &[&str] = &[
     "统一使用",
     "统一采用",
     "统一设置",
+    "统一用",
+    "统一走",
+    "统一为",
     "全局约定",
     "项目约定",
     "明确规则",
@@ -54,6 +58,12 @@ pub(crate) const EXPLICIT_ADOPT_MARKERS: &[&str] = &[
     "一律由",
     "一律使用",
     "一律采用",
+    "一律走",
+    "一律按",
+    "全仓必须",
+    "全局必须",
+    "必须保留",
+    "必须统一",
     "必须使用",
     "必须校验",
     "必须改用",
@@ -61,6 +71,14 @@ pub(crate) const EXPLICIT_ADOPT_MARKERS: &[&str] = &[
     "必须设置",
     "必须采用",
     "必须遵循",
+    "默认放",
+    "挪周一",
+    "挪周二",
+    "挪周三",
+    "挪周四",
+    "挪周五",
+    "挪周六",
+    "挪周日",
     "canonical rule",
     "always use",
     "must always",
@@ -76,6 +94,8 @@ pub(crate) const CONFIRMED_CUE_MARKERS: &[&str] = &[
     "强制要求",
     "永久放弃",
     "严禁",
+    "禁止用",
+    "不要用",
     "正式",
     "确认",
     "明确恢复",
@@ -101,7 +121,14 @@ pub(crate) const ABANDON_MARKERS: &[&str] = &[
     "不再使用",
     "停止使用",
     "禁止使用",
+    "禁止用",
     "严禁使用",
+    "严禁用",
+    "不要用",
+    "不要使用",
+    "不得使用",
+    "不得用",
+    "不允许用",
     "严禁在",
     "不允许在",
     "禁止在",
@@ -167,6 +194,16 @@ const PENDING_OR_SPECULATIVE_MARKERS: &[&str] = &[
     "随口猜测",
     "猜测一下",
     "是不是以后",
+    "把草案写成",
+    "写成草案",
+    "草案：",
+    "草案:",
+    "点头才算",
+    "审批通过才",
+    "待审批",
+    "先做个成本估计",
+    "如果改成",
+    "要是改成",
     "maybe we should",
     "maybe we could",
     "thinking out loud",
@@ -174,6 +211,25 @@ const PENDING_OR_SPECULATIVE_MARKERS: &[&str] = &[
     "what if we",
     "wondering if",
     "not sure if",
+];
+
+const TEMPORARY_EXCEPTION_MARKERS: &[&str] = &[
+    "只限这次",
+    "仅限这次",
+    "只限本次",
+    "仅限本次",
+    "收摊就删",
+    "演完就删",
+    "测完就删",
+    "仅用于演示",
+    "只用于演示",
+    "临时跳过",
+    "先跳过",
+    "临时豁免",
+    "for this demo only",
+    "only for this demo",
+    "just for this demo",
+    "temporarily skip",
 ];
 
 const ROOT_CAUSE_MARKERS: &[&str] = &[
@@ -185,6 +241,13 @@ const ROOT_CAUSE_MARKERS: &[&str] = &[
     "故障根因:",
     "root cause:",
 ];
+
+pub(crate) fn is_temporary_exception(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    TEMPORARY_EXCEPTION_MARKERS
+        .iter()
+        .any(|m| lower.contains(m))
+}
 
 pub(crate) fn is_non_rule_trap(text: &str) -> bool {
     let lower = text.to_lowercase();
@@ -215,13 +278,33 @@ pub(crate) fn classify_directive_stance(
     has_direct_anchor: bool,
     max_span: u32,
 ) -> Option<(ConfirmationState, CandidatePolarity, u8, TurnSeq)> {
+    if is_temporary_exception(text) {
+        return None;
+    }
     let lower = text.to_lowercase();
     let base_seq = turns[idx].turn_seq;
 
     let is_restore = has_unnegated_marker(&lower, RESTORE_MARKERS);
     let has_anchored_rule = has_direct_anchor
-        && has_unnegated_marker(&lower, &["不静默", "直接转", "固定为", "允许读取", "必须"]);
-    let has_explicit_adopt_phrase = has_unnegated_marker(&lower, EXPLICIT_ADOPT_MARKERS);
+        && (has_unnegated_marker(
+            &lower,
+            &[
+                "不静默",
+                "直接转",
+                "固定为",
+                "允许读取",
+                "必须",
+                "从这儿进",
+                "由此进入",
+                "搬到",
+                "迁移到",
+            ],
+        ) || (lower.contains("只改")
+            && (lower.contains("其他层别")
+                || lower.contains("其他地方别")
+                || lower.contains("别的地方不要"))));
+    let has_explicit_adopt_phrase = has_unnegated_marker(&lower, EXPLICIT_ADOPT_MARKERS)
+        || (role == "user" && has_normative_user_must(&lower));
     let is_explicit_adopt = has_anchored_rule || has_explicit_adopt_phrase;
     let has_confirmed_cue = CONFIRMED_CUE_MARKERS.iter().any(|m| lower.contains(m));
     let is_abandon =
@@ -284,6 +367,25 @@ pub(crate) fn classify_directive_stance(
         }
     }
     None
+}
+
+fn has_normative_user_must(lower: &str) -> bool {
+    const NON_NORMATIVE_MUST_TAILS: &[&str] = &["得走", "先走", "承认", "得说", "吐槽"];
+    for raw_clause in lower.split([',', '，', ';', '；', '。', '.', '!', '！', '\n', '\r']) {
+        let clause = raw_clause.trim();
+        for (pos, _) in clause.match_indices("必须") {
+            if clause_negates_marker(clause, pos) {
+                continue;
+            }
+            let tail = clause[pos + "必须".len()..].trim_start();
+            if tail.chars().count() >= 2
+                && !NON_NORMATIVE_MUST_TAILS.iter().any(|t| tail.starts_with(t))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 const DIRECTIVE_NEGATION_PREFIXES: &[&str] = &[

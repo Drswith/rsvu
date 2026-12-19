@@ -311,6 +311,7 @@ pub fn write_confirmed_note(
                 &worktree_id,
                 &topic_str,
                 &decision_id,
+                &summary_text,
                 now_unix,
             )?;
         }

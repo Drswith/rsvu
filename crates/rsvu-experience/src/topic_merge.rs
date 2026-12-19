@@ -9,7 +9,11 @@ use crate::model::DecisionScope;
 use crate::topic_orthogonality::{
     MAX_COEXISTING_PATH_RULES, PRESERVE_MANUAL_NOTES_SQL, matches_reaffirm_slot,
     reset_and_load_latest_note_for_topic, select_superseded_slot_indices,
-    should_supersede_note_on_topic,
+    should_note_supersede_auto_rule, should_supersede_note_on_topic,
+};
+use crate::topic_relocation::{
+    apply_cross_path_relocation_supersession_in_tx, insert_linked_proposal_evidence_if_any,
+    reconcile_unanchored_tier_in_tx,
 };
 use crate::topic_store::{
     ChainStep, ChronologicalKey, StoredCandidateRow, classify_chain_step,
@@ -80,6 +84,10 @@ pub(crate) fn reconcile_affected_topics_in_tx(
         }
     }
 
+    if anchored_count > 0 {
+        apply_cross_path_relocation_supersession_in_tx(tx, repo_id)?;
+    }
+
     let after_shared = snapshot_topics_digest(tx, repo_id, None, affected_topics)?;
     let mut mutated_wts = BTreeSet::new();
     for wt in &worktrees {
@@ -116,8 +124,9 @@ fn reconcile_confirmed_repo_tier(
 
     let mut active_slots: Vec<PendingConfirmed> = Vec::new();
     for_each_topic_candidate(tx, repo_id, None, Some(topic_str), |cand| {
-        if let Some((ref note_did, note_ts, _)) = active_note
+        if let Some((ref note_did, note_ts, ref note_summary)) = active_note
             && cand.created_at <= note_ts
+            && should_note_supersede_auto_rule(topic_str, note_summary, &cand.claim_text)
         {
             let old_did = deterministic_decision_id(DecisionScope::Repo, &cand);
             insert_decision_row(
@@ -133,12 +142,14 @@ fn reconcile_confirmed_repo_tier(
                 Some(note_ts),
             )?;
             insert_decision_evidence_row(tx, &old_did, &cand)?;
+            insert_linked_proposal_evidence_if_any(tx, &old_did, &cand)?;
             return Ok(());
         }
 
         for cur in &mut active_slots {
             if cur.head.polarity == cand.polarity && cur.head.claim_text == cand.claim_text {
                 insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+                insert_linked_proposal_evidence_if_any(tx, &cur.decision_id, &cand)?;
                 cur.last_turn_seq = cand.turn_seq;
                 return Ok(());
             }
@@ -152,6 +163,7 @@ fn reconcile_confirmed_repo_tier(
         }) {
             let cur = &mut active_slots[slot_idx];
             insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
+            insert_linked_proposal_evidence_if_any(tx, &cur.decision_id, &cand)?;
             update_decision_on_reaffirm(tx, &cur.decision_id, &cand)?;
             cur.last_turn_seq = cand.turn_seq;
             cur.head = cand;
@@ -196,6 +208,7 @@ fn reconcile_confirmed_repo_tier(
             None,
         )?;
         insert_decision_evidence_row(tx, &new_did, &cand)?;
+        insert_linked_proposal_evidence_if_any(tx, &new_did, &cand)?;
         let seq = cand.turn_seq;
         retained.push(PendingConfirmed {
             decision_id: new_did,
@@ -342,19 +355,7 @@ fn sync_unanchored_decisions(
     tx.execute(&del_sql, params![repo_id.as_str(), worktree_id.as_str()])
         .map_err(map_tx_err)?;
 
-    for local_wt in [None, Some(worktree_id)] {
-        let scope_kind = if local_wt.is_none() {
-            DecisionScope::Repo
-        } else {
-            DecisionScope::Worktree
-        };
-        for_each_topic_candidate(tx, repo_id, local_wt, None, |cand| {
-            let did = deterministic_decision_id(scope_kind, &cand);
-            insert_decision_row(
-                tx, repo_id, local_wt, None, scope_kind, &did, &cand, "active", None, None,
-            )?;
-            insert_decision_evidence_row(tx, &did, &cand)
-        })?;
-    }
+    reconcile_unanchored_tier_in_tx(tx, repo_id, None)?;
+    reconcile_unanchored_tier_in_tx(tx, repo_id, Some(worktree_id))?;
     Ok(())
 }
