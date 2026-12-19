@@ -163,10 +163,7 @@ fn same_file_orthogonal_rules_coexist_while_comment_only_and_deleted_symbols_sta
     let repo = tmp.path().join("gateway");
     fs::create_dir_all(repo.join(".git"))?;
     fs::create_dir_all(repo.join("src/api"))?;
-    fs::write(
-        repo.join("src/api/gateway.rs"),
-        "pub struct V2Clean;\n",
-    )?;
+    fs::write(repo.join("src/api/gateway.rs"), "pub struct V2Clean;\n")?;
     let pool = open_pool(&tmp.path().join("ortho.db"))?;
 
     push_msg(

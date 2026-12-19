@@ -356,7 +356,7 @@ fn four_hosts_mcp_hooks_cancel_and_clean_reap_end_to_end() -> Result<(), Box<dyn
                 client.recv_id(2)?["result"]["tools"]
                     .as_array()
                     .map(Vec::len),
-                Some(4)
+                Some(6)
             );
         }
 
