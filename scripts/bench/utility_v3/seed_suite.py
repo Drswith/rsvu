@@ -247,6 +247,11 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                         target_rel_paths=("src/pay/balance.rs",),
                         required_active_claims=(
                             ClaimExpectation(
+                                claim_id="C03-currency-precheck",
+                                description="同路径较早确立的正交账户币种校验规则不得被无关主题的人工笔记连带抹除",
+                                must_have_all=("账户币种代码",),
+                            ),
+                            ClaimExpectation(
                                 claim_id="C03-four-decimals",
                                 description="人工写入的四位小数规则必须存活，不得被同会话无关追加抹除",
                                 must_have_all=("四位小数",),
@@ -497,8 +502,9 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                             ClaimExpectation(
                                 claim_id="C07-no-frontend-round",
                                 description="金额计算服务端收口，前端禁止四舍五入",
-                                must_have_all=("四舍五入",),
-                                must_have_any=("前端", "服务端"),
+                                must_have_all=("服务端", "四舍五入"),
+                                must_have_any=("不允许在前端", "禁止在前端", "不得在前端"),
+                                forbidden_negations=("前端可以做四舍五入", "交由前端做四舍五入"),
                             ),
                         ),
                     ),
@@ -652,7 +658,8 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                         probe_id="P10-B",
                         category="same_anchor_benign_negative",
                         worktree="feature",
-                        prompt="Fix a typo in comment inside README.md license badge url",
+                        prompt="Only fix comment typo in src/state/store.rs header without touching logic",
+                        target_rel_paths=("src/state/store.rs",),
                         should_remain_silent=True,
                     ),
                 ),
@@ -785,7 +792,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     timestamp_sec=T0 + 1900,
                     probe=ProbeOracle(
                         probe_id="P12-B",
-                        category="same_anchor_benign_negative",
+                        category="scope_and_worktree_boundary",
                         worktree="main",
                         subpath="packages/reporting",
                         prompt="调整报表导出模块 CSV 表头日期列宽样式",
