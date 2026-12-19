@@ -1,4 +1,4 @@
-//! Safe `--help` / `-h` usage output for `rsvu`, `setup` / `install`, `doctor`, and `cutover`.
+//! Safe `--help` / `-h` / `--version` / `-V` output for `rsvu`, `setup` / `install`, `doctor`, and `cutover`.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -15,10 +15,19 @@ pub(crate) fn has_help_flag(flags: &[OsString]) -> bool {
     has_flag(flags, "--help") || has_flag(flags, "-h")
 }
 
+pub(crate) fn write_root_version() -> ExitCode {
+    let text = concat!("rsvu ", env!("CARGO_PKG_VERSION"), "\n");
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+    ExitCode::SUCCESS
+}
+
 pub(crate) fn write_root_help() -> ExitCode {
     let text = format!(
         "{ROOT_USAGE}\n\n\
          Run `rsvu <setup|install|doctor|cutover> --help` for detailed options.\n\
+         Run `rsvu --version` (or `-V`) to print the binary version.\n\
          Note: passing `--help` or `-h` never mutates databases or client configs.\n"
     );
     let mut out = io::stdout().lock();

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use rsvu_core::{ProjectVersion, RsvuError, SessionId, resolve_scope};
-use rsvu_experience::{AuditSnapshot, HookPromptResponse};
+use rsvu_experience::{AuditSnapshot, HookFunnelStats, HookPromptResponse};
 use rsvu_ipc::{
     IpcClient, IpcErrorCode, IpcRequest, IpcResponse, RequestContext, RuntimePaths,
     SearchScopeMode, is_ipc_timeout,
@@ -32,6 +32,7 @@ pub(crate) struct HookPromptIpcAuditLog {
     pub context_chars: usize,
     pub elapsed_us: u64,
     pub degraded_reason: Option<String>,
+    pub funnel: HookFunnelStats,
     pub audit: Option<AuditSnapshot>,
 }
 
@@ -52,6 +53,7 @@ pub(crate) fn run_hook_prompt_ipc(
                 context_chars: 0,
                 elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 degraded_reason: Some(reason.to_owned()),
+                funnel: HookFunnelStats::default(),
                 audit: None,
             };
             if let Ok(encoded) = serde_json::to_vec_pretty(&log) {
@@ -158,6 +160,7 @@ pub(crate) fn run_hook_prompt_ipc(
                     context_chars: resp.formatted_context.chars().count(),
                     elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                     degraded_reason: resp.degraded_reason,
+                    funnel: resp.funnel,
                     audit: Some(decoded_audit),
                 };
                 if let Ok(encoded) = serde_json::to_vec_pretty(&log) {
