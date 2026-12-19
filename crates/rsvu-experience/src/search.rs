@@ -13,6 +13,8 @@ use rsvu_sqlite_ffi::Fts5TokenizeMode;
 use crate::model::{ConfirmationState, EvidencePointer};
 use crate::query_cache::load_scoped_active_decisions;
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
+use crate::recall_evolution::collect_same_session_tail_supplements;
+use crate::recall_sql::load_forgotten_session_set;
 use crate::search_fts::{
     MsgDedupKey, SCOPE_ANCHOR_ROWID_SQL, SCOPED_FTS_BOUNDED_ANCHORED_SQL, SCOPED_FTS_BOUNDED_SQL,
     SCOPED_FTS_SEARCH_SQL, is_search_stop_term, query_scoped_fts_candidates,
@@ -217,9 +219,14 @@ pub fn search_project_with_conn(
         ));
     }
 
+    let forgotten = load_forgotten_session_set(conn)?;
     let fts_rows =
         query_scoped_fts_candidates(conn, &scope, &req.query, &query_terms, req.limit.max(1))?;
+    let mut seed_sessions = Vec::new();
     for row in fts_rows {
+        if forgotten.contains(&(row.host.clone(), row.session_id.as_str().to_owned())) {
+            continue;
+        }
         let msg_key = row.key();
         if covered_msgs.contains(&msg_key) {
             continue;
@@ -229,6 +236,13 @@ pub fn search_project_with_conn(
         let overlap = query_terms.intersection(&msg_terms).count();
         let overlap_i32 = i32::try_from(overlap).unwrap_or(10);
         let score = 10 + overlap_i32 * 16 + exact_literal_bonus(&row.redacted_content, &exact_lits);
+        seed_sessions.push((
+            row.host.clone(),
+            row.source_id.clone(),
+            row.session_id.clone(),
+            row.byte_offset.as_u64(),
+            score,
+        ));
         ranked.push((
             SearchHit {
                 kind: SearchHitKind::Message,
@@ -252,6 +266,28 @@ pub fn search_project_with_conn(
                 worktree_id: None,
                 has_action_match: false,
             },
+        ));
+    }
+
+    for sup in collect_same_session_tail_supplements(
+        conn,
+        &scope,
+        &seed_sessions,
+        &forgotten,
+        None,
+        None,
+        &mut covered_msgs,
+    )? {
+        ranked.push((
+            SearchHit {
+                kind: SearchHitKind::Message,
+                topic_key: None,
+                confirmation_state: "history".to_owned(),
+                summary_text: sup.summary_text,
+                relevance_score: sup.base_score,
+                evidence: vec![sup.evidence],
+            },
+            sup.meta,
         ));
     }
 

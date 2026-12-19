@@ -15,6 +15,7 @@ use crate::model::{
     CandidatePolarity, ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision,
 };
 use crate::rank_format::{extract_dir_scaffolding, score_decision};
+use crate::rank_subject::has_conflicting_entity_modifier;
 use crate::recall_candidates::append_message_candidates;
 use crate::recall_format::normalize_harness_alias;
 use crate::recall_sql::{
@@ -211,6 +212,11 @@ pub(crate) fn recall_with_conn_internal(
                 40
             }
         } else {
+            if dec.topic_key.is_none()
+                && has_conflicting_entity_modifier(query_trimmed, &dec.summary_text)
+            {
+                continue;
+            }
             let mut s = score_decision(
                 &query_lower,
                 query_trimmed,
@@ -334,6 +340,16 @@ pub(crate) fn recall_with_conn_internal(
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
 
+    let mut seen_session_bodies: HashSet<(String, String)> = HashSet::new();
+    hits.retain(|h| {
+        if h.kind != SearchHitKind::Message {
+            return true;
+        }
+        seen_session_bodies.insert((
+            h.session_id.as_str().to_owned(),
+            h.summary_text.trim().to_owned(),
+        ))
+    });
     let total_matched = hits.len();
     let limit = req.limit.max(1);
     let page: Vec<RecallHit> = hits

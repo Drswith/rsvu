@@ -1,5 +1,6 @@
 //! Independent integration regressions for real-world memory utility & anti-poisoning mechanisms:
-//! 1. Manual `rsvu note` durability across subsequent sliding-window session recomputations.
+//! 1. Manual `rsvu note` durability across subsequent sliding-window session recomputations
+//!    (preserving orthogonal earlier file rules while superseding targeted same-subtopic rules).
 //! 2. Same-file (`path:`) orthogonal constraint coexistence vs. explicit supersession.
 //! 3. Long-message tail directive extraction under tight `--max-chars` budgets.
 //! 4. Specific `cargo test <target>` failure isolation & multi-turn root-cause lesson extraction.
@@ -96,7 +97,7 @@ fn push_msg(
 }
 
 #[test]
-fn manual_note_survives_subsequent_session_window_recompute_and_overrides_older_auto_rule()
+fn manual_note_survives_recompute_preserving_orthogonal_auto_rule_and_overriding_targeted_rule()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("wallet");
@@ -105,6 +106,7 @@ fn manual_note_survives_subsequent_session_window_recompute_and_overrides_older_
     let exclusion = ExclusionPolicy::with_standard_defaults();
     let redactor = Redactor::new_default()?;
 
+    // 1. Orthogonal earlier auto rule + manual note on the same file BOTH coexist after recompute.
     push_msg(
         &pool,
         &repo,
@@ -112,7 +114,7 @@ fn manual_note_survives_subsequent_session_window_recompute_and_overrides_older_
         "sess-1",
         1,
         1_000,
-        "修改 src/pay/balance.rs 时必须先校验旧版币种字段。",
+        "修改 src/pay/balance.rs 时必须先校验账户币种代码。",
     )?;
     let _ = write_confirmed_note(
         &pool,
@@ -122,7 +124,7 @@ fn manual_note_survives_subsequent_session_window_recompute_and_overrides_older_
             cwd: repo.clone(),
             scope_kind: NoteScopeKind::Repo,
             title: None,
-            text: "余额内部运算一律保留四位小数，仅在展示层按精度截断。".to_owned(),
+            text: "钱包余额内部运算一律保留四位小数，仅在展示层按币种精度截断。".to_owned(),
             topic_key: Some(parse_note_topic_key("path:src/pay/balance.rs")?),
         },
         1_500,
@@ -137,13 +139,47 @@ fn manual_note_survives_subsequent_session_window_recompute_and_overrides_older_
         "顺手把弹窗文案里的一个错别字修掉。",
     )?;
 
+    // 2. Explicitly overriding manual note on src/pay/settle.rs supersedes the older auto rule.
+    push_msg(
+        &pool,
+        &repo,
+        "s2.jsonl",
+        "sess-2",
+        1,
+        3_000,
+        "修改 src/pay/settle.rs 时必须先校验旧版币种字段。",
+    )?;
+    let _ = write_confirmed_note(
+        &pool,
+        &exclusion,
+        &redactor,
+        &NoteWriteRequest {
+            cwd: repo.clone(),
+            scope_kind: NoteScopeKind::Repo,
+            title: None,
+            text: "取代旧版币种字段校验，src/pay/settle.rs 统一改按 ISO-4217 标准码校验。"
+                .to_owned(),
+            topic_key: Some(parse_note_topic_key("path:src/pay/settle.rs")?),
+        },
+        3_500,
+    )?;
+    push_msg(
+        &pool,
+        &repo,
+        "s2.jsonl",
+        "sess-2",
+        2,
+        4_000,
+        "补充一条无关日志格式调整。",
+    )?;
+
     let engine = ProjectExperienceEngine::new();
-    let resp = engine.query_project(
+    let resp_ortho = engine.query_project(
         &pool,
         &ProjectQueryRequest {
-            cwd: repo,
+            cwd: repo.clone(),
             host: "codex".to_owned(),
-            session_id: SessionId::parse("probe")?,
+            session_id: SessionId::parse("probe-ortho")?,
             prompt: "修改 src/pay/balance.rs 的余额加减逻辑".to_owned(),
             mode: QueryMode::HookPrompt,
             max_items: 5,
@@ -151,8 +187,34 @@ fn manual_note_survives_subsequent_session_window_recompute_and_overrides_older_
             include_global_rules: true,
         },
     )?;
-    assert!(resp.formatted_context.contains("四位小数"));
-    assert!(!resp.formatted_context.contains("旧版币种字段"));
+    assert!(resp_ortho.formatted_context.contains("四位小数"));
+    assert!(
+        resp_ortho.formatted_context.contains("账户币种代码"),
+        "orthogonal earlier currency-check rule must coexist with four-decimal note: {}",
+        resp_ortho.formatted_context
+    );
+
+    let resp_override = engine.query_project(
+        &pool,
+        &ProjectQueryRequest {
+            cwd: repo,
+            host: "codex".to_owned(),
+            session_id: SessionId::parse("probe-override")?,
+            prompt: "修改 src/pay/settle.rs 的币种校验逻辑".to_owned(),
+            mode: QueryMode::HookPrompt,
+            max_items: 5,
+            max_context_chars: 1200,
+            include_global_rules: true,
+        },
+    )?;
+    assert!(resp_override.formatted_context.contains("ISO-4217"));
+    assert!(
+        !resp_override
+            .formatted_context
+            .contains("必须先校验旧版币种字段"),
+        "targeted override note must supersede older auto rule: {}",
+        resp_override.formatted_context
+    );
     Ok(())
 }
 
@@ -163,7 +225,10 @@ fn same_file_orthogonal_rules_coexist_while_comment_only_and_deleted_symbols_sta
     let repo = tmp.path().join("gateway");
     fs::create_dir_all(repo.join(".git"))?;
     fs::create_dir_all(repo.join("src/api"))?;
-    fs::write(repo.join("src/api/gateway.rs"), "pub struct V2Clean;\n")?;
+    fs::write(
+        repo.join("src/api/gateway.rs"),
+        "pub struct V2Clean;\n// legacy_v1_compat_field was removed in v2\n",
+    )?;
     let pool = open_pool(&tmp.path().join("ortho.db"))?;
 
     push_msg(

@@ -9,6 +9,7 @@ use rsvu_core::{
 
 use crate::model::EvidencePointer;
 use crate::recall::{RecallHit, RecallQueryRequest, extract_recall_tokens};
+use crate::recall_evolution::collect_same_session_tail_supplements;
 use crate::recall_format::normalize_harness_alias;
 use crate::recall_fts::query_scoped_fts_candidates_filtered;
 use crate::recall_sql::{MsgRowTuple, query_recent_messages};
@@ -105,6 +106,7 @@ pub(crate) fn append_message_candidates(
         harness_norm,
         req.since_unix,
     )?;
+    let mut seed_sessions: Vec<(String, SourceId, SessionId, u64, i32)> = Vec::new();
     for row in fts_rows {
         let key = row.key();
         if forgotten.contains(&(row.host.clone(), row.session_id.as_str().to_owned()))
@@ -118,6 +120,13 @@ pub(crate) fn append_message_candidates(
         let msg_terms = extract_recall_tokens(&row.redacted_content);
         let overlap = i32::try_from(query_terms.intersection(&msg_terms).count()).unwrap_or(10);
         let score = 10 + overlap * 16 + exact_literal_bonus(&row.redacted_content, exact_lits);
+        seed_sessions.push((
+            row.host.clone(),
+            row.source_id.clone(),
+            row.session_id.clone(),
+            row.byte_offset.as_u64(),
+            score,
+        ));
         ranked.push((
             RecallHit {
                 kind: SearchHitKind::Message,
@@ -149,6 +158,36 @@ pub(crate) fn append_message_candidates(
                 worktree_id: Some(scope.worktree_id.as_str().to_owned()),
                 has_action_match: false,
             },
+        ));
+    }
+    for sup in collect_same_session_tail_supplements(
+        conn,
+        scope,
+        &seed_sessions,
+        forgotten,
+        harness_norm,
+        req.since_unix,
+        covered_msgs,
+    )? {
+        let ev = sup.evidence;
+        ranked.push((
+            RecallHit {
+                kind: SearchHitKind::Message,
+                repo_id: Some(scope.repo_id.clone()),
+                worktree_id: Some(scope.worktree_id.clone()),
+                scope_kind: None,
+                topic_key: None,
+                confirmation_state: "history".to_owned(),
+                polarity: None,
+                host: ev.host.clone(),
+                session_id: ev.session_id.clone(),
+                created_at: ev.created_at,
+                evidence_offset: ev.evidence_offset,
+                summary_text: sup.summary_text,
+                relevance_score: sup.base_score,
+                evidence: vec![ev],
+            },
+            sup.meta,
         ));
     }
     for (hit, meta) in lookup_action_matched_messages(conn, scope, exact_lits, covered_msgs)? {
