@@ -1,8 +1,81 @@
-//! Deterministic `TopicKey` structural anchor extraction and command normalization helpers.
+//! Deterministic `TopicKey` structural anchor extraction, relocation detection, and command helpers.
 
 use rsvu_core::{AnchorKind, TopicKey};
 
 use crate::analyzer::TurnActionInput;
+
+const FILE_DELETION_CUES: &[&str] = &[
+    "整个删了",
+    "删掉了",
+    "全删了",
+    "已删除",
+    "删除了",
+    "已移除",
+    "废弃了",
+    " was deleted",
+    " is deleted",
+    " was removed",
+    " removed ",
+];
+
+const FILE_RELOCATION_CUES: &[&str] = &[
+    "搬到",
+    "迁到",
+    "迁移到",
+    "迁移至",
+    "移到",
+    "改到",
+    "挪到",
+    "moved to ",
+    "migrated to ",
+    "relocated to ",
+];
+
+/// Detects explicit cross-file deletion + relocation statements (e.g. `"core/refund.rs 整个删了，roundDue 搬到 ledger/dust.rs"`),
+/// returning `(old_path_topic, new_path_topic)`.
+#[must_use]
+pub(crate) fn extract_relocation_paths(text: &str) -> Option<(TopicKey, TopicKey)> {
+    let lower = text.to_lowercase();
+    if !FILE_DELETION_CUES.iter().any(|c| lower.contains(c))
+        || !FILE_RELOCATION_CUES.iter().any(|c| lower.contains(c))
+    {
+        return None;
+    }
+    let delimiters = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '[' | ']'
+                    | '('
+                    | ')'
+                    | '`'
+                    | '"'
+                    | '\''
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '（'
+                    | '）'
+                    | '、'
+                    | '：'
+            )
+    };
+    let mut paths: Vec<&str> = Vec::new();
+    for raw_tok in text.split(delimiters) {
+        let tok = raw_tok
+            .trim_start_matches([',', ';'])
+            .trim_end_matches([',', '.', ';', ':', '：']);
+        if looks_like_rel_file_path(tok) && !paths.contains(&tok) {
+            paths.push(tok);
+        }
+    }
+    if paths.len() < 2 {
+        return None;
+    }
+    let old_tk = TopicKey::new(AnchorKind::RelPath, paths[0]).ok()?;
+    let new_tk = TopicKey::new(AnchorKind::RelPath, paths[1]).ok()?;
+    (old_tk != new_tk).then_some((old_tk, new_tk))
+}
 
 /// Extracts a deterministic `TopicKey` strictly from explicit structural anchors (`DRS-193` §4).
 #[must_use]
@@ -29,8 +102,6 @@ pub fn extract_deterministic_topic_key(
                     | '：'
             )
     };
-    let clean_tok = |raw: &'static str| raw;
-    let _ = clean_tok;
     for raw_tok in text.split(delimiters) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
@@ -39,6 +110,11 @@ pub fn extract_deterministic_topic_key(
             return Some(k);
         }
     }
+
+    if let Some((_, new_tk)) = extract_relocation_paths(text) {
+        return Some(new_tk);
+    }
+
     for raw_tok in text.split(delimiters) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
@@ -261,6 +337,10 @@ fn looks_like_rel_file_path(tok: &str) -> bool {
                 | "md"
                 | "yaml"
                 | "yml"
+                | "cc"
+                | "cpp"
+                | "c"
+                | "h"
         )
 }
 
@@ -328,9 +408,11 @@ const DIRECTIVE_CLAIM_CUES: &[&str] = &[
     "严禁",
     "禁止",
     "不允许",
+    "不要用",
     "一律",
     "统一以",
     "统一使用",
+    "统一用",
     "彻底删",
     "正式恢复",
     "恢复使用",

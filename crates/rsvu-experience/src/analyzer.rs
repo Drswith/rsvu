@@ -9,7 +9,8 @@ use crate::anchor_extract::{
 };
 use crate::model::{CandidatePolarity, ConfirmationState, ExtractedCandidate, WindowBudget};
 use crate::stance_rules::{
-    classify_directive_stance, is_non_rule_trap, resolve_colloquial_option_choice,
+    classify_directive_stance, is_non_rule_trap, is_temporary_exception,
+    resolve_colloquial_option_choice, resolve_colloquial_unnumbered_choice,
 };
 
 /// Structured action attached to a turn read from `actions`.
@@ -140,6 +141,7 @@ pub fn analyze_turn_slice(
         let stripped = strip_markdown_blockquotes(&bounded_body);
         if stripped.trim().is_empty()
             || is_non_rule_trap(&stripped)
+            || is_temporary_exception(&stripped)
             || has_reverted_edit_in_span(turns, idx, budget.max_candidate_span_turns)
         {
             continue;
@@ -152,6 +154,14 @@ pub fn analyze_turn_slice(
                 &stripped,
                 budget.max_candidate_span_turns,
             )
+            .or_else(|| {
+                resolve_colloquial_unnumbered_choice(
+                    turns,
+                    idx,
+                    &stripped,
+                    budget.max_candidate_span_turns,
+                )
+            })
         {
             out.push(ExtractedCandidate {
                 turn_seq: turn.turn_seq,

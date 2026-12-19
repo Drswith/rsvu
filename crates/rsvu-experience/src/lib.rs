@@ -27,9 +27,11 @@ pub(crate) mod privacy_purge_scan;
 pub mod query_cache;
 pub(crate) mod rank_format;
 pub(crate) mod rank_guards;
+pub(crate) mod rank_subject;
 pub mod recall;
 pub(crate) mod recall_cache;
 pub(crate) mod recall_candidates;
+pub(crate) mod recall_evolution;
 pub mod recall_format;
 pub(crate) mod recall_fts;
 pub(crate) mod recall_sql;
@@ -40,12 +42,14 @@ pub(crate) mod search_rank;
 pub(crate) mod search_summary;
 pub mod session_show;
 pub(crate) mod session_show_format;
+pub(crate) mod stance_colloquial;
 pub(crate) mod stance_options;
 mod stance_rules;
 pub(crate) mod stats_format;
 pub mod stats_store;
 pub mod topic_merge;
 pub(crate) mod topic_orthogonality;
+pub(crate) mod topic_relocation;
 pub(crate) mod topic_store;
 pub(crate) mod window_sql;
 pub mod window_tx;
@@ -66,7 +70,7 @@ pub use legacy_import::{
 };
 pub use model::{
     AuditMetrics, AuditSnapshot, CandidatePolarity, CodexExperienceIngestReport, ConfirmationState,
-    DEFAULT_RULE_VERSION_NUM, DecisionScope, EvidencePointer, ExtractedCandidate,
+    DEFAULT_RULE_VERSION_NUM, DecisionScope, EvidencePointer, ExtractedCandidate, HookFunnelStats,
     HookPromptResponse, IngestExtractMode, ProjectQueryRequest, QueryMode, RecalledDecision,
     UnanchoredConflict, WindowBudget, WindowExtractReport,
 };
