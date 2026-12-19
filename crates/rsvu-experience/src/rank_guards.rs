@@ -1,12 +1,13 @@
-//! Benign comment-edit suppression, live-workspace zombie symbol checks, and tight-budget formatting.
+//! Benign comment-edit suppression, live-workspace zombie symbol/file checks, and tight-budget formatting.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use rsvu_core::ResolvedScope;
 
 use crate::model::{CandidatePolarity, ConfirmationState, RecalledDecision};
+use crate::rank_subject::{extract_retention_code_symbols, strip_source_comments};
 
 const MAX_WORKSPACE_FILE_CHECK_BYTES: u64 = 256 * 1024;
 
@@ -118,9 +119,17 @@ pub(crate) fn is_benign_non_logic_edit_prompt(prompt_lower: &str) -> bool {
         .any(|m| scrubbed.contains(m))
 }
 
-/// Returns true when an active `Adopt` rule mandates retaining a specific `snake_case` symbol in a
-/// `path:` file strictly contained inside the caller's canonical worktree and that file no longer
-/// contains the symbol.
+enum ContainedFileResolution {
+    RegularFile(PathBuf),
+    MissingInPopulatedDir,
+    Unverifiable,
+}
+
+/// Returns true when an active `Adopt` rule mandates retaining specific `snake_case` or `camelCase`
+/// symbols (or an entire file) inside a `path:` file strictly contained in the caller's canonical
+/// worktree, and either:
+/// - the file exists and none of the referenced symbols survive in non-comment code, or
+/// - the file itself was deleted from an existing, populated non-symlink module directory.
 pub(crate) fn is_stale_deleted_symbol_retention_rule(
     cwd: &Path,
     scope: &ResolvedScope,
@@ -136,90 +145,135 @@ pub(crate) fn is_stale_deleted_symbol_retention_rule(
         return false;
     };
     let low = dec.summary_text.to_lowercase();
-    let mandates_retention = ["必须保留", "保留 ", "must keep", "must retain"]
-        .iter()
-        .any(|m| low.contains(m));
+    let mandates_retention = [
+        "必须保留",
+        "保留 ",
+        "只改 ",
+        "must keep",
+        "must retain",
+        "only modify ",
+    ]
+    .iter()
+    .any(|m| low.contains(m));
     if !mandates_retention {
         return false;
     }
 
-    let referenced_symbols: Vec<&str> = dec
-        .summary_text
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|tok| {
-            tok.len() >= 8
-                && tok.contains('_')
-                && tok.chars().any(|c| c.is_ascii_alphabetic())
-                && !rel_path.contains(tok)
-        })
-        .collect();
-    if referenced_symbols.is_empty() {
-        return false;
-    }
+    let referenced_symbols = extract_retention_code_symbols(&dec.summary_text, rel_path);
 
-    let Some(file_path) = resolve_contained_worktree_file(cwd, scope, rel_path) else {
-        return false;
-    };
-    let Ok(meta) = fs::symlink_metadata(&file_path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || meta.len() > MAX_WORKSPACE_FILE_CHECK_BYTES
-    {
-        return false;
+    match resolve_contained_worktree_file(cwd, scope, rel_path) {
+        ContainedFileResolution::Unverifiable => false,
+        ContainedFileResolution::MissingInPopulatedDir => true,
+        ContainedFileResolution::RegularFile(file_path) => {
+            if referenced_symbols.is_empty() {
+                return false;
+            }
+            let Ok(meta) = fs::symlink_metadata(&file_path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() > MAX_WORKSPACE_FILE_CHECK_BYTES
+            {
+                return false;
+            }
+            let Ok(file) = File::open(&file_path) else {
+                return false;
+            };
+            let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(1024));
+            if file
+                .take(MAX_WORKSPACE_FILE_CHECK_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(src_text) = std::str::from_utf8(&buf) else {
+                return false;
+            };
+            let code_only = strip_source_comments(src_text, rel_path);
+            referenced_symbols
+                .iter()
+                .all(|sym| !code_only.contains(sym))
+        }
     }
-    let Ok(file) = File::open(&file_path) else {
-        return false;
-    };
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(1024));
-    if file
-        .take(MAX_WORKSPACE_FILE_CHECK_BYTES + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return false;
-    }
-    let Ok(src_text) = std::str::from_utf8(&buf) else {
-        return false;
-    };
-    referenced_symbols.iter().all(|sym| !src_text.contains(sym))
 }
 
 fn resolve_contained_worktree_file(
     cwd: &Path,
     scope: &ResolvedScope,
     rel_path: &str,
-) -> Option<PathBuf> {
+) -> ContainedFileResolution {
     let trimmed = rel_path.trim();
     if trimmed.is_empty() {
-        return None;
+        return ContainedFileResolution::Unverifiable;
     }
     let rel = Path::new(trimmed);
     let mut normal_segments = Vec::new();
     for comp in rel.components() {
         match comp {
             Component::Normal(seg) if !seg.is_empty() => normal_segments.push(seg),
-            _ => return None,
+            _ => return ContainedFileResolution::Unverifiable,
         }
     }
     if normal_segments.is_empty() {
-        return None;
+        return ContainedFileResolution::Unverifiable;
     }
 
-    let canon_root = derive_canonical_worktree_root(cwd, scope)?;
+    let Some(canon_root) = derive_canonical_worktree_root(cwd, scope) else {
+        return ContainedFileResolution::Unverifiable;
+    };
     let mut cur = canon_root.clone();
-    for seg in normal_segments {
+    let last_idx = normal_segments.len() - 1;
+    for (idx, seg) in normal_segments.into_iter().enumerate() {
+        let parent_dir = cur.clone();
         cur.push(seg);
-        let meta = fs::symlink_metadata(&cur).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return ContainedFileResolution::Unverifiable;
+                }
+            }
+            Err(err) if idx == last_idx && err.kind() == io::ErrorKind::NotFound => {
+                if parent_dir != canon_root
+                    && dir_has_regular_source_sibling(&parent_dir, &canon_root)
+                {
+                    return ContainedFileResolution::MissingInPopulatedDir;
+                }
+                return ContainedFileResolution::Unverifiable;
+            }
+            Err(_) => return ContainedFileResolution::Unverifiable,
         }
     }
-    let canon_target = fs::canonicalize(&cur).ok()?;
-    canon_target
-        .starts_with(&canon_root)
-        .then_some(canon_target)
+    let Ok(canon_target) = fs::canonicalize(&cur) else {
+        return ContainedFileResolution::Unverifiable;
+    };
+    if canon_target.starts_with(&canon_root) {
+        ContainedFileResolution::RegularFile(canon_target)
+    } else {
+        ContainedFileResolution::Unverifiable
+    }
+}
+
+fn dir_has_regular_source_sibling(dir: &Path, canon_root: &Path) -> bool {
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    if !canon_dir.starts_with(canon_root) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&canon_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        if let Ok(ft) = ent.file_type()
+            && !ft.is_symlink()
+            && ft.is_file()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn derive_canonical_worktree_root(cwd: &Path, scope: &ResolvedScope) -> Option<PathBuf> {
@@ -232,14 +286,14 @@ fn derive_canonical_worktree_root(cwd: &Path, scope: &ResolvedScope) -> Option<P
     fs::canonicalize(root).ok()
 }
 
-/// Bridges compound engineering symptom descriptions to architectural mechanism terms when at least
-/// one lexical overlap span already exists (`independent_spans >= 1`).
+/// Bridges compound engineering symptom descriptions to architectural mechanism terms only when
+/// at least two independent lexical overlap spans already exist (`independent_spans >= 2`).
 pub(crate) fn symptom_mechanism_bridge_bonus(
     prompt_lower: &str,
     summary_lower: &str,
     independent_spans: usize,
 ) -> i32 {
-    if independent_spans == 0 {
+    if independent_spans < 2 {
         return 0;
     }
     let auth_drop_symptom = ["掉线", "踢回", "退出登录", "logged out", "kicked to login"]

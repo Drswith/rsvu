@@ -15,6 +15,8 @@ pub(crate) const MAX_COEXISTING_PATH_RULES: usize = 8;
 const WHOLESALE_REVERSAL_MARKERS: &[&str] = &[
     "正式推翻",
     "正式取代",
+    "取代旧",
+    "推翻旧",
     "切换为方案",
     "revert to",
     "never mind",
@@ -24,8 +26,11 @@ const WHOLESALE_REVERSAL_MARKERS: &[&str] = &[
 const EXPLICIT_OVERRIDE_MARKERS: &[&str] = &[
     "正式推翻",
     "正式取代",
+    "取代",
+    "推翻",
     "改为",
     "改用",
+    "改按",
     "换成",
     "换用",
     "替换为",
@@ -53,6 +58,8 @@ const EXPLICIT_OVERRIDE_MARKERS: &[&str] = &[
     "move to ",
     "instead of",
     "replace ",
+    "supersede",
+    "override",
 ];
 
 /// SQL predicate preserving human `rsvu note` and imported legacy notes during auto candidate reconciliation.
@@ -159,20 +166,46 @@ pub(crate) fn reset_and_load_latest_note_for_topic(
     Ok(Some(newest.clone()))
 }
 
+/// Returns true when a manual note on `topic_str` should supersede an older auto-extracted
+/// confirmed rule on the same topic, allowing orthogonal file-level constraints to coexist.
+#[must_use]
+pub(crate) fn should_note_supersede_auto_rule(
+    topic_str: &str,
+    note_summary: &str,
+    auto_claim: &str,
+) -> bool {
+    let Some(rel_path) = topic_str.strip_prefix("path:") else {
+        return true;
+    };
+    if is_wholesale_reversal_claim(note_summary) {
+        return true;
+    }
+    if is_explicit_override_claim(note_summary) {
+        return !has_specific_non_path_terms(rel_path, note_summary)
+            || shares_any_non_path_subtopic(rel_path, auto_claim, note_summary);
+    }
+    shares_strong_non_path_subtopic(rel_path, auto_claim, note_summary)
+}
+
 /// Returns true when `cand` explicitly supersedes a manual note on `topic_str`.
 pub(crate) fn should_supersede_note_on_topic(
     topic_str: &str,
-    _note_summary: &str,
+    note_summary: &str,
     cand: &StoredCandidateRow,
 ) -> bool {
-    let Some(_rel_path) = topic_str.strip_prefix("path:") else {
+    let Some(rel_path) = topic_str.strip_prefix("path:") else {
         return true;
     };
-    is_wholesale_reversal_claim(&cand.claim_text) || is_explicit_override_claim(&cand.claim_text)
+    if is_wholesale_reversal_claim(&cand.claim_text) {
+        return true;
+    }
+    is_explicit_override_claim(&cand.claim_text)
+        && (!has_specific_non_path_terms(rel_path, &cand.claim_text)
+            || shares_any_non_path_subtopic(rel_path, note_summary, &cand.claim_text))
 }
 
 /// Selects indices in `existing_heads` that `cand` supersedes on `topic_str`, preserving orthogonal
-/// rules and orthogonal bans on the same `path:` file.
+/// rules and orthogonal bans on the same `path:` file without single-word accidental clobbering.
 pub(crate) fn select_superseded_slot_indices(
     topic_str: &str,
     existing_heads: &[&StoredCandidateRow],
@@ -185,11 +218,18 @@ pub(crate) fn select_superseded_slot_indices(
         return Vec::new();
     }
 
+    let cand_has_override = is_explicit_override_claim(&cand.claim_text);
     let subtopic_matches: Vec<usize> = existing_heads
         .iter()
         .enumerate()
         .filter_map(|(idx, prev)| {
-            shares_non_path_subtopic(rel_path, &prev.claim_text, &cand.claim_text).then_some(idx)
+            let allow_single_overlap = prev.polarity != cand.polarity || cand_has_override;
+            let matched = if allow_single_overlap {
+                shares_any_non_path_subtopic(rel_path, &prev.claim_text, &cand.claim_text)
+            } else {
+                shares_strong_non_path_subtopic(rel_path, &prev.claim_text, &cand.claim_text)
+            };
+            matched.then_some(idx)
         })
         .collect();
     if !subtopic_matches.is_empty() {
@@ -199,7 +239,7 @@ pub(crate) fn select_superseded_slot_indices(
     if is_wholesale_reversal_claim(&cand.claim_text) {
         return (0..existing_heads.len()).collect();
     }
-    if is_explicit_override_claim(&cand.claim_text) {
+    if cand_has_override {
         if existing_heads.len() == 1 || !has_specific_non_path_terms(rel_path, &cand.claim_text) {
             return vec![existing_heads.len() - 1];
         }
@@ -221,7 +261,7 @@ pub(crate) fn matches_reaffirm_slot(
     match topic_str.strip_prefix("path:") {
         None => true,
         Some(rel_path) => {
-            shares_non_path_subtopic(rel_path, &existing.claim_text, &cand.claim_text)
+            shares_strong_non_path_subtopic(rel_path, &existing.claim_text, &cand.claim_text)
         }
     }
 }
@@ -369,8 +409,31 @@ fn has_specific_non_path_terms(rel_path: &str, claim: &str) -> bool {
     !non_path_terms(rel_path, claim).is_empty()
 }
 
-pub(crate) fn shares_non_path_subtopic(rel_path: &str, prev_claim: &str, next_claim: &str) -> bool {
+pub(crate) fn shares_any_non_path_subtopic(
+    rel_path: &str,
+    prev_claim: &str,
+    next_claim: &str,
+) -> bool {
     let terms_a = non_path_terms(rel_path, prev_claim);
     let terms_b = non_path_terms(rel_path, next_claim);
     terms_a.intersection(&terms_b).next().is_some()
+}
+
+pub(crate) fn shares_strong_non_path_subtopic(
+    rel_path: &str,
+    prev_claim: &str,
+    next_claim: &str,
+) -> bool {
+    let terms_a = non_path_terms(rel_path, prev_claim);
+    let terms_b = non_path_terms(rel_path, next_claim);
+    if terms_a.is_empty() || terms_b.is_empty() {
+        return false;
+    }
+    let shared = terms_a.intersection(&terms_b).count();
+    let min_len = terms_a.len().min(terms_b.len());
+    if min_len <= 2 {
+        shared >= 1
+    } else {
+        shared >= 2
+    }
 }

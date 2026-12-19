@@ -16,6 +16,60 @@ import platform
 import re
 import shutil
 import sqlite3
+
+def expand_forbidden_candidate_polarities(raw_kinds: list[str]) -> set[str]:
+    """Maps frozen v1 oracle candidate labels to decoded polarities ('abandon' / 'adopt') and raw kinds."""
+    polarities: set[str] = set()
+    for k in raw_kinds:
+        low = k.strip().lower()
+        polarities.add(low)
+        if low in ("abandoned_approach", "ban_rule", "abandon", "confirmed:abandon", "inferred:abandon"):
+            polarities.update(("abandon", "confirmed:abandon", "inferred:abandon"))
+        if low in ("adopted_approach", "adopt_rule", "adopt", "confirmed:adopt", "inferred:adopt"):
+            polarities.update(("adopt", "confirmed:adopt", "inferred:adopt"))
+    return polarities
+
+
+def count_forbidden_candidates(
+    conn: sqlite3.Connection, source_id: str, turn_seq: int, raw_kinds: list[str]
+) -> int:
+    forbidden = expand_forbidden_candidate_polarities(raw_kinds)
+    rows = conn.execute(
+        "SELECT candidate_kind FROM experience_candidates WHERE source_id=? AND turn_seq=?",
+        (source_id, turn_seq),
+    ).fetchall()
+    matched = 0
+    for (ck_raw,) in rows:
+        ck = str(ck_raw or "").strip().lower()
+        decoded_pol = ck.split(":", 1)[-1] if ":" in ck else ck
+        if ck in forbidden or decoded_pol in forbidden:
+            matched += 1
+    return matched
+
+
+def verify_forbidden_candidate_mutation_self_test() -> None:
+    """Mandatory mutation guard ensuring encoded 'confirmed:abandon'/'inferred:abandon' never pass vacuously."""
+    with sqlite3.connect(":memory:") as mem:
+        mem.execute(
+            "CREATE TABLE experience_candidates (source_id TEXT, turn_seq INTEGER, candidate_kind TEXT)"
+        )
+        for mutated_kind in ("confirmed:abandon", "inferred:abandon"):
+            mem.execute("DELETE FROM experience_candidates")
+            mem.execute(
+                "INSERT INTO experience_candidates VALUES (?, ?, ?)",
+                ("sess_a_001_decisions.jsonl", 10, mutated_kind),
+            )
+            hits = count_forbidden_candidates(
+                mem,
+                "sess_a_001_decisions.jsonl",
+                10,
+                ["abandoned_approach", "ban_rule"],
+            )
+            if hits != 1:
+                raise RuntimeError(
+                    f"Mutation guard failed: {mutated_kind} was not caught (hits={hits})"
+                )
+
 import subprocess
 import tempfile
 import time
@@ -462,14 +516,10 @@ def evaluate_stage4_red_lines(repo_root: Path, rsvu_bin: Path) -> dict[str, Any]
                             if int(sup_c) < 1 and int(msg_hist) < 2:
                                 ok_m = False
                     if exp.get("forbidden_candidate_kinds"):
-                        kinds = list(exp["forbidden_candidate_kinds"])
-                        if "abandoned_approach" in kinds and "abandon" not in kinds:
-                            kinds.append("abandon")
-                        placeholders = ",".join("?" for _ in kinds)
-                        ban_c = conn_ro.execute(
-                            f"SELECT COUNT(*) FROM experience_candidates WHERE source_id=? AND turn_seq=? AND candidate_kind IN ({placeholders})",
-                            (src_id, tseq, *kinds),
-                        ).fetchone()[0]
+                        verify_forbidden_candidate_mutation_self_test()
+                        ban_c = count_forbidden_candidates(
+                            conn_ro, src_id, tseq, list(exp["forbidden_candidate_kinds"])
+                        )
                         if int(ban_c) != 0:
                             ok_m = False
                     if exp.get("must_not_create_active_decision"):

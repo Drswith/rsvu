@@ -13,7 +13,7 @@ use rsvu_storage::{GlobalPolicyVersions, StoragePool};
 
 use crate::model::{
     AuditMetrics, AuditSnapshot, CandidatePolarity, ConfirmationState, DecisionScope,
-    EvidencePointer, HookPromptResponse, ProjectQueryRequest, RecalledDecision,
+    EvidencePointer, HookFunnelStats, HookPromptResponse, ProjectQueryRequest, RecalledDecision,
 };
 use crate::rank_format::rank_and_format_decisions;
 use crate::recall::{RecallQueryRequest, RecallResponse};
@@ -193,6 +193,7 @@ impl ProjectExperienceEngine {
             unanchored_conflicts: Vec::new(),
             formatted_context: String::new(),
             degraded_reason: Some(err.to_string()),
+            funnel: HookFunnelStats::default(),
         }
     }
 

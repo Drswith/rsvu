@@ -59,6 +59,10 @@ fn main() -> ExitCode {
         return cli_help::write_root_help();
     }
 
+    if subcmd == "--version" || subcmd == "-V" || subcmd == "version" {
+        return cli_help::write_root_version();
+    }
+
     if subcmd == "mcp-stdio" {
         return mcp_cmd::run_mcp_stdio(&args[1..]);
     }

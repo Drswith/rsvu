@@ -8,13 +8,14 @@ use rsvu_ingest::tokenize_code_zh;
 use rsvu_sqlite_ffi::Fts5TokenizeMode;
 
 use crate::model::{
-    CandidatePolarity, ConfirmationState, HookPromptResponse, ProjectQueryRequest, QueryMode,
-    RecalledDecision, UnanchoredConflict,
+    CandidatePolarity, ConfirmationState, HookFunnelStats, HookPromptResponse, ProjectQueryRequest,
+    QueryMode, RecalledDecision, UnanchoredConflict,
 };
 use crate::rank_guards::{
     format_compact_top1_line, is_benign_non_logic_edit_prompt,
     is_stale_deleted_symbol_retention_rule, symptom_mechanism_bridge_bonus,
 };
+use crate::rank_subject::{are_distinct_ascii_words, has_conflicting_entity_modifier};
 
 const MIN_HOOK_PROMPT_SCORE: i32 = 48;
 
@@ -112,6 +113,10 @@ pub(crate) fn rank_and_format_decisions(
     decisions: &[RecalledDecision],
 ) -> HookPromptResponse {
     let prompt_lower = req.prompt.to_lowercase();
+    let mut funnel = HookFunnelStats {
+        decisions_evaluated: decisions.len(),
+        ..HookFunnelStats::default()
+    };
     if req.mode == QueryMode::HookPrompt && is_benign_non_logic_edit_prompt(&prompt_lower) {
         return HookPromptResponse {
             repo_id: Some(scope.repo_id.clone()),
@@ -122,6 +127,7 @@ pub(crate) fn rank_and_format_decisions(
             unanchored_conflicts: Vec::new(),
             formatted_context: String::new(),
             degraded_reason: None,
+            funnel,
         };
     }
     let dir_scaffolding = extract_dir_scaffolding(&req.cwd, scope);
@@ -134,11 +140,13 @@ pub(crate) fn rank_and_format_decisions(
     for dec in decisions {
         let s = score_decision(&prompt_lower, &req.prompt, &dir_scaffolding, scope, dec);
         if s < min_score {
+            funnel.below_threshold_filtered = funnel.below_threshold_filtered.saturating_add(1);
             continue;
         }
         if req.mode == QueryMode::HookPrompt
             && is_stale_deleted_symbol_retention_rule(&req.cwd, scope, dec)
         {
+            funnel.stale_guard_filtered = funnel.stale_guard_filtered.saturating_add(1);
             continue;
         }
         let mut cloned = dec.clone();
@@ -179,9 +187,13 @@ pub(crate) fn rank_and_format_decisions(
             .cmp(&a.relevance_score)
             .then_with(|| b.evidence[0].created_at.cmp(&a.evidence[0].created_at))
     });
+    let pre_cap_items = items.len();
     items.truncate(req.max_items.max(1));
+    let item_cap_dropped = pre_cap_items.saturating_sub(items.len());
 
-    let formatted_context = format_hook_context(&items, &conflicts, req.max_context_chars);
+    let (formatted_context, char_dropped) =
+        format_hook_context(&items, &conflicts, req.max_context_chars);
+    funnel.budget_truncated_items = item_cap_dropped.saturating_add(char_dropped);
 
     HookPromptResponse {
         repo_id: Some(scope.repo_id.clone()),
@@ -192,6 +204,7 @@ pub(crate) fn rank_and_format_decisions(
         unanchored_conflicts: conflicts,
         formatted_context,
         degraded_reason: None,
+        funnel,
     }
 }
 
@@ -285,16 +298,20 @@ pub(crate) fn score_decision(
     let mut independent_spans = 0_usize;
     let mut last_kept_end: usize = 0;
     let mut last_kept_ascii = false;
+    let mut has_any_kept = false;
     for (s, e, term, is_ascii) in matched_spans {
-        let min_next = if is_ascii && last_kept_ascii {
-            last_kept_end.saturating_add(2)
+        let non_overlapping = if !has_any_kept {
+            true
+        } else if is_ascii && last_kept_ascii {
+            are_distinct_ascii_words(raw_prompt, last_kept_end, s)
         } else {
-            last_kept_end
+            s >= last_kept_end
         };
-        if s >= min_next && seen_terms.insert(term) {
+        if non_overlapping && seen_terms.insert(term) {
             independent_spans += 1;
             last_kept_end = e;
             last_kept_ascii = is_ascii;
+            has_any_kept = true;
         }
     }
     let overlap_i32 = i32::try_from(independent_spans).unwrap_or(10);
@@ -304,6 +321,10 @@ pub(crate) fn score_decision(
         &dec.summary_text.to_lowercase(),
         independent_spans,
     );
+
+    if dec.topic_key.is_none() && has_conflicting_entity_modifier(raw_prompt, &dec.summary_text) {
+        score -= 48;
+    }
 
     if !direct_anchor_hit
         && let Some(dec_stem) = path_stem_opt
@@ -384,11 +405,17 @@ fn format_hook_context(
     items: &[RecalledDecision],
     conflicts: &[UnanchoredConflict],
     max_chars: usize,
-) -> String {
+) -> (String, usize) {
     if (items.is_empty() && conflicts.is_empty()) || max_chars == 0 {
-        return String::new();
+        let dropped = if max_chars == 0 {
+            items.len().saturating_add(conflicts.len())
+        } else {
+            0
+        };
+        return (String::new(), dropped);
     }
     let mut buf = String::new();
+    let mut rendered_items = 0_usize;
     for item in items {
         let ev = &item.evidence[0];
         let tag = match (item.confirmation, item.polarity) {
@@ -411,12 +438,15 @@ fn format_hook_context(
                 && let Some(compact) = format_compact_top1_line(item, max_chars)
             {
                 buf.push_str(&compact);
+                rendered_items += 1;
             }
             break;
         }
         buf.push_str(&line);
+        rendered_items += 1;
     }
 
+    let mut rendered_conflicts = 0_usize;
     for conf in conflicts {
         let ea = &conf.side_a.evidence[0];
         let eb = &conf.side_b.evidence[0];
@@ -439,6 +469,11 @@ fn format_hook_context(
             break;
         }
         buf.push_str(&block);
+        rendered_conflicts += 1;
     }
-    buf
+    let dropped = items
+        .len()
+        .saturating_sub(rendered_items)
+        .saturating_add(conflicts.len().saturating_sub(rendered_conflicts));
+    (buf, dropped)
 }

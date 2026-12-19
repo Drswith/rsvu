@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{ProjectVersion, ResolvedScope, RsvuError, SessionId, resolve_scope};
-use rsvu_experience::{AuditSnapshot, ProjectExperienceEngine, ProjectQueryRequest, QueryMode};
+use rsvu_experience::{
+    AuditSnapshot, HookFunnelStats, ProjectExperienceEngine, ProjectQueryRequest, QueryMode,
+};
 use rsvu_ingest::evaluate_frozen_v1_corpus;
 use rsvu_storage::{SelfCheckReport, open_readonly_query_connection};
 
@@ -40,6 +42,7 @@ struct HookPromptAuditLog {
     context_chars: usize,
     elapsed_us: u64,
     degraded_reason: Option<String>,
+    funnel: HookFunnelStats,
     audit: AuditSnapshot,
 }
 
@@ -65,6 +68,7 @@ pub(crate) fn run_hook_prompt(flags: &[OsString]) -> ExitCode {
                 context_chars: 0,
                 elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 degraded_reason: Some(reason.to_owned()),
+                funnel: HookFunnelStats::default(),
                 audit: AuditSnapshot::default(),
             };
             if let Ok(encoded) = serde_json::to_vec_pretty(&log) {
@@ -136,6 +140,7 @@ pub(crate) fn run_hook_prompt(flags: &[OsString]) -> ExitCode {
             context_chars: resp.formatted_context.chars().count(),
             elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
             degraded_reason: resp.degraded_reason,
+            funnel: resp.funnel,
             audit: engine.audit_snapshot(),
         };
         if let Ok(encoded) = serde_json::to_vec_pretty(&log) {

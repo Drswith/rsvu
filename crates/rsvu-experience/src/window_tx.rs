@@ -9,6 +9,7 @@ use rsvu_core::{
 use rsvu_storage::{IngestCommitReport, SourceBatch, StoragePool, apply_source_batch_in_tx};
 
 use crate::analyzer::analyze_turn_slice;
+use crate::anchor_extract::extract_relocation_paths;
 use crate::model::{
     DEFAULT_RULE_VERSION_NUM, IngestExtractMode, WindowBudget, WindowExtractReport,
 };
@@ -348,6 +349,9 @@ pub(crate) fn recompute_session_experience_on_conn(
         agg.candidates_inserted = agg
             .candidates_inserted
             .saturating_add(rep.candidates_inserted);
+        agg.unanchored_candidates_inserted = agg
+            .unanchored_candidates_inserted
+            .saturating_add(rep.unanchored_candidates_inserted);
         agg.topics_reconciled = agg.topics_reconciled.saturating_add(rep.topics_reconciled);
         agg.shared_version_bumped |= rep.shared_version_bumped;
         agg.local_version_bumped |= rep.local_version_bumped;
@@ -425,8 +429,15 @@ pub(crate) fn recompute_session_segment_in_tx(
         .filter(|c| window_end_inclusive.is_none_or(|e| c.turn_seq <= e))
         .collect();
 
+    let mut unanchored_inserted = 0_usize;
     for cand in &extracted {
+        if cand.topic_key.is_none() {
+            unanchored_inserted = unanchored_inserted.saturating_add(1);
+        }
         affected_topics.insert(cand.topic_key.as_ref().map(|k| k.as_str().to_owned()));
+        if let Some((old_tk, _)) = extract_relocation_paths(&cand.claim_text) {
+            affected_topics.insert(Some(old_tk.as_str().to_owned()));
+        }
         tx.execute(
             "INSERT INTO experience_candidates (
                 repo_id, worktree_id, host, source_id, session_id,
@@ -479,6 +490,7 @@ pub(crate) fn recompute_session_segment_in_tx(
         deferred_over_budget: false,
         candidates_deleted,
         candidates_inserted: extracted.len(),
+        unanchored_candidates_inserted: unanchored_inserted,
         topics_reconciled: reconciled_count,
         shared_version_bumped: shared_changed,
         local_version_bumped: local_changed,

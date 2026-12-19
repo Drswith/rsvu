@@ -206,6 +206,9 @@ pub struct WindowExtractReport {
     pub candidates_deleted: usize,
     /// Tail candidates inserted.
     pub candidates_inserted: usize,
+    /// Tail candidates without an explicit structural `TopicKey`.
+    #[serde(default)]
+    pub unanchored_candidates_inserted: usize,
     /// Distinct `TopicKey`s merged across prefix + tail.
     pub topics_reconciled: usize,
     /// True if repo-wide shared confirmed decisions changed (`repo_versions.shared_version` bumped).
@@ -312,6 +315,20 @@ pub struct UnanchoredConflict {
     pub side_b: RecalledDecision,
 }
 
+/// Per-stage decision delivery funnel counters distinguishing unextracted, below-threshold,
+/// stale-guarded, and character-budget-truncated outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HookFunnelStats {
+    /// Active scoped decisions evaluated before scoring.
+    pub decisions_evaluated: usize,
+    /// Active decisions filtered out because relevance score was below threshold.
+    pub below_threshold_filtered: usize,
+    /// Qualified decisions suppressed by the live-worktree stale symbol/file guard.
+    pub stale_guard_filtered: usize,
+    /// Qualified items/conflicts omitted due to `max_items` or `max_context_chars` truncation.
+    pub budget_truncated_items: usize,
+}
+
 /// Structured response for `hook-prompt` and project queries, including audit diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookPromptResponse {
@@ -331,6 +348,9 @@ pub struct HookPromptResponse {
     pub formatted_context: String,
     /// Structured fail-open reason if degraded (`None` on normal execution; prevents false TN counting).
     pub degraded_reason: Option<String>,
+    /// Per-stage ranking and delivery funnel counters.
+    #[serde(default)]
+    pub funnel: HookFunnelStats,
 }
 
 /// Snapshot of per-project cache reloads and SQLite experience rows scanned (`DRS-193` §3.5).

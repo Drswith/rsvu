@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rsvu_core::{ProjectVersion, resolve_scope};
-use rsvu_experience::HookPromptResponse;
+use rsvu_experience::{HookFunnelStats, HookPromptResponse};
 use rsvu_ipc::{IPC_PROTOCOL_VERSION, IpcEnvelope, IpcRequest, IpcResponse, IpcResponseEnvelope};
 use serde_json::{Value, json};
 
@@ -123,6 +123,7 @@ fn hook_prompt_rejects_missing_or_malformed_audit_instead_of_false_zero()
             unanchored_conflicts: Vec::new(),
             formatted_context: "CONFIRMED RULE: must not emit without audit\n".to_owned(),
             degraded_reason: None,
+            funnel: HookFunnelStats::default(),
         })?;
         let srv = thread::spawn(move || -> Result<(), String> {
             let (mut sock, _) = listener.accept().map_err(|e| e.to_string())?;
@@ -184,6 +185,24 @@ fn hook_prompt_rejects_missing_or_malformed_audit_instead_of_false_zero()
         assert!(log["audit"].is_null());
 
         srv.join().map_err(|_| "server join")??;
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_version_flags_succeed_without_db_arg() -> Result<(), Box<dyn std::error::Error>> {
+    let bin = env!("CARGO_BIN_EXE_rsvu");
+    for flag in ["--version", "-V", "version"] {
+        let out = Command::new(bin).arg(flag).output()?;
+        assert!(
+            out.status.success(),
+            "flag {flag} failed with status {:?}, stderr={:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), format!("rsvu {}", env!("CARGO_PKG_VERSION")));
+        assert!(out.stderr.is_empty());
     }
     Ok(())
 }

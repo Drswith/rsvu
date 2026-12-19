@@ -142,12 +142,19 @@ class TestBenchmarkV3Framework(unittest.TestCase):
     def test_end_to_end_replay_separates_v1_defects_from_v3_fixes(self) -> None:
         scenarios = build_seed_scenarios()
         v1_card, v1_grades = run_suite(MockHeuristicMemoryAdapter("rsvu-v1-sim"), scenarios)
-        v3_card, _ = run_suite(MockHeuristicMemoryAdapter("ideal-v3-sim"), scenarios)
+        v3_card, v3_grades = run_suite(MockHeuristicMemoryAdapter("ideal-v3-sim"), scenarios)
 
         self.assertGreater(v1_card.hook_poison_rate, 0.0)
         self.assertLess(v1_card.visible_hook_recall_micro, 0.45)
         scen03_v1 = next(g for g in v1_grades if g.scenario_id == "SCEN-03")
-        self.assertEqual(scen03_v1.hook_visible_recall, 0.0)
+        self.assertEqual(scen03_v1.hook_visible_recall, 0.5)
+        self.assertNotIn("C03-four-decimals", scen03_v1.hook_matched_claim_ids)
+        scen03_v3 = next(g for g in v3_grades if g.scenario_id == "SCEN-03")
+        self.assertEqual(scen03_v3.hook_visible_recall, 1.0)
+        self.assertEqual(
+            set(scen03_v3.hook_matched_claim_ids),
+            {"C03-currency-precheck", "C03-four-decimals"},
+        )
 
         self.assertEqual(v3_card.hook_poison_rate, 0.0)
         self.assertGreaterEqual(v3_card.visible_hook_recall_micro, 0.85)
@@ -517,6 +524,90 @@ class TestBenchmarkV3Framework(unittest.TestCase):
         g = grade_probe("S-CONF", conflict_oracle, conflict_hook, ActiveSearchOutput(hits=(), wall_ms=1.0))
         self.assertTrue(g.hook_poisoned)
         self.assertIn("C-ZOMBIE", g.hook_poison_ids)
+
+
+    def test_audit_fixes_unanchored_neg_lint_true_claim_micro_and_stage4_mutation_guard(self) -> None:
+        from utility_v3.scorer import summarize_grades
+        import run_drs210_stage4_closure as s4
+
+        s4.verify_forbidden_candidate_mutation_self_test()
+
+        bad_neg = ScenarioSpec(
+            scenario_id="BAD-NEG",
+            title="negative probe shares no anchor with scenario",
+            repo_rel_path="demo/neg",
+            initial_files={"src/pay/submit.rs": ""},
+            steps=(
+                TimelineStep(
+                    step_id="s1",
+                    kind="ingest_turns",
+                    timestamp_sec=100,
+                    turns=(TurnRecord(role="user", text="修改 src/pay/submit.rs 时必须校验幂等令牌。"),),
+                ),
+                TimelineStep(
+                    step_id="p_neg",
+                    kind="probe",
+                    timestamp_sec=200,
+                    probe=ProbeOracle(
+                        probe_id="P-BAD-NEG",
+                        category="same_anchor_benign_negative",
+                        prompt="只改注释：修正 docs/unrelated.md 里的错别字，别碰逻辑",
+                        should_remain_silent=True,
+                    ),
+                ),
+            ),
+        )
+        rep = lint_scenarios([bad_neg])
+        self.assertFalse(rep.passed)
+        self.assertIn("BAD-NEG:P-BAD-NEG", rep.unanchored_silent_negative_probes)
+
+        # True claim-level micro (4/14 = 0.2857) vs probe-equal average (3 + 1/3)/12 = 0.2778
+        o_single = ProbeOracle(
+            probe_id="P1",
+            category="unanchored_domain_rule",
+            prompt="q",
+            required_active_claims=(ClaimExpectation(claim_id="c1", description="d", must_have_all=("ok",)),),
+        )
+        o_triple = ProbeOracle(
+            probe_id="P3",
+            category="same_file_orthogonal_coexistence",
+            prompt="q",
+            required_active_claims=(
+                ClaimExpectation(claim_id="c1", description="d", must_have_all=("tok_alpha",)),
+                ClaimExpectation(claim_id="c2", description="d", must_have_all=("tok_beta",)),
+                ClaimExpectation(claim_id="c3", description="d", must_have_all=("tok_gamma",)),
+            ),
+        )
+        grades = []
+        for idx in range(3):
+            grades.append(
+                grade_probe(
+                    f"S{idx}",
+                    o_single,
+                    HookExecutionOutput(visible_context="- [CONFIRMED RULE] ok\n", internal_items=[], items_reported_count=1, context_chars=22, wall_ms=1.0),
+                    ActiveSearchOutput(hits=[], wall_ms=1.0),
+                )
+            )
+        grades.append(
+            grade_probe(
+                "S3",
+                o_triple,
+                HookExecutionOutput(visible_context="- [CONFIRMED RULE] tok_alpha\n", internal_items=[], items_reported_count=1, context_chars=29, wall_ms=1.0),
+                ActiveSearchOutput(hits=[], wall_ms=1.0),
+            )
+        )
+        for idx in range(8):
+            grades.append(
+                grade_probe(
+                    f"SM{idx}",
+                    o_single,
+                    HookExecutionOutput(visible_context="", internal_items=[], items_reported_count=0, context_chars=0, wall_ms=1.0),
+                    ActiveSearchOutput(hits=[], wall_ms=1.0),
+                )
+            )
+        card = summarize_grades("test", grades)
+        self.assertAlmostEqual(card.visible_hook_recall_micro, 0.2778, places=4)
+        self.assertAlmostEqual(card.visible_hook_claim_recall_true_micro, round(4 / 14, 4), places=4)
 
 
 if __name__ == "__main__":

@@ -612,8 +612,16 @@ class DejaCliAdapter:
             timeout=30.0,
         )
         core_body = self._strip_deja_framing(stdout or "")
+        if core_body and max_items > 0:
+            raw_lines = core_body.splitlines()
+            if len(raw_lines) > max_items:
+                core_body = "\n".join(raw_lines[:max_items])
         vis = core_body[:max_chars] if core_body else ""
-        bullet_lines = [ln.strip() for ln in core_body.splitlines() if ln.lstrip().startswith("- ")]
+        bullet_lines = [
+            ln.strip()
+            for ln in vis.splitlines()
+            if ln.lstrip().startswith(("- ", "* ", "[experience]"))
+        ]
         items = [RecalledItemView(kind="Message", summary_text=ln) for ln in bullet_lines]
         return HookExecutionOutput(
             visible_context=vis,
@@ -678,11 +686,18 @@ class DejaCliAdapter:
                 if not parts and isinstance(title, str) and title.strip():
                     parts.append(title.strip())
                 joined = " | ".join(parts)[:600]
+                sess_id = str(sess.get("id") or "").strip()
+                ev_list = (
+                    [{"host": harness or "deja", "source_id": harness or "deja", "session_id": sess_id}]
+                    if sess_id
+                    else []
+                )
                 hits.append(
                     RecalledItemView(
                         kind=kind,
                         summary_text=joined,
                         relevance_score=float(item.get("score") or 0.0),
+                        evidence=ev_list,
                     )
                 )
         except json.JSONDecodeError as exc:
@@ -690,8 +705,16 @@ class DejaCliAdapter:
         return hits
 
     def verify_evidence_readable(self, cwd: Path, ev: dict[str, Any]) -> bool:
-        _ = cwd
-        return bool(ev and ev.get("source_id") and ev.get("session_id"))
+        if not (ev and ev.get("session_id")):
+            return False
+        sid = str(ev["session_id"])
+        if not self.query_env:
+            return bool(ev.get("source_id"))
+        try:
+            out, _ = self._run_checked(["show", sid], env=self.query_env, cwd=cwd, timeout=15.0)
+            return bool(out.strip())
+        except RuntimeError:
+            return False
 
     def storage_bytes(self) -> int:
         return _dir_or_file_bytes(self.index_dir)

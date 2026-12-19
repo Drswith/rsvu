@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use rsvu_core::{ProjectVersion, SessionId, resolve_scope};
 use rsvu_experience::{
-    AuditSnapshot, HookPromptResponse, ProjectExperienceEngine, ProjectQueryRequest, QueryMode,
+    AuditSnapshot, HookFunnelStats, HookPromptResponse, ProjectExperienceEngine,
+    ProjectQueryRequest, QueryMode,
 };
 use rsvu_ipc::{IpcClient, IpcRequest, IpcResponse, RequestContext, SearchScopeMode};
 use rsvu_storage::open_readonly_query_connection;
@@ -259,6 +260,7 @@ pub(crate) fn write_degraded_audit(audit_path: &Option<PathBuf>, started: Instan
         context_chars: 0,
         elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         degraded_reason: Some(reason.to_owned()),
+        funnel: HookFunnelStats::default(),
         audit: None,
     };
     if let Ok(encoded) = serde_json::to_vec_pretty(&log) {
@@ -285,6 +287,7 @@ fn write_ok_audit(
         context_chars: resp.formatted_context.chars().count(),
         elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         degraded_reason: resp.degraded_reason.clone(),
+        funnel: resp.funnel,
         audit,
     };
     if let Ok(encoded) = serde_json::to_vec_pretty(&log) {

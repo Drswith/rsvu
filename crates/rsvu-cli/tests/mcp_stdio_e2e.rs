@@ -323,7 +323,12 @@ fn e2e_runtime_zero_tokio_zero_sqlite_and_release_footprint()
     let _ = recv_json_timeout(&rx, Duration::from_secs(3))?;
 
     // Check 1: Single OS thread (zero Tokio worker threads).
-    let ps_out = Command::new("ps").args(["-M", "-p", &pid]).output()?;
+    let ps_flag = if cfg!(target_os = "linux") {
+        "-T"
+    } else {
+        "-M"
+    };
+    let ps_out = Command::new("ps").args([ps_flag, "-p", &pid]).output()?;
     assert!(ps_out.status.success());
     let ps_str = String::from_utf8_lossy(&ps_out.stdout);
     let thread_lines = ps_str
@@ -337,8 +342,9 @@ fn e2e_runtime_zero_tokio_zero_sqlite_and_release_footprint()
     );
 
     // Check 2: Zero SQLite files opened in forwarder process.
-    let lsof_out = Command::new("lsof").args(["-p", &pid]).output()?;
-    if lsof_out.status.success() {
+    if let Ok(lsof_out) = Command::new("lsof").args(["-p", &pid]).output()
+        && lsof_out.status.success()
+    {
         let lsof_str = String::from_utf8_lossy(&lsof_out.stdout);
         assert!(
             !lsof_str.contains(".db"),
@@ -347,7 +353,7 @@ fn e2e_runtime_zero_tokio_zero_sqlite_and_release_footprint()
     }
 
     // Check 3: Under --release, verify macOS physical footprint <= 2 MiB budget.
-    #[cfg(not(debug_assertions))]
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
     {
         let fp_out = Command::new("/usr/bin/footprint")
             .args(["-p", &pid, "-f", "bytes"])
@@ -375,7 +381,7 @@ fn e2e_runtime_zero_tokio_zero_sqlite_and_release_footprint()
     Ok(())
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
 fn parse_phys_footprint_bytes(output: &str) -> Option<u64> {
     for line in output.lines() {
         let trimmed = line.trim();
