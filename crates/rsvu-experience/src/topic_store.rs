@@ -56,10 +56,6 @@ pub(crate) enum ChainStep {
     NewEntry,
 }
 
-fn is_supersession_override(claim: &str) -> bool {
-    crate::topic_orthogonality::is_explicit_override_claim(claim)
-}
-
 pub(crate) fn classify_chain_step(
     head: &StoredCandidateRow,
     last_turn_seq: u32,
@@ -73,7 +69,7 @@ pub(crate) fn classify_chain_step(
         && head.source_id == cand.source_id
         && head.session_id == cand.session_id
         && cand.turn_seq.saturating_sub(last_turn_seq) <= 2
-        && !is_supersession_override(&cand.claim_text);
+        && !crate::topic_orthogonality::is_explicit_override_claim(&cand.claim_text);
     if same_sess {
         ChainStep::SameSessionReaffirm
     } else {
@@ -103,7 +99,6 @@ pub(crate) fn insert_decision_row(
     superseded_by: Option<&str>,
     valid_until: Option<i64>,
 ) -> Result<(), RsvuError> {
-    let summary_tagged = encode_summary(head);
     tx.execute(
         "INSERT INTO decisions (
             decision_id, scope_kind, repo_id, worktree_id, topic_key,
@@ -122,7 +117,7 @@ pub(crate) fn insert_decision_row(
             head.created_at,
             valid_until,
             i64::from(head.rule_version),
-            summary_tagged,
+            encode_summary(head),
         ],
     )
     .map_err(map_tx_err)?;
@@ -134,7 +129,6 @@ pub(crate) fn update_decision_on_reaffirm(
     decision_id: &str,
     head: &StoredCandidateRow,
 ) -> Result<(), RsvuError> {
-    let summary_tagged = encode_summary(head);
     tx.execute(
         "UPDATE decisions
          SET confirmation_state = ?1, valid_from = ?2, rule_version = ?3, summary_text = ?4
@@ -143,7 +137,7 @@ pub(crate) fn update_decision_on_reaffirm(
             head.confirmation.as_sql(),
             head.created_at,
             i64::from(head.rule_version),
-            summary_tagged,
+            encode_summary(head),
             decision_id,
         ],
     )
@@ -223,6 +217,17 @@ where
            ON a.host = c.host AND a.source_id = c.source_id
           AND a.session_id = c.session_id AND a.evidence_offset = c.evidence_offset
          WHERE c.repo_id = ?1 AND c.status = 'active' AND {tier_pred} AND {topic_pred}
+           AND NOT EXISTS (
+               SELECT 1
+               FROM decisions dn
+               JOIN decision_evidence dne ON dne.decision_id = dn.decision_id
+               WHERE dn.repo_id = c.repo_id
+                 AND dn.decision_id LIKE 'note-ov-%'
+                 AND dne.host = c.host
+                 AND dne.source_id = c.source_id
+                 AND dne.session_id = c.session_id
+                 AND dne.evidence_offset = c.evidence_offset
+           )
          ORDER BY c.created_at ASC, c.host ASC, c.source_id ASC, c.session_id ASC, c.turn_seq ASC, c.evidence_offset ASC"
     );
     let mut stmt = tx.prepare(&sql).map_err(map_tx_err)?;
@@ -302,6 +307,7 @@ pub(crate) fn find_next_confirmed_milestone(
              WHERE d.repo_id = ?1
                AND d.scope_kind = 'repo'
                AND d.topic_key = ?2
+               AND d.status != 'revoked'
                AND (e.created_at, e.host, e.source_id, e.session_id, COALESCE(c.turn_seq, 0), e.evidence_offset)
                    > (?3, ?4, ?5, ?6, ?7, ?8)
              ORDER BY e.created_at ASC, e.host ASC, e.source_id ASC, e.session_id ASC,

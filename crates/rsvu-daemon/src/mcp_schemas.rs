@@ -1,4 +1,4 @@
-//! MCP tool catalog schema definitions and bounded JSON argument parsers (`DRS-205`).
+//! MCP tool catalog schema definitions and bounded JSON argument parsers (`DRS-205` / `DRS-289`).
 
 use std::path::PathBuf;
 
@@ -88,7 +88,7 @@ pub(crate) fn tools_list_payload() -> Value {
             },
             {
                 "name": "rsvu_note",
-                "description": "Persist a redacted, privacy-checked, confirmed engineering decision or architectural rule (`repo`, `worktree`, or `global`) that survives session recomputation.",
+                "description": "Persist a redacted user-confirmed engineering note (`text`), or promote/reject an existing observed decision (`promote_decision_id` + `state`: `confirmed` | `rejected`).",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -96,14 +96,16 @@ pub(crate) fn tools_list_payload() -> Value {
                         "text": { "type": "string", "maxLength": 16384 },
                         "title": { "type": "string", "maxLength": 256 },
                         "topic_key": { "type": "string", "maxLength": 256 },
-                        "scope_kind": { "type": "string", "enum": ["repo", "worktree", "global"] }
-                    },
-                    "required": ["text"]
+                        "scope_kind": { "type": "string", "enum": ["repo", "worktree", "global"] },
+                        "polarity": { "type": "string", "enum": ["adopt", "abandon"] },
+                        "state": { "type": "string", "enum": ["confirmed", "rejected"] },
+                        "promote_decision_id": { "type": "string", "maxLength": 256 }
+                    }
                 }
             },
             {
                 "name": "rsvu_recall",
-                "description": "Unified two-tier project recall combining active confirmed/inferred decisions with FTS5 transcript search.",
+                "description": "Unified two-tier project recall combining active confirmed/observed decisions with FTS5 transcript search.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -269,23 +271,62 @@ pub(crate) fn parse_mcp_note_args(
 ) -> Result<NoteWriteIpcRequest, &'static str> {
     reject_unknown_mcp_fields(
         args,
-        &["text", "title", "topic_key", "scope_kind"],
-        "rsvu_note received unknown argument (supported: text, title, topic_key, scope_kind)",
+        &[
+            "text",
+            "title",
+            "topic_key",
+            "scope_kind",
+            "polarity",
+            "state",
+            "promote_decision_id",
+        ],
+        "rsvu_note received unknown argument (supported: text, title, topic_key, scope_kind, polarity, state, promote_decision_id)",
     )?;
-    let text = args
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("rsvu_note requires non-empty string arguments.text")?;
-    if text.len() > MAX_MCP_NOTE_TEXT_BYTES {
-        return Err("rsvu_note text exceeds 16384-byte maximum");
-    }
+    let promote_target = match args.get("promote_decision_id") {
+        None => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_MCP_NOTE_META_BYTES {
+                return Err("rsvu_note promote_decision_id must be 1..=256 bytes");
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return Err("rsvu_note promote_decision_id must be a string"),
+    };
+    let text = match args.get("text") {
+        None if promote_target.is_some() => String::new(),
+        None => return Err("rsvu_note requires non-empty string arguments.text"),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() && promote_target.is_none() {
+                return Err("rsvu_note requires non-empty string arguments.text");
+            }
+            if trimmed.len() > MAX_MCP_NOTE_TEXT_BYTES {
+                return Err("rsvu_note text exceeds 16384-byte maximum");
+            }
+            trimmed.to_owned()
+        }
+        Some(_) => return Err("rsvu_note text must be a string"),
+    };
     let scope_kind = match args.get("scope_kind") {
         None => "repo",
         Some(v) => match v.as_str() {
             Some(s @ ("repo" | "worktree" | "global")) => s,
             _ => return Err("rsvu_note scope_kind must be 'repo', 'worktree', or 'global'"),
+        },
+    };
+    let polarity = match args.get("polarity") {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some(p @ ("adopt" | "abandon")) => Some(p.to_owned()),
+            _ => return Err("rsvu_note polarity must be 'adopt' or 'abandon'"),
+        },
+    };
+    let state = match args.get("state") {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some(st @ ("confirmed" | "rejected")) => Some(st.to_owned()),
+            _ => return Err("rsvu_note state must be 'confirmed' or 'rejected'"),
         },
     };
     let title = match args.get("title") {
@@ -304,8 +345,11 @@ pub(crate) fn parse_mcp_note_args(
         ctx: ctx.clone(),
         scope_kind: scope_kind.to_owned(),
         title,
-        text: text.to_owned(),
+        text,
         topic_key,
+        polarity,
+        state,
+        promote_target,
         created_at: None,
     })
 }
@@ -361,9 +405,9 @@ mod tests {
     fn mcp_catalog_exposes_structured_note_and_recall_tools_with_strict_validation()
     -> Result<(), Box<dyn std::error::Error>> {
         let catalog = tools_list_payload();
-        let names: Vec<&str> = catalog["tools"]
-            .as_array()
-            .ok_or("tools array")?
+        let tools_arr = catalog["tools"].as_array().ok_or("tools array")?;
+        assert_eq!(tools_arr.len(), 6, "MCP tool count must remain strictly 6");
+        let names: Vec<&str> = tools_arr
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
@@ -390,12 +434,17 @@ mod tests {
         );
         ok_note.insert("topic_key".into(), json!("path:src/pay/refund.rs"));
         ok_note.insert("scope_kind".into(), json!("repo"));
+        ok_note.insert("polarity".into(), json!("abandon"));
         let parsed_note = parse_mcp_note_args(&ctx, &ok_note)?;
         assert_eq!(parsed_note.scope_kind, "repo");
-        assert_eq!(
-            parsed_note.topic_key.as_deref(),
-            Some("path:src/pay/refund.rs")
-        );
+        assert_eq!(parsed_note.polarity.as_deref(), Some("abandon"));
+
+        let mut ok_prom = serde_json::Map::new();
+        ok_prom.insert("promote_decision_id".into(), json!("dec-12345678"));
+        ok_prom.insert("state".into(), json!("rejected"));
+        let parsed_prom = parse_mcp_note_args(&ctx, &ok_prom)?;
+        assert_eq!(parsed_prom.promote_target.as_deref(), Some("dec-12345678"));
+        assert_eq!(parsed_prom.state.as_deref(), Some("rejected"));
 
         let mut bad_note = serde_json::Map::new();
         bad_note.insert("text".into(), json!("   "));

@@ -1,5 +1,5 @@
 //! Dual-end proposal+approval provenance linking, cross-file relocation supersession,
-//! and same-session unanchored conversational revision merging.
+//! and same-session unanchored conversational revision merging (`DRS-289`).
 
 use rusqlite::{Connection, params};
 
@@ -8,6 +8,7 @@ use rsvu_core::{RepoId, RsvuError, WorktreeId};
 use crate::anchor_extract::extract_relocation_paths;
 use crate::model::DecisionScope;
 use crate::rank_format::extract_specific_terms;
+use crate::stance_modality::{has_schedule_shift_verb, is_scoped_exception_claim};
 use crate::topic_merge::map_tx_err;
 use crate::topic_store::{
     StoredCandidateRow, deterministic_decision_id, for_each_topic_candidate,
@@ -18,14 +19,23 @@ const UNANCHORED_REVISION_CUES: &[&str] = &[
     "已拍板采用：",
     "定了",
     "敲定了",
-    "还是中间那个",
-    "挪周",
-    "改周",
+    "定下来了",
+    "还是选",
+    "还是按",
+    "还是用",
+    "改成",
+    "改用",
+    "换成",
+    "切到",
+    "切换到",
+    "挪到",
+    "改到",
     "那就",
-    "往后给各家的都照",
-    "往后都照",
-    "照这份出",
+    "照这份",
+    "按这版",
     "settled on",
+    "switch to ",
+    "replace with ",
 ];
 
 /// Links the supporting preceding proposal message (within `<= 3` turns in the same session) into
@@ -155,26 +165,17 @@ pub(crate) fn reconcile_unanchored_tier_in_tx(
     let mut slots: Vec<SessionSlot> = Vec::new();
     for_each_topic_candidate(tx, repo_id, local_wt, None, |mut cand| {
         let did = deterministic_decision_id(scope_kind, &cand);
-        let is_rev = UNANCHORED_REVISION_CUES
-            .iter()
-            .any(|c| cand.claim_text.contains(c));
+        let lower_claim = cand.claim_text.to_lowercase();
+        let is_rev = !is_scoped_exception_claim(&cand.claim_text)
+            && (UNANCHORED_REVISION_CUES
+                .iter()
+                .any(|c| lower_claim.contains(c))
+                || has_schedule_shift_verb(&lower_claim));
 
         let mut inherited_subject: Option<String> = None;
         if is_rev {
             for slot in &mut slots {
-                let same_sess = slot.head.host == cand.host
-                    && slot.head.source_id == cand.source_id
-                    && slot.head.session_id == cand.session_id
-                    && cand.turn_seq > slot.head.turn_seq
-                    && cand.turn_seq.saturating_sub(slot.head.turn_seq) <= 10;
-                if !same_sess {
-                    continue;
-                }
-                let shares_term = shares_domain_overlap(&slot.head.claim_text, &cand.claim_text);
-                let anaphoric_settle = cand.claim_text.starts_with("已拍板采用：")
-                    || cand.claim_text.contains("还是中间那个")
-                    || cand.claim_text.contains("照这份出");
-                if shares_term || anaphoric_settle {
+                if should_supersede_same_session_slot(&slot.head, &cand) {
                     if inherited_subject.is_none() {
                         inherited_subject = slot
                             .leading_subject
@@ -184,17 +185,7 @@ pub(crate) fn reconcile_unanchored_tier_in_tx(
                     supersede_decision_row(tx, &slot.decision_id, &did, cand.created_at)?;
                 }
             }
-            slots.retain(|slot| {
-                !(slot.head.host == cand.host
-                    && slot.head.source_id == cand.source_id
-                    && slot.head.session_id == cand.session_id
-                    && cand.turn_seq > slot.head.turn_seq
-                    && cand.turn_seq.saturating_sub(slot.head.turn_seq) <= 10
-                    && (shares_domain_overlap(&slot.head.claim_text, &cand.claim_text)
-                        || cand.claim_text.starts_with("已拍板采用：")
-                        || cand.claim_text.contains("还是中间那个")
-                        || cand.claim_text.contains("照这份出")))
-            });
+            slots.retain(|slot| !should_supersede_same_session_slot(&slot.head, &cand));
         }
 
         if let Some(ref subj) = inherited_subject
@@ -220,6 +211,40 @@ pub(crate) fn reconcile_unanchored_tier_in_tx(
     })
 }
 
+fn should_supersede_same_session_slot(
+    prev: &StoredCandidateRow,
+    cand: &StoredCandidateRow,
+) -> bool {
+    let same_sess = prev.host == cand.host
+        && prev.source_id == cand.source_id
+        && prev.session_id == cand.session_id
+        && cand.turn_seq > prev.turn_seq
+        && cand.turn_seq.saturating_sub(prev.turn_seq) <= 10;
+    if !same_sess {
+        return false;
+    }
+    let shares_term = shares_domain_overlap(&prev.claim_text, &cand.claim_text);
+    let anaphoric_settle = cand.claim_text.starts_with("已拍板采用：")
+        || cand.claim_text.contains("照这份")
+        || cand.claim_text.contains("按这版");
+    let both_schedule =
+        mentions_weekday_slot(&prev.claim_text) && mentions_weekday_slot(&cand.claim_text);
+    shares_term || anaphoric_settle || both_schedule
+}
+
+fn mentions_weekday_slot(text: &str) -> bool {
+    for prefix in ["周", "星期", "礼拜"] {
+        for (pos, _) in text.match_indices(prefix) {
+            if let Some(ch) = text[pos + prefix.len()..].chars().next()
+                && matches!(ch, '一' | '二' | '三' | '四' | '五' | '六' | '日' | '天')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn shares_domain_overlap(a: &str, b: &str) -> bool {
     let ta = extract_specific_terms(a);
     let tb = extract_specific_terms(b);
@@ -235,7 +260,7 @@ fn extract_leading_topic_phrase(claim: &str) -> Option<String> {
             return Some(trimmed.to_owned());
         }
     }
-    for piv in ["统一走", "统一用", "默认放", "默认走", "默认用", "挪周"] {
+    for piv in ["统一", "默认", "挪到", "挪", "改到"] {
         if let Some(pos) = claim.find(piv) {
             let before = claim[..pos]
                 .rsplit(['，', ',', '。', '；', ';'])

@@ -1,6 +1,7 @@
-//! Single-writer serial queue executing deduplicated incremental ingest and forget jobs.
+//! Single-writer serial queue executing deduplicated incremental ingest, forget, note, and promote jobs.
 
 use rusqlite::params;
+use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +12,8 @@ use std::time::Instant;
 
 use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId};
 use rsvu_experience::{
-    IngestExtractMode, NoteRecord, NoteWriteRequest, tighten_privacy_forget_session,
-    write_confirmed_note,
+    CandidatePolarity, IngestExtractMode, NoteWriteRequest, PromoteDecisionRequest,
+    promote_decision, tighten_privacy_forget_session, write_confirmed_note_with_polarity,
 };
 use rsvu_ingest::{Redactor, load_effective_exclusion_policy};
 use rsvu_storage::StoragePool;
@@ -77,11 +78,20 @@ pub(crate) struct ForgetJob {
 }
 
 #[derive(Debug)]
+pub(crate) enum NoteWriteAction {
+    WriteNote {
+        req: NoteWriteRequest,
+        polarity: CandidatePolarity,
+    },
+    Promote(PromoteDecisionRequest),
+}
+
+#[derive(Debug)]
 pub(crate) struct NoteWriteJob {
-    pub req: NoteWriteRequest,
+    pub action: NoteWriteAction,
     pub now_unix: i64,
     pub cancel: Option<Arc<AtomicBool>>,
-    pub reply: SyncSender<Result<NoteRecord, RsvuError>>,
+    pub reply: SyncSender<Result<Value, RsvuError>>,
 }
 
 enum QueueItem {
@@ -242,13 +252,13 @@ impl WriterQueueHandle {
         rx.recv().map_err(|_| RsvuError::Cancelled)?
     }
 
-    /// Enqueues a confirmed note write on the serial writer thread (`DRS-213`), honoring optional cancellation.
-    pub fn enqueue_note_write_cancellable(
+    /// Enqueues a confirmed note write or decision promotion/rejection on the serial writer thread.
+    pub fn enqueue_note_action_cancellable(
         &self,
-        req: NoteWriteRequest,
+        action: NoteWriteAction,
         now_unix: i64,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<NoteRecord, RsvuError> {
+    ) -> Result<Value, RsvuError> {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(RsvuError::Cancelled);
         }
@@ -263,7 +273,7 @@ impl WriterQueueHandle {
                 return Err(RsvuError::SqliteBusy);
             }
             guard.items.push_back(QueueItem::NoteWrite(NoteWriteJob {
-                req,
+                action,
                 now_unix,
                 cancel,
                 reply: tx,
@@ -376,7 +386,7 @@ fn run_writer_loop(
                 }
                 let res = match load_effective_exclusion_policy(pool, require_migrated_policy) {
                     Ok(exclusion) => {
-                        write_confirmed_note(pool, &exclusion, redactor, &job.req, job.now_unix)
+                        execute_note_action(pool, &exclusion, redactor, &job.action, job.now_unix)
                     }
                     Err(err) => Err(err),
                 };
@@ -390,6 +400,33 @@ fn run_writer_loop(
                 });
                 let _ = job.reply.send(res);
             }
+        }
+    }
+}
+
+fn execute_note_action(
+    pool: &StoragePool,
+    exclusion: &rsvu_ingest::ExclusionPolicy,
+    redactor: &Redactor,
+    action: &NoteWriteAction,
+    now_unix: i64,
+) -> Result<Value, RsvuError> {
+    match action {
+        NoteWriteAction::WriteNote { req, polarity } => {
+            let rec = write_confirmed_note_with_polarity(
+                pool, exclusion, redactor, req, *polarity, now_unix,
+            )?;
+            serde_json::to_value(rec).map_err(|e| RsvuError::Storage {
+                category: "encode_note",
+                detail: e.to_string(),
+            })
+        }
+        NoteWriteAction::Promote(prom_req) => {
+            let rep = promote_decision(pool, exclusion, redactor, prom_req, now_unix)?;
+            serde_json::to_value(rep).map_err(|e| RsvuError::Storage {
+                category: "encode_promote",
+                detail: e.to_string(),
+            })
         }
     }
 }

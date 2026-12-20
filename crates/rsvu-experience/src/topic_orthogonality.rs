@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use rsvu_core::{RepoId, RsvuError, WorktreeId};
 
+use crate::query_cache::decode_stored_summary_polarity;
 use crate::rank_format::extract_specific_terms;
 use crate::topic_merge::map_tx_err;
 use crate::topic_store::{StoredCandidateRow, supersede_decision_row};
@@ -24,8 +25,6 @@ const WHOLESALE_REVERSAL_MARKERS: &[&str] = &[
 ];
 
 const EXPLICIT_OVERRIDE_MARKERS: &[&str] = &[
-    "正式推翻",
-    "正式取代",
     "取代",
     "推翻",
     "改为",
@@ -38,6 +37,7 @@ const EXPLICIT_OVERRIDE_MARKERS: &[&str] = &[
     "切换为",
     "切换到",
     "切换至",
+    "切到",
     "迁移到",
     "迁移至",
     "恢复使用",
@@ -62,22 +62,56 @@ const EXPLICIT_OVERRIDE_MARKERS: &[&str] = &[
     "override",
 ];
 
-/// SQL predicate preserving human `rsvu note` and imported legacy notes during auto candidate reconciliation.
+/// SQL predicate preserving human `rsvu note`, `rsvu promote` overrides, and imported legacy notes.
 pub(crate) const PRESERVE_MANUAL_NOTES_SQL: &str = "NOT EXISTS (
     SELECT 1 FROM decision_evidence ne
     WHERE ne.decision_id = decisions.decision_id
-      AND ne.host IN ('rsvu-note', 'legacy-note', 'legacy-repo-memory')
+      AND ne.host IN (
+          'rsvu-note',
+          'legacy-note',
+          'legacy-deja-note',
+          'legacy-repo-memory',
+          'legacy-deja-repo-memory'
+      )
 )";
 
-/// Resets surviving manual/imported notes for `(repo_id, local_wt, topic_str)` to their baseline
-/// chronological chain (restoring notes whose automatic superseder was purged/forgotten) and returns
-/// `(decision_id, valid_from, summary_text)` of the newest manual note.
-pub(crate) fn reset_and_load_latest_note_for_topic(
+/// Returns true when `newer_raw` should supersede an older manual note `older_raw` on `topic_str`,
+/// allowing orthogonal file-level notes (e.g. an `Adopt` rule and an unrelated `Abandon` ban) to coexist.
+#[must_use]
+pub(crate) fn should_newer_note_supersede_older_note(
+    topic_str: &str,
+    newer_decision_id: &str,
+    newer_raw: &str,
+    older_raw: &str,
+) -> bool {
+    let Some(rel_path) = topic_str.strip_prefix("path:") else {
+        return true;
+    };
+    let (new_pol, new_clean) = decode_stored_summary_polarity(newer_raw.to_owned());
+    let (old_pol, old_clean) = decode_stored_summary_polarity(older_raw.to_owned());
+    if is_wholesale_reversal_claim(&new_clean) {
+        return true;
+    }
+    if new_pol != old_pol {
+        return shares_any_non_path_subtopic(rel_path, &old_clean, &new_clean);
+    }
+    if newer_decision_id.starts_with("note-ov-prom-") {
+        return is_explicit_override_claim(&new_clean)
+            || !has_specific_non_path_terms(rel_path, &new_clean)
+            || shares_any_non_path_subtopic(rel_path, &old_clean, &new_clean);
+    }
+    true
+}
+
+/// Resets surviving non-revoked manual/imported notes for `(repo_id, local_wt, topic_str)` to their
+/// baseline chronological slots (restoring notes whose automatic superseder was purged/forgotten)
+/// and returns all currently active manual notes `(decision_id, valid_from, summary_text)`.
+pub(crate) fn reset_and_load_active_notes_for_topic(
     tx: &Connection,
     repo_id: &RepoId,
     local_wt: Option<&WorktreeId>,
     topic_str: &str,
-) -> Result<Option<(String, i64, String)>, RsvuError> {
+) -> Result<Vec<(String, i64, String)>, RsvuError> {
     let notes: Vec<(String, i64, String)> = match local_wt {
         None => {
             let mut st = tx
@@ -85,10 +119,17 @@ pub(crate) fn reset_and_load_latest_note_for_topic(
                     "SELECT d.decision_id, d.valid_from, d.summary_text
                      FROM decisions d
                      WHERE d.repo_id = ?1 AND d.scope_kind = 'repo' AND d.topic_key = ?2
+                       AND d.status != 'revoked'
                        AND EXISTS (
                            SELECT 1 FROM decision_evidence ne
                            WHERE ne.decision_id = d.decision_id
-                             AND ne.host IN ('rsvu-note', 'legacy-note', 'legacy-repo-memory')
+                             AND ne.host IN (
+                                 'rsvu-note',
+                                 'legacy-note',
+                                 'legacy-deja-note',
+                                 'legacy-repo-memory',
+                                 'legacy-deja-repo-memory'
+                             )
                        )
                      ORDER BY d.valid_from ASC,
                               COALESCE((
@@ -118,10 +159,17 @@ pub(crate) fn reset_and_load_latest_note_for_topic(
                      FROM decisions d
                      WHERE d.repo_id = ?1 AND d.scope_kind = 'worktree' AND d.worktree_id = ?2
                        AND d.topic_key = ?3
+                       AND d.status != 'revoked'
                        AND EXISTS (
                            SELECT 1 FROM decision_evidence ne
                            WHERE ne.decision_id = d.decision_id
-                             AND ne.host IN ('rsvu-note', 'legacy-note', 'legacy-repo-memory')
+                             AND ne.host IN (
+                                 'rsvu-note',
+                                 'legacy-note',
+                                 'legacy-deja-note',
+                                 'legacy-repo-memory',
+                                 'legacy-deja-repo-memory'
+                             )
                        )
                      ORDER BY d.valid_from ASC,
                               COALESCE((
@@ -147,23 +195,30 @@ pub(crate) fn reset_and_load_latest_note_for_topic(
     };
 
     if notes.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
-    for pair in notes.windows(2) {
-        supersede_decision_row(tx, &pair[0].0, &pair[1].0, pair[1].1)?;
+    let mut active_notes: Vec<(String, i64, String)> = Vec::new();
+    for cur in notes {
+        let mut kept = Vec::with_capacity(active_notes.len() + 1);
+        for prev in active_notes.drain(..) {
+            if should_newer_note_supersede_older_note(topic_str, &cur.0, &cur.2, &prev.2) {
+                supersede_decision_row(tx, &prev.0, &cur.0, cur.1)?;
+            } else {
+                kept.push(prev);
+            }
+        }
+        tx.execute(
+            "UPDATE decisions
+             SET status = 'active', superseded_by = NULL, valid_until = NULL
+             WHERE decision_id = ?1",
+            params![&cur.0],
+        )
+        .map_err(map_tx_err)?;
+        kept.push(cur);
+        active_notes = kept;
     }
-    let Some(newest) = notes.last() else {
-        return Ok(None);
-    };
-    tx.execute(
-        "UPDATE decisions
-         SET status = 'active', superseded_by = NULL, valid_until = NULL
-         WHERE decision_id = ?1",
-        params![&newest.0],
-    )
-    .map_err(map_tx_err)?;
-    Ok(Some(newest.clone()))
+    Ok(active_notes)
 }
 
 /// Returns true when a manual note on `topic_str` should supersede an older auto-extracted
@@ -174,17 +229,18 @@ pub(crate) fn should_note_supersede_auto_rule(
     note_summary: &str,
     auto_claim: &str,
 ) -> bool {
+    let (_, clean_note) = decode_stored_summary_polarity(note_summary.to_owned());
     let Some(rel_path) = topic_str.strip_prefix("path:") else {
         return true;
     };
-    if is_wholesale_reversal_claim(note_summary) {
+    if is_wholesale_reversal_claim(&clean_note) {
         return true;
     }
-    if is_explicit_override_claim(note_summary) {
-        return !has_specific_non_path_terms(rel_path, note_summary)
-            || shares_any_non_path_subtopic(rel_path, auto_claim, note_summary);
+    if is_explicit_override_claim(&clean_note) {
+        return !has_specific_non_path_terms(rel_path, &clean_note)
+            || shares_any_non_path_subtopic(rel_path, auto_claim, &clean_note);
     }
-    shares_strong_non_path_subtopic(rel_path, auto_claim, note_summary)
+    shares_strong_non_path_subtopic(rel_path, auto_claim, &clean_note)
 }
 
 /// Returns true when `cand` explicitly supersedes a manual note on `topic_str`.
@@ -193,6 +249,7 @@ pub(crate) fn should_supersede_note_on_topic(
     note_summary: &str,
     cand: &StoredCandidateRow,
 ) -> bool {
+    let (_, clean_note) = decode_stored_summary_polarity(note_summary.to_owned());
     let Some(rel_path) = topic_str.strip_prefix("path:") else {
         return true;
     };
@@ -201,7 +258,7 @@ pub(crate) fn should_supersede_note_on_topic(
     }
     is_explicit_override_claim(&cand.claim_text)
         && (!has_specific_non_path_terms(rel_path, &cand.claim_text)
-            || shares_any_non_path_subtopic(rel_path, note_summary, &cand.claim_text))
+            || shares_any_non_path_subtopic(rel_path, &clean_note, &cand.claim_text))
 }
 
 /// Selects indices in `existing_heads` that `cand` supersedes on `topic_str`, preserving orthogonal
