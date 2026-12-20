@@ -27,7 +27,7 @@ _CLAUSE_SPLIT_RE = re.compile(r"[，,；;。.!！\n\r|]+")
 _LEADING_WRAPPER_RE = re.compile(
     r"^(?:[-*]\s*)?"
     r"(?:\[(?:CONFIRMED RULE|CONFIRMED AVOID|CONFIRMED|OBSERVED(?:\s+AVOID)?(?:\s+\d{4}-\d{2}-\d{2})?|"
-    r"CAUTION(?:\s+\d{2}-\d{2}-\d{2}|\s+\d{4}-\d{2}-\d{2})?|EXPERIENCE|PITFALL LESSON|INFERRED|ABANDON|ADOPT)\]\s*"
+    r"CAUTION(?:\s+\d{4}-\d{2}-\d{2})?|EXPERIENCE|PITFALL LESSON|INFERRED|ABANDON|ADOPT)\]\s*"
     r"|From a [a-z_ -]+ turn,\s*not a marked rule\s*\(ask before acting on it\):\s*)",
     re.IGNORECASE,
 )

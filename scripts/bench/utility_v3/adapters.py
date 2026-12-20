@@ -151,9 +151,12 @@ def _parse_rsvu_recall_hit(raw: dict[str, Any]) -> RecalledItemView:
     raw_pol = raw.get("polarity")
     if isinstance(raw_pol, str) and raw_pol.strip():
         pol = raw_pol.strip().lower()
-    elif "[CONFIRMED AVOID]" in summary or "[ABANDON]" in summary or "[CAUTION]" in summary:
+    elif any(
+        tag in summary
+        for tag in ("[CONFIRMED AVOID]", "[OBSERVED AVOID", "[ABANDON]", "[CAUTION")
+    ):
         pol = "abandon"
-    elif "[CONFIRMED RULE]" in summary or "[EXPERIENCE]" in summary:
+    elif any(tag in summary for tag in ("[CONFIRMED RULE]", "[OBSERVED ", "[EXPERIENCE]")):
         pol = "adopt"
     else:
         pol = "unknown"
@@ -590,6 +593,47 @@ class DejaCliAdapter:
             kept.append(ln)
         return "\n".join(kept).strip()
 
+    _DEJA_SESSION_PTR_RE = re.compile(r"\bdeja:([A-Za-z0-9_.-]{4,})\b")
+
+    @classmethod
+    def _split_deja_hook_entries(cls, core_body: str) -> list[str]:
+        if not core_body.strip():
+            return []
+        entries: list[str] = []
+        current: list[str] = []
+        for raw_ln in core_body.splitlines():
+            stripped = raw_ln.strip()
+            if not stripped:
+                continue
+            is_new_top_entry = (
+                not raw_ln.startswith((" ", "\t"))
+                and stripped.startswith(("- ", "* ", "[experience]", "[note]", "Session "))
+            )
+            if is_new_top_entry:
+                if current:
+                    entries.append("\n".join(current))
+                current = [raw_ln]
+            else:
+                if current:
+                    current.append(raw_ln)
+                else:
+                    current = [raw_ln]
+        if current:
+            entries.append("\n".join(current))
+        return entries
+
+    @classmethod
+    def _extract_deja_hook_evidence(cls, entry_text: str) -> list[dict[str, Any]]:
+        seen: list[str] = []
+        for m in cls._DEJA_SESSION_PTR_RE.finditer(entry_text):
+            sid = m.group(1).strip(".,;:)]")
+            if sid and sid not in seen:
+                seen.append(sid)
+        return [
+            {"host": "deja", "source_id": "deja", "session_id": sid}
+            for sid in seen
+        ]
+
     def run_hook_prompt(
         self,
         cwd: Path,
@@ -598,7 +642,6 @@ class DejaCliAdapter:
         max_items: int = 5,
         max_chars: int = 1200,
     ) -> HookExecutionOutput:
-        _ = max_items
         self._clear_ephemeral()
         payload = json.dumps(
             {"prompt": prompt, "session_id": session_id, "cwd": str(cwd)},
@@ -612,17 +655,20 @@ class DejaCliAdapter:
             timeout=30.0,
         )
         core_body = self._strip_deja_framing(stdout or "")
-        if core_body and max_items > 0:
-            raw_lines = core_body.splitlines()
-            if len(raw_lines) > max_items:
-                core_body = "\n".join(raw_lines[:max_items])
-        vis = core_body[:max_chars] if core_body else ""
-        bullet_lines = [
-            ln.strip()
-            for ln in vis.splitlines()
-            if ln.lstrip().startswith(("- ", "* ", "[experience]"))
+        raw_entries = self._split_deja_hook_entries(core_body)
+        if max_items > 0 and len(raw_entries) > max_items:
+            raw_entries = raw_entries[:max_items]
+        joined = "\n".join(raw_entries)
+        vis = joined[:max_chars] if joined else ""
+        vis_entries = self._split_deja_hook_entries(vis)
+        items = [
+            RecalledItemView(
+                kind="Message",
+                summary_text=" ".join(ln.strip() for ln in ent.splitlines()),
+                evidence=self._extract_deja_hook_evidence(ent),
+            )
+            for ent in vis_entries
         ]
-        items = [RecalledItemView(kind="Message", summary_text=ln) for ln in bullet_lines]
         return HookExecutionOutput(
             visible_context=vis,
             internal_items=items,

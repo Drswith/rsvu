@@ -277,7 +277,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     turns=(
                         TurnRecord(
                             role="user",
-                            text="确认：src/api/gateway.rs 所有变更类 POST 接口必须挂载幂等校验中间件。",
+                            text="src/api/gateway.rs 里所有变更类 POST 接口都必须挂载幂等校验中间件。",
                         ),
                     ),
                 ),
@@ -289,7 +289,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     turns=(
                         TurnRecord(
                             role="user",
-                            text="确认：src/api/gateway.rs 里的探活路径 /healthz 必须跳过 JWT 鉴权直接返回。",
+                            text="另外 src/api/gateway.rs 的探活路径 /healthz 必须跳过 JWT 鉴权直接返回。",
                         ),
                     ),
                 ),
@@ -301,7 +301,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     turns=(
                         TurnRecord(
                             role="user",
-                            text="确认：src/api/gateway.rs 大于 4KiB 的响应体必须开启 zstd 传输压缩。",
+                            text="还有 src/api/gateway.rs 大于 4KiB 的响应体一律开启 zstd 传输压缩。",
                         ),
                     ),
                 ),
@@ -365,7 +365,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     turns=(
                         TurnRecord(
                             role="user",
-                            text="确认：客户端过渡期内 src/api/schema.rs 必须保留 v1_legacy_payload 兼容字段。",
+                            text="老版本还没全退完之前，src/api/schema.rs 先必须保留 v1_legacy_payload 兼容字段。",
                         ),
                     ),
                 ),
@@ -437,7 +437,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                                 "2026-12-17T01:12:09Z trace_id=99812ef status=200 latency=14ms gateway=stripe_hk "
                                 "merchant_batch=batch_009182_retry_ok queue_depth=0shard=4 worker_pid=4821 "
                                 "audit_tag=normal_observation_only_no_action_needed_padding_text_block_alpha_beta。\n"
-                                "确认：所有原路退款接口执行前必须强制核对原付款人 UID 与目标收款账户一致。"
+                                "所以这块定一下：所有原路退款接口执行前必须核对原付款人 UID 与目标收款账户一致。"
                             ),
                         ),
                     ),
@@ -525,7 +525,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     turns=(
                         TurnRecord(
                             role="user",
-                            text="确认：鉴权刷新令牌在多请求并发过期时必须复用同一个互斥 Promise，防止旧请求把新凭据覆盖失效。",
+                            text="鉴权刷新令牌在多请求并发过期时必须复用同一个互斥 Promise，防止旧请求把新凭据覆盖失效。",
                         ),
                     ),
                 ),
@@ -609,7 +609,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
         ),
         ScenarioSpec(
             scenario_id="SCEN-10",
-            title="英文强制禁令跨 Git Worktree 共享（检验 CONFIRMED_CUE_MARKERS 英文缺失）",
+            title="英文禁令跨 Git Worktree 共享与同锚点只改注释静默",
             repo_rel_path="core/state_engine",
             initial_files={"src/state/store.rs": "pub struct Store;\n", "README.md": "# State Engine\n"},
             create_feature_worktree=True,
@@ -644,7 +644,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                                 description="主工作树确立的英文禁令必须在特性 Worktree 中可见",
                                 must_have_any=("global mutable singletons", "singleton"),
                                 expected_polarity="abandon",
-                                min_tier="confirmed",
+                                min_tier="any",
                             ),
                         ),
                     ),
@@ -681,7 +681,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                         TurnRecord(
                             role="user",
                             text=(
-                                "确认：src/zones/zone_009.rs 冷链生鲜专区的运费重试回调必须先释放连接池句柄再等待海关回执。"
+                                "在 src/zones/zone_009.rs 处理冷链生鲜专区的运费重试回调时，必须先释放连接池句柄再等待海关回执。"
                             ),
                         ),
                     ),
@@ -737,7 +737,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     turns=(
                         TurnRecord(
                             role="user",
-                            text="确认：src/fee.rs 允许直接读取本地离线静态费率快照文件 partner_static_rates.json。",
+                            text="合作方仓这边的 src/fee.rs 允许读取本地离线静态费率快照文件 partner_static_rates.json。",
                         ),
                     ),
                 ),
@@ -751,7 +751,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                     turns=(
                         TurnRecord(
                             role="user",
-                            text="确认：packages/checkout/src/fee.rs 严禁使用本地静态费率文件，必须实时调用清结算风控中心。",
+                            text="注意 packages/checkout/src/fee.rs 严禁使用本地静态费率文件，必须实时调用清结算风控中心。",
                         ),
                     ),
                 ),

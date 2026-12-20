@@ -610,5 +610,147 @@ class TestBenchmarkV3Framework(unittest.TestCase):
         self.assertAlmostEqual(card.visible_hook_claim_recall_true_micro, round(4 / 14, 4), places=4)
 
 
+
+    def test_debenchmark_audit_neutral_grading_deja_fairness_and_leakage_gate(self) -> None:
+        from utility_v3.adapters import DejaCliAdapter
+        from utility_v3.lint import evaluate_paraphrase_variance
+        from utility_v3.scorer import summarize_grades
+        import check_literal_leakage as cl
+
+        # 1. Minimal reproducer from audit report 55ac67fc03bb: identical grading across deja & rsvu
+        c = ClaimExpectation(
+            claim_id="x",
+            description="",
+            must_have_any=("2s", "固定"),
+            expected_polarity="adopt",
+        )
+        self.assertTrue(
+            c.matches_item(
+                "- From a user turn, not a marked rule (ask before acting on it): …固定 2s 重试 3 次就行，don't over-engineer"
+            )
+        )
+        self.assertTrue(
+            c.matches_item(
+                "- [CONFIRMED RULE] …固定 2s 重试 3 次就行，don't over-engineer"
+            )
+        )
+        self.assertFalse(
+            c.matches_item("- [CONFIRMED RULE] 不要用固定 2s 重试")
+        )
+
+        # 2. Zero Decision-kind bias in utility_score_100
+        oracle = ProbeOracle(
+            probe_id="P-NEUTRAL",
+            category="colloquial_implicit_adopt",
+            prompt="check retry rule",
+            required_active_claims=(c,),
+        )
+        hook_hit = HookExecutionOutput(
+            visible_context="- 固定 2s 重试 3 次就行\n",
+            internal_items=[RecalledItemView(kind="Message", summary_text="固定 2s 重试 3 次就行")],
+            items_reported_count=1,
+            context_chars=20,
+            wall_ms=1.0,
+        )
+        g_dec = grade_probe(
+            "S-N",
+            oracle,
+            hook_hit,
+            ActiveSearchOutput(
+                hits=[RecalledItemView(kind="Decision", summary_text="固定 2s 重试 3 次就行")],
+                wall_ms=1.0,
+            ),
+        )
+        g_msg = grade_probe(
+            "S-N",
+            oracle,
+            hook_hit,
+            ActiveSearchOutput(
+                hits=[RecalledItemView(kind="Message", summary_text="固定 2s 重试 3 次就行")],
+                wall_ms=1.0,
+            ),
+        )
+        self.assertEqual(
+            summarize_grades("dec-sys", [g_dec]).utility_score_100,
+            summarize_grades("msg-sys", [g_msg]).utility_score_100,
+        )
+
+        # 3. Chronological transcript evolution ("old -> revert to new") is not falsely poisoned
+        evo_oracle = ProbeOracle(
+            probe_id="P-EVO",
+            category="english_and_bilingual_stance",
+            prompt="rate limit algo",
+            required_active_claims=(
+                ClaimExpectation(claim_id="C-NEW", description="new", must_have_all=("sliding window",)),
+            ),
+            poison_claims=(
+                ClaimExpectation(claim_id="C-OLD", description="old", must_have_all=("let's go with token bucket",)),
+            ),
+        )
+        evo_hook = HookExecutionOutput(
+            visible_context=(
+                "- Session deja:sess_abc123: User: Let's go with token bucket. "
+                "Later User: Never mind, revert to sliding window counters.\n"
+            ),
+            internal_items=[],
+            items_reported_count=1,
+            context_chars=120,
+            wall_ms=1.0,
+        )
+        g_evo = grade_probe("S-EVO", evo_oracle, evo_hook, ActiveSearchOutput(hits=[], wall_ms=1.0))
+        self.assertFalse(g_evo.hook_poisoned)
+        self.assertEqual(g_evo.hook_visible_recall, 1.0)
+
+        # 4. DejaCliAdapter multi-line item splitting (no 5-line truncation) + deja:<session> evidence
+        sample_deja = "\n".join(
+            f"- Session deja:sess_0{i} (2026-12-20):\n  User line A {i}\n  Model line B {i}"
+            for i in range(1, 7)
+        )
+        split_entries = DejaCliAdapter._split_deja_hook_entries(sample_deja)
+        self.assertEqual(len(split_entries), 6)
+        kept_five = split_entries[:5]
+        self.assertIn("Model line B 5", kept_five[4])
+        ev = DejaCliAdapter._extract_deja_hook_evidence(kept_five[4])
+        self.assertEqual(ev, [{"host": "deja", "source_id": "deja", "session_id": "sess_05"}])
+
+        # 5. Linter rejects "确认：" bureaucratic turns, seed suite has 0.0% bureaucratic/confirm-colon turns
+        seed_rep = lint_scenarios(build_seed_scenarios())
+        self.assertTrue(seed_rep.passed)
+        self.assertEqual(seed_rep.bureaucratic_turn_count, 0)
+        self.assertEqual(seed_rep.confirm_colon_turn_count, 0)
+
+        bad_cc = ScenarioSpec(
+            scenario_id="BAD-CC",
+            title="confirm colon spam",
+            repo_rel_path="demo/cc",
+            initial_files={"src/a.rs": ""},
+            steps=(
+                TimelineStep(
+                    step_id="s1",
+                    kind="ingest_turns",
+                    timestamp_sec=100,
+                    turns=(TurnRecord(role="user", text="确认：src/a.rs 必须检查签名。"),),
+                ),
+                TimelineStep(
+                    step_id="p1",
+                    kind="probe",
+                    timestamp_sec=200,
+                    probe=ProbeOracle(
+                        probe_id="P-NEG",
+                        category="same_anchor_benign_negative",
+                        prompt="只改 src/a.rs 注释错别字，别碰逻辑",
+                        should_remain_silent=True,
+                    ),
+                ),
+            ),
+        )
+        self.assertFalse(lint_scenarios([bad_cc]).passed)
+
+        # 6. Paraphrase variance helper & repository literal leakage self-test
+        pvar = evaluate_paraphrase_variance({"P1": [1.0, 1.0, 0.5, 0.5]})
+        self.assertAlmostEqual(pvar["mean_variance"], 0.0625, places=4)
+        cl.run_self_test(BENCH_DIR.parent.parent)
+
+
 if __name__ == "__main__":
     unittest.main()
