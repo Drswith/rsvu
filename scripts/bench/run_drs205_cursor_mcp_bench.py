@@ -160,6 +160,8 @@ def main() -> int:
     rsvu_bin = build_release(repo_root)
 
     tmp = Path(tempfile.mkdtemp(prefix="rsvu-drs205-bench-"))
+    daemon_proc: subprocess.Popen[str] | None = None
+    mcp_proc: subprocess.Popen[str] | None = None
     try:
         repo_a, rsvu_db, rt_dir = materialize_cursor_env(tmp, repo_root, rsvu_bin)
         sock_path = rt_dir / "rsvu.sock"
@@ -349,6 +351,14 @@ def main() -> int:
         print(f"DRS-205 Cursor/MCP benchmark PASS={summary['all_gates_passed']} -> {out_dir / 'drs205_cursor_mcp_report.md'}")
         return 0 if summary["all_gates_passed"] else 1
     finally:
+        for proc in (mcp_proc, daemon_proc):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
