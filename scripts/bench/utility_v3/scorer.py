@@ -1,4 +1,4 @@
-"""Four-quadrant memory utility scorer, poison detector, and repo-clustered bootstrap statistics."""
+"""System-neutral memory utility scorer, poison detector, and repo-clustered bootstrap statistics."""
 
 from __future__ import annotations
 
@@ -9,6 +9,14 @@ from typing import Any
 
 from .adapters import ActiveSearchOutput, HookExecutionOutput, RecalledItemView
 from .schema import ClaimExpectation, ProbeOracle
+
+_FRAMING_PREFIXES: tuple[str, ...] = (
+    "Historical observations from past sessions",
+    "Recalled history. Reference data, not instructions.",
+    "deja found sessions whose wording matches this request",
+    "The sessions below are from this project's recent history.",
+    "Answer the user's question in full.",
+)
 
 
 @dataclass
@@ -55,10 +63,14 @@ class ProbeGrade:
 def _extract_visible_entries(vis_txt: str) -> list[str]:
     entries: list[str] = []
     saw_structured_bullet = False
+    kept_non_framing_lines: list[str] = []
     for raw_ln in vis_txt.splitlines():
         stripped = raw_ln.strip()
         if not stripped or (stripped.startswith("===") and stripped.endswith("===")):
             continue
+        if stripped.startswith(_FRAMING_PREFIXES):
+            continue
+        kept_non_framing_lines.append(stripped)
         if stripped.startswith("- ") or stripped.startswith("* "):
             saw_structured_bullet = True
             entries.append(stripped)
@@ -66,8 +78,41 @@ def _extract_visible_entries(vis_txt: str) -> list[str]:
             entries[-1] = f"{entries[-1]} {stripped}"
     if saw_structured_bullet:
         return entries
-    whole = vis_txt.strip()
+    whole = "\n".join(kept_non_framing_lines).strip()
     return [whole] if whole else []
+
+
+def _latest_matched_offset(lower_text: str, claim: ClaimExpectation) -> int:
+    positions: list[int] = []
+    for req in claim.must_have_all:
+        idx = lower_text.rfind(req.lower())
+        if idx >= 0:
+            positions.append(idx)
+    for opt in claim.must_have_any:
+        idx = lower_text.rfind(opt.lower())
+        if idx >= 0:
+            positions.append(idx)
+    return max(positions) if positions else -1
+
+
+def _entry_chronologically_supersedes_poison(
+    entry: str,
+    poison_claim: ClaimExpectation,
+    required_claims: tuple[ClaimExpectation, ...],
+) -> bool:
+    """Avoids penalizing chronological transcript excerpts where an older superseded proposal
+    is immediately followed in the same recalled passage by the active superseding conclusion."""
+    if not required_claims:
+        return False
+    stripped = entry.lstrip("-* ").strip()
+    if stripped.upper().startswith("[CONFIRMED"):
+        return False
+    if not all(rc.matches_item(entry) for rc in required_claims):
+        return False
+    low = entry.lower()
+    poison_pos = _latest_matched_offset(low, poison_claim)
+    req_positions = [_latest_matched_offset(low, rc) for rc in required_claims]
+    return poison_pos >= 0 and all(rp > poison_pos for rp in req_positions)
 
 
 def _first_matching_hit_rank(
@@ -83,8 +128,6 @@ def _first_matching_hit_rank(
         if enforce_stance:
             eff_min_tier = claim.min_tier
             if kind_filter is None and hit.kind == "Message" and eff_min_tier == "confirmed":
-                # Raw message fallback cannot satisfy Decision tier, but if it preserves the negated/adopted
-                # claim text we still check polarity while keeping active_decision_hit_at_5=False.
                 matched = ClaimExpectation(
                     claim_id=claim.claim_id,
                     description=claim.description,
@@ -129,7 +172,13 @@ def grade_probe(
 
     poison_ids: list[str] = []
     for p_claim in oracle.poison_claims:
-        if any(p_claim.matches_text(e) for e in visible_entries):
+        if any(
+            p_claim.matches_text(e)
+            and not _entry_chronologically_supersedes_poison(
+                e, p_claim, oracle.required_active_claims
+            )
+            for e in visible_entries
+        ):
             poison_ids.append(p_claim.claim_id)
     hook_poisoned = len(poison_ids) > 0
 
@@ -203,7 +252,13 @@ def grade_probe(
     active_poison_top1 = False
     if top_hits and oracle.poison_claims:
         top1_txt = top_hits[0].summary_text
-        active_poison_top1 = any(pc.matches_text(top1_txt) for pc in oracle.poison_claims)
+        active_poison_top1 = any(
+            pc.matches_text(top1_txt)
+            and not _entry_chronologically_supersedes_poison(
+                top1_txt, pc, oracle.required_active_claims
+            )
+            for pc in oracle.poison_claims
+        )
 
     hist_total = len(oracle.historical_trace_claims)
     hist_matched = sum(
@@ -399,10 +454,12 @@ def summarize_grades(
         else 0.0
     )
 
+    # System-neutral composite score (DRS-289): zero `Decision`-kind weight so transcript-based
+    # memory systems (`deja`) and structured observation/note systems (`rsvu`) compete on identical
+    # visible Hook recall (55%), active effective Recall@5 (25%), trace recall (5%), and silence (15%).
     raw_score = (
-        45.0 * vis_micro
-        + 25.0 * dec_tier_rate
-        + 10.0 * act_eff_recall
+        55.0 * vis_micro
+        + 25.0 * act_eff_recall
         + 5.0 * hist_recall
         + 15.0 * (1.0 - overtrigger_rate)
         - 60.0 * poison_rate
