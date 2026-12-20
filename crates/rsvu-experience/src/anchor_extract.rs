@@ -5,11 +5,9 @@ use rsvu_core::{AnchorKind, TopicKey};
 use crate::analyzer::TurnActionInput;
 
 const FILE_DELETION_CUES: &[&str] = &[
-    "整个删了",
+    "删了",
     "删掉了",
-    "全删了",
-    "已删除",
-    "删除了",
+    "删除",
     "已移除",
     "废弃了",
     " was deleted",
@@ -31,8 +29,7 @@ const FILE_RELOCATION_CUES: &[&str] = &[
     "relocated to ",
 ];
 
-/// Detects explicit cross-file deletion + relocation statements (e.g. `"core/refund.rs 整个删了，roundDue 搬到 ledger/dust.rs"`),
-/// returning `(old_path_topic, new_path_topic)`.
+/// Detects explicit cross-file deletion + relocation statements, returning `(old_path_topic, new_path_topic)`.
 #[must_use]
 pub(crate) fn extract_relocation_paths(text: &str) -> Option<(TopicKey, TopicKey)> {
     let lower = text.to_lowercase();
@@ -41,27 +38,8 @@ pub(crate) fn extract_relocation_paths(text: &str) -> Option<(TopicKey, TopicKey
     {
         return None;
     }
-    let delimiters = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '[' | ']'
-                    | '('
-                    | ')'
-                    | '`'
-                    | '"'
-                    | '\''
-                    | '，'
-                    | '。'
-                    | '；'
-                    | '（'
-                    | '）'
-                    | '、'
-                    | '：'
-            )
-    };
     let mut paths: Vec<&str> = Vec::new();
-    for raw_tok in text.split(delimiters) {
+    for raw_tok in text.split(token_delimiter) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
             .trim_end_matches([',', '.', ';', ':', '：']);
@@ -77,32 +55,33 @@ pub(crate) fn extract_relocation_paths(text: &str) -> Option<(TopicKey, TopicKey
     (old_tk != new_tk).then_some((old_tk, new_tk))
 }
 
+fn token_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '[' | ']'
+                | '('
+                | ')'
+                | '`'
+                | '"'
+                | '\''
+                | '，'
+                | '。'
+                | '；'
+                | '（'
+                | '）'
+                | '、'
+                | '：'
+        )
+}
+
 /// Extracts a deterministic `TopicKey` strictly from explicit structural anchors (`DRS-193` §4).
 #[must_use]
 pub fn extract_deterministic_topic_key(
     text: &str,
     actions: &[TurnActionInput],
 ) -> Option<TopicKey> {
-    let delimiters = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '[' | ']'
-                    | '('
-                    | ')'
-                    | '`'
-                    | '"'
-                    | '\''
-                    | '，'
-                    | '。'
-                    | '；'
-                    | '（'
-                    | '）'
-                    | '、'
-                    | '：'
-            )
-    };
-    for raw_tok in text.split(delimiters) {
+    for raw_tok in text.split(token_delimiter) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
             .trim_end_matches([',', '.', ';', ':', '：']);
@@ -115,7 +94,7 @@ pub fn extract_deterministic_topic_key(
         return Some(new_tk);
     }
 
-    for raw_tok in text.split(delimiters) {
+    for raw_tok in text.split(token_delimiter) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
             .trim_end_matches([',', '.', ';', ':', '：']);
@@ -400,9 +379,7 @@ pub(crate) fn canonical_command_head(cmd: &str) -> &str {
 }
 
 const DIRECTIVE_CLAIM_CUES: &[&str] = &[
-    "确认：",
-    "确认:",
-    "确认规则",
+    "确认",
     "拍板",
     "必须",
     "严禁",
@@ -410,15 +387,16 @@ const DIRECTIVE_CLAIM_CUES: &[&str] = &[
     "不允许",
     "不要用",
     "一律",
-    "统一以",
-    "统一使用",
-    "统一用",
+    "统一",
     "彻底删",
     "正式恢复",
     "恢复使用",
     "放弃方案",
     "定位到",
-    "死锁根因",
+    "根因",
+    "换成",
+    "改用",
+    "切到",
     "root cause",
     "let's go with",
     "settled on",

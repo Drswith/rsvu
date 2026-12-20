@@ -1,5 +1,5 @@
 //! Prefix-freeze sliding-window experience extraction, deterministic `TopicKey` merge,
-//! and version-audited project / `hook-prompt` recall (`DRS-199`).
+//! and version-audited project / `hook-prompt` recall (`DRS-199` / `DRS-289`).
 #![forbid(unsafe_code)]
 
 pub(crate) mod action_eval;
@@ -24,9 +24,11 @@ pub(crate) mod privacy_dedup;
 pub mod privacy_purge;
 pub(crate) mod privacy_purge_decisions;
 pub(crate) mod privacy_purge_scan;
+pub mod promote_store;
 pub mod query_cache;
 pub(crate) mod rank_format;
 pub(crate) mod rank_guards;
+pub(crate) mod rank_rename;
 pub(crate) mod rank_subject;
 pub mod recall;
 pub(crate) mod recall_cache;
@@ -43,6 +45,7 @@ pub(crate) mod search_summary;
 pub mod session_show;
 pub(crate) mod session_show_format;
 pub(crate) mod stance_colloquial;
+pub(crate) mod stance_modality;
 pub(crate) mod stance_options;
 mod stance_rules;
 pub(crate) mod stats_format;
@@ -78,11 +81,16 @@ pub use note_sql::{format_note_list_human, format_note_write_human};
 pub use note_store::{
     NoteListRequest, NoteRecord, NoteScopeKind, NoteWriteRequest, USER_NOTE_HOST,
     list_confirmed_notes_with_conn, parse_note_topic_key, write_confirmed_note,
+    write_confirmed_note_with_polarity,
 };
 pub use opencode_extract::{OpencodeExperienceIngestReport, ingest_opencode_sqlite_and_extract};
 pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
 pub use privacy_dedup::purge_host_source_prefix_sessions;
 pub use privacy_purge::{migrate_legacy_privacy_and_purge, purge_excluded_and_forgotten_in_db};
+pub use promote_store::{
+    PromoteDecisionReport, PromoteDecisionRequest, PromoteTargetState, USER_CONFIRMED_HOSTS,
+    format_promote_human, is_user_confirmed_decision, is_user_confirmed_host, promote_decision,
+};
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use recall::{RecallHit, RecallQueryRequest, RecallResponse, recall_with_conn};
 pub use recall_format::{

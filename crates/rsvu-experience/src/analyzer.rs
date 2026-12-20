@@ -1,4 +1,4 @@
-//! Pure-safe deterministic candidate extractor and noise filter (`DRS-199`).
+//! Pure-safe deterministic candidate extractor and noise filter (`DRS-199` / `DRS-289`).
 
 use rsvu_core::{ByteOffset, MessageId, RuleVersion, TurnSeq};
 
@@ -8,6 +8,7 @@ use crate::anchor_extract::{
     resolve_anaphor_topic_key,
 };
 use crate::model::{CandidatePolarity, ConfirmationState, ExtractedCandidate, WindowBudget};
+use crate::stance_modality::{is_scoped_exception_claim, is_time_or_condition_bounded};
 use crate::stance_rules::{
     classify_directive_stance, is_non_rule_trap, is_temporary_exception,
     resolve_colloquial_option_choice, resolve_colloquial_unnumbered_choice,
@@ -163,15 +164,22 @@ pub fn analyze_turn_slice(
                 )
             })
         {
+            let bounded = is_time_or_condition_bounded(&stripped)
+                || is_time_or_condition_bounded(&opt_claim)
+                || is_scoped_exception_claim(&stripped);
             out.push(ExtractedCandidate {
                 turn_seq: turn.turn_seq,
                 end_turn_seq: turn.turn_seq,
                 message_id: turn.message_id.clone(),
                 evidence_offset: turn.byte_offset,
                 rule_version,
-                confirmation: ConfirmationState::Confirmed,
+                confirmation: if bounded {
+                    ConfirmationState::Inferred
+                } else {
+                    ConfirmationState::Confirmed
+                },
                 polarity: CandidatePolarity::Adopt,
-                confidence: 92,
+                confidence: if bounded { 84 } else { 92 },
                 topic_key: opt_topic,
                 claim_text: compact_claim(&opt_claim),
                 created_at: turn.created_at,

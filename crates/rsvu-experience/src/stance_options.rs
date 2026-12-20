@@ -1,12 +1,17 @@
-//! Colloquial multi-turn numbered option selection resolver (`DRS-227`).
+//! General `1..=10` multi-turn numbered option selection resolver (`DRS-227` / `DRS-289`).
 
 use rsvu_core::TopicKey;
 
 use crate::TurnInput;
 use crate::anchor_extract::extract_deterministic_topic_key;
 
-/// Resolves a colloquial multi-turn option selection (e.g. `"按第二种改吧"`, `"选方案一"`, `"go with option 2"`)
-/// against the immediately preceding assistant proposal within `max_span`, rejecting negated or ambiguous mentions.
+const ZH_NUMERALS: [char; 10] = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+const EN_ORDINALS: [&str; 10] = [
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
+];
+
+/// Resolves a colloquial multi-turn option selection (`1..=10`, e.g. `"按第二种改吧"`, `"选第 3 个"`,
+/// `"刚才第三个方案就行"`, `"go with option 4"`) against a recent assistant proposal within `max_span`.
 pub(crate) fn resolve_colloquial_option_choice(
     turns: &[TurnInput],
     idx: usize,
@@ -39,146 +44,124 @@ pub(crate) fn resolve_colloquial_option_choice(
     None
 }
 
-fn contains_bounded_option_phrase(haystack: &str, needle: &str) -> bool {
-    let Some(last_ch) = needle.chars().last() else {
-        return false;
-    };
-    for (pos, _) in haystack.match_indices(needle) {
-        let after = &haystack[pos + needle.len()..];
+fn is_cjk_number_continuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '十' | '百' | '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
+    )
+}
+
+fn find_bounded_marker_pos(text: &str, marker: &str) -> Option<usize> {
+    let last_ch = marker.chars().last()?;
+    for (pos, _) in text.match_indices(marker) {
+        let after = &text[pos + marker.len()..];
         let next_ch = after.chars().next();
         if last_ch.is_ascii_digit() && next_ch.is_some_and(|c| c.is_ascii_digit()) {
             continue;
         }
-        if matches!(last_ch, '一' | '二' | '三')
-            && next_ch.is_some_and(|c| {
-                matches!(
-                    c,
-                    '十' | '百'
-                        | '零'
-                        | '一'
-                        | '二'
-                        | '三'
-                        | '四'
-                        | '五'
-                        | '六'
-                        | '七'
-                        | '八'
-                        | '九'
-                )
-            })
+        if ZH_NUMERALS.iter().any(|&z| marker.ends_with(z))
+            && next_ch.is_some_and(is_cjk_number_continuation)
         {
             continue;
         }
-        return true;
+        return Some(pos);
     }
-    false
+    None
 }
 
-fn has_unsupported_option_ordinal(clause: &str) -> bool {
-    const UNSUPPORTED_WORDS: &[&str] = &[
-        "第三种",
-        "第四种",
-        "第五种",
-        "第六种",
-        "第七种",
-        "第八种",
-        "第九种",
-        "第十种",
-        "方案三",
-        "方案四",
-        "方案五",
-        "方案六",
-        "方案七",
-        "方案八",
-        "方案九",
-        "方案十",
-        "third option",
-        "fourth option",
-        "fifth option",
-        "sixth option",
-    ];
-    if UNSUPPORTED_WORDS.iter().any(|w| clause.contains(w)) {
-        return true;
+fn parse_leading_index_1_to_10(s: &str) -> Option<(usize, &str)> {
+    let trimmed = s.trim_start();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        let num = digits.parse::<usize>().ok()?;
+        if (1..=10).contains(&num) {
+            return Some((num, &trimmed[digits.len()..]));
+        }
+        return None;
     }
-    for prefix in ["option ", "方案", "第"] {
-        for (pos, _) in clause.match_indices(prefix) {
-            let rest = clause[pos + prefix.len()..].trim_start();
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty()
-                && let Ok(num) = digits.parse::<u32>()
-                && num != 1
-                && num != 2
-            {
-                return true;
+    for (i, &zh) in ZH_NUMERALS.iter().enumerate() {
+        if let Some(rest) = trimmed.strip_prefix(zh)
+            && !rest.chars().next().is_some_and(is_cjk_number_continuation)
+        {
+            return Some((i + 1, rest));
+        }
+    }
+    None
+}
+
+fn extract_clause_option_mask(clause: &str) -> u16 {
+    let mut mask = 0_u16;
+
+    const ZH_VERBS: &[&str] = &["按", "选", "用", "采用", "定", "就", "走", ""];
+    const ZH_DEICTICS: &[&str] = &["", "刚才", "上面", "前面", "你说的"];
+    const ZH_CLASSIFIERS: &[char] = &['种', '个', '套', '条', '项'];
+
+    for &verb in ZH_VERBS {
+        for &deic in ZH_DEICTICS {
+            let need_explicit_verb = verb.is_empty() && deic.is_empty();
+            let p_di = format!("{verb}{deic}第");
+            for (pos, _) in clause.match_indices(&p_di) {
+                let rest = &clause[pos + p_di.len()..];
+                if let Some((num, after_num)) = parse_leading_index_1_to_10(rest) {
+                    let after_trim = after_num.trim_start();
+                    let has_clf = ZH_CLASSIFIERS.iter().any(|&c| after_trim.starts_with(c));
+                    let has_tail_affirm = ["就行", "就可以", "吧", "好了", "方案"]
+                        .iter()
+                        .any(|a| after_trim.contains(a));
+                    if has_clf && (!need_explicit_verb || has_tail_affirm) {
+                        mask |= 1_u16 << num;
+                    }
+                }
+            }
+            if !verb.is_empty() || !deic.is_empty() {
+                let p_plan = format!("{verb}{deic}方案");
+                for (pos, _) in clause.match_indices(&p_plan) {
+                    let rest = &clause[pos + p_plan.len()..];
+                    if let Some((num, _)) = parse_leading_index_1_to_10(rest) {
+                        mask |= 1_u16 << num;
+                    }
+                }
             }
         }
     }
-    false
+
+    const EN_VERBS: &[&str] = &[
+        "go with ",
+        "use ",
+        "pick ",
+        "choose ",
+        "select ",
+        "adopt ",
+        "let's do ",
+        "take ",
+    ];
+    for &ev in EN_VERBS {
+        for (pos, _) in clause.match_indices(ev) {
+            let rest = clause[pos + ev.len()..].trim_start();
+            if let Some(after_opt) = rest.strip_prefix("option ")
+                && let Some((num, _)) = parse_leading_index_1_to_10(after_opt)
+            {
+                mask |= 1_u16 << num;
+            }
+            if let Some(after_the) = rest.strip_prefix("the ") {
+                for (i, &ord) in EN_ORDINALS.iter().enumerate() {
+                    if let Some(tail) = after_the.strip_prefix(ord)
+                        && (tail.starts_with(" option")
+                            || tail.starts_with(" one")
+                            || tail.starts_with(" approach")
+                            || tail.trim().is_empty())
+                    {
+                        mask |= 1_u16 << (i + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    mask
 }
 
 fn parse_unambiguous_affirmative_option(text: &str) -> Option<usize> {
-    const OPT1_AFFIRM: &[&str] = &[
-        "按第一种",
-        "选第一种",
-        "用第一种",
-        "采用第一种",
-        "定第一种",
-        "就第一种",
-        "按方案一",
-        "选方案一",
-        "用方案一",
-        "采用方案一",
-        "定方案一",
-        "就方案一",
-        "按方案1",
-        "选方案1",
-        "用方案1",
-        "采用方案1",
-        "go with option 1",
-        "use option 1",
-        "pick option 1",
-        "choose option 1",
-        "select option 1",
-        "adopt option 1",
-        "let's do option 1",
-        "go with the first option",
-        "use the first option",
-        "pick the first option",
-        "choose the first option",
-        "select the first option",
-        "adopt the first option",
-    ];
-    const OPT2_AFFIRM: &[&str] = &[
-        "按第二种",
-        "选第二种",
-        "用第二种",
-        "采用第二种",
-        "定第二种",
-        "就第二种",
-        "按方案二",
-        "选方案二",
-        "用方案二",
-        "采用方案二",
-        "定方案二",
-        "就方案二",
-        "按方案2",
-        "选方案2",
-        "用方案2",
-        "采用方案2",
-        "go with option 2",
-        "use option 2",
-        "pick option 2",
-        "choose option 2",
-        "select option 2",
-        "adopt option 2",
-        "let's do option 2",
-        "go with the second option",
-        "use the second option",
-        "pick the second option",
-        "choose the second option",
-        "select the second option",
-        "adopt the second option",
-    ];
     const CLAUSE_NEGATIONS: &[&str] = &[
         "do not",
         "don't",
@@ -224,7 +207,11 @@ fn parse_unambiguous_affirmative_option(text: &str) -> Option<usize> {
         "优缺点",
     ];
 
-    let mut normalized = text.to_lowercase();
+    let trimmed = text.trim();
+    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+        return None;
+    }
+    let mut normalized = trimmed.to_lowercase();
     if CLAUSE_INQUIRY_OR_COMPARE
         .iter()
         .any(|q| normalized.contains(q))
@@ -238,128 +225,93 @@ fn parse_unambiguous_affirmative_option(text: &str) -> Option<usize> {
         normalized = normalized.replace(sep, "; ");
     }
 
-    let mut chosen_mask = 0_u8;
+    let mut chosen_mask = 0_u16;
     for raw_clause in normalized.split([',', '，', ';', '；', '。', '\n', '\r', '！']) {
         let clause = raw_clause.trim();
         if clause.is_empty() || CLAUSE_NEGATIONS.iter().any(|n| clause.contains(n)) {
             continue;
         }
-        if has_unsupported_option_ordinal(clause) {
-            chosen_mask |= 0b100;
-        }
-        if OPT1_AFFIRM
-            .iter()
-            .any(|m| contains_bounded_option_phrase(clause, m))
-        {
-            chosen_mask |= 0b001;
-        }
-        if OPT2_AFFIRM
-            .iter()
-            .any(|m| contains_bounded_option_phrase(clause, m))
-        {
-            chosen_mask |= 0b010;
-        }
+        chosen_mask |= extract_clause_option_mask(clause);
     }
 
-    match chosen_mask {
-        0b001 => Some(1),
-        0b010 => Some(2),
-        _ => None,
+    if chosen_mask.count_ones() != 1 {
+        return None;
     }
+    let idx = chosen_mask.trailing_zeros() as usize;
+    (1..=10).contains(&idx).then_some(idx)
 }
 
-fn find_bounded_marker_pos(text: &str, marker: &str) -> Option<usize> {
-    let last_ch = marker.chars().last()?;
-    for (pos, _) in text.match_indices(marker) {
-        let after = &text[pos + marker.len()..];
-        let next_ch = after.chars().next();
-        if last_ch.is_ascii_digit() && next_ch.is_some_and(|c| c.is_ascii_digit()) {
-            continue;
+fn option_markers_for(n: usize) -> Vec<String> {
+    let zh = ZH_NUMERALS[n - 1];
+    vec![
+        format!("第{zh}种"),
+        format!("第{zh}个"),
+        format!("第{zh}套"),
+        format!("第{n}种"),
+        format!("第{n}个"),
+        format!("第 {n} 种"),
+        format!("第 {n} 个"),
+        format!("方案{zh}"),
+        format!("方案 {zh}"),
+        format!("方案{n}"),
+        format!("方案 {n}"),
+        format!("Option {n}"),
+        format!("option {n}"),
+    ]
+}
+
+fn find_markdown_list_item_pos(text: &str, n: usize) -> Option<usize> {
+    let prefixes = [
+        format!("{n}."),
+        format!("{n})"),
+        format!("({n})"),
+        format!("{n}、"),
+    ];
+    let mut offset = 0_usize;
+    for raw_line in text.split_inclusive('\n') {
+        let ws_bytes = raw_line.len() - raw_line.trim_start().len();
+        let trimmed = &raw_line[ws_bytes..];
+        let body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed);
+        let bullet_delta = trimmed.len() - body.len();
+        for p in &prefixes {
+            if let Some(after) = body.strip_prefix(p.as_str())
+                && !after.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return Some(offset + ws_bytes + bullet_delta);
+            }
         }
-        if matches!(last_ch, '一' | '二' | '三')
-            && next_ch.is_some_and(|c| {
-                matches!(
-                    c,
-                    '十' | '百'
-                        | '零'
-                        | '一'
-                        | '二'
-                        | '三'
-                        | '四'
-                        | '五'
-                        | '六'
-                        | '七'
-                        | '八'
-                        | '九'
-                )
-            })
-        {
-            continue;
-        }
-        return Some(pos);
+        offset += raw_line.len();
     }
     None
 }
 
-fn extract_numbered_option_clause(asst_text: &str, option_num: usize) -> Option<(&str, String)> {
-    const ALL_FIRST_MARKERS: &[&str] = &[
-        "第一种",
-        "方案一",
-        "方案1",
-        "Option 1",
-        "option 1",
-        "第二种",
-        "方案二",
-        "方案2",
-        "Option 2",
-        "option 2",
-    ];
-    let markers: &[&str] = if option_num == 1 {
-        &["第一种", "方案一", "方案1", "Option 1", "option 1"]
-    } else {
-        &["第二种", "方案二", "方案2", "Option 2", "option 2"]
-    };
-    let next_markers: &[&str] = if option_num == 1 {
-        &[
-            "第二种",
-            "方案二",
-            "方案2",
-            "Option 2",
-            "option 2",
-            "第三种",
-            "方案三",
-            "方案3",
-            "Option 3",
-            "option 3",
-            "推荐第",
-        ]
-    } else {
-        &[
-            "第三种",
-            "方案三",
-            "方案3",
-            "Option 3",
-            "option 3",
-            "第四种",
-            "方案四",
-            "方案4",
-            "Option 4",
-            "option 4",
-            "推荐第",
-        ]
-    };
+fn find_option_start(text: &str, n: usize) -> Option<usize> {
+    let inline = option_markers_for(n)
+        .into_iter()
+        .filter_map(|m| find_bounded_marker_pos(text, &m))
+        .min();
+    match (inline, find_markdown_list_item_pos(text, n)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
 
-    let preamble_end = ALL_FIRST_MARKERS
-        .iter()
-        .filter_map(|m| find_bounded_marker_pos(asst_text, m))
+fn extract_numbered_option_clause(asst_text: &str, option_num: usize) -> Option<(&str, String)> {
+    if !(1..=10).contains(&option_num) {
+        return None;
+    }
+    let preamble_end = (1..=10)
+        .filter_map(|n| find_option_start(asst_text, n))
         .min()
         .unwrap_or(0);
     let preamble = &asst_text[..preamble_end];
 
-    let start = markers
-        .iter()
-        .filter_map(|m| find_bounded_marker_pos(asst_text, m))
-        .min()?;
+    let start = find_option_start(asst_text, option_num)?;
     let tail = &asst_text[start..];
     let mut end = tail.len();
     for stop in ['。', '；', '\n', '\r'] {
@@ -367,8 +319,22 @@ fn extract_numbered_option_clause(asst_text: &str, option_num: usize) -> Option<
             end = end.min(pos);
         }
     }
-    for nm in next_markers {
-        if let Some(pos) = find_bounded_marker_pos(tail, nm)
+    for next_n in (option_num + 1)..=10 {
+        for nm in option_markers_for(next_n) {
+            if let Some(pos) = find_bounded_marker_pos(tail, &nm)
+                && pos > 0
+            {
+                end = end.min(pos);
+            }
+        }
+        if let Some(pos) = find_markdown_list_item_pos(tail, next_n)
+            && pos > 0
+        {
+            end = end.min(pos);
+        }
+    }
+    for rec in ["推荐第", "建议选第", "I recommend "] {
+        if let Some(pos) = tail.find(rec)
             && pos > 0
         {
             end = end.min(pos);
@@ -377,5 +343,5 @@ fn extract_numbered_option_clause(asst_text: &str, option_num: usize) -> Option<
     let cleaned = tail[..end]
         .trim()
         .trim_end_matches(['，', ',', ';', '；', '.']);
-    (cleaned.chars().count() >= 6).then(|| (preamble, cleaned.to_owned()))
+    (cleaned.chars().count() >= 5).then(|| (preamble, cleaned.to_owned()))
 }
