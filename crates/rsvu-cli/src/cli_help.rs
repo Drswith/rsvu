@@ -9,7 +9,7 @@ use rsvu_core::RsvuError;
 use crate::cli_context::write_text_stdout;
 use crate::query_cmds::has_flag;
 
-pub(crate) const ROOT_USAGE: &str = "usage: rsvu <init-db|self-check|bench-fts|check-isolation|inventory-legacy|migrate-legacy-policy|import-legacy-assets|cutover|doctor|setup|install|ingest-codex|ingest-codex-dir|ingest-claude-dir|ingest-cursor|ingest-claude|ingest-opencode|sync|recall|show|stats|note|query-project|search|read-evidence|forget-session|hook-prompt|hook-codex|hook-cursor|hook-claude|hook-opencode|hook-grok|daemon|mcp-stdio> [options]";
+pub(crate) const ROOT_USAGE: &str = "usage: rsvu <init-db|self-check|bench-fts|check-isolation|inventory-legacy|migrate-legacy-policy|import-legacy-assets|cutover|doctor|setup|install|ingest-codex|ingest-codex-dir|ingest-claude-dir|ingest-cursor|ingest-claude|ingest-opencode|sync|recall|show|stats|note|promote|query-project|search|read-evidence|forget-session|hook-prompt|hook-codex|hook-cursor|hook-claude|hook-opencode|hook-grok|daemon|mcp-stdio> [options]";
 
 pub(crate) fn has_help_flag(flags: &[OsString]) -> bool {
     has_flag(flags, "--help") || has_flag(flags, "-h")

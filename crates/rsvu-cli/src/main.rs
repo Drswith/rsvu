@@ -28,6 +28,7 @@ mod mcp_cmd;
 mod nomem_probe;
 mod opencode_hook;
 mod path_guard;
+mod promote_cmd;
 mod query_cmds;
 mod recall_cmd;
 mod setup_cmd;
