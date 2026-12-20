@@ -7,32 +7,43 @@ use std::path::{Component, Path, PathBuf};
 use rsvu_core::ResolvedScope;
 
 use crate::model::{CandidatePolarity, ConfirmationState, RecalledDecision};
+use crate::promote_store::is_user_confirmed_decision;
+use crate::rank_rename::detect_path_rename_migration;
 use crate::rank_subject::{extract_retention_code_symbols, strip_source_comments};
+use crate::recall_format::civil_from_days;
 
 const MAX_WORKSPACE_FILE_CHECK_BYTES: u64 = 256 * 1024;
+const SECS_PER_DAY: i64 = 86_400;
 
-const BENIGN_COMMENT_ONLY_CUES: &[&str] = &[
-    "只改注释",
-    "仅改注释",
-    "注释错别字",
-    "拼写注释",
-    "typo in comment",
-    "comment typo",
-];
-
-const BENIGN_NON_LOGIC_GUARDS: &[&str] = &[
-    "别碰任何业务逻辑",
-    "别碰业务逻辑",
-    "别碰任何逻辑",
-    "别碰逻辑",
-    "不改任何逻辑",
-    "不改业务逻辑",
-    "不改逻辑",
-    "不要改逻辑",
-    "without touching logic",
-    "without changing logic",
-    "do not touch logic",
-];
+fn strip_non_logic_disclaimer_clauses(prompt_lower: &str) -> String {
+    let mut kept = Vec::new();
+    for raw_clause in prompt_lower.split([',', '，', ';', '；', '。', '.', '!', '！', '\n']) {
+        let trimmed = raw_clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("别碰")
+            || trimmed.starts_with("不要碰")
+            || trimmed.starts_with("不碰")
+            || trimmed.starts_with("不改")
+            || trimmed.starts_with("不要改")
+            || trimmed.starts_with("不动")
+            || trimmed.starts_with("without touching")
+            || trimmed.starts_with("without changing")
+            || trimmed.starts_with("do not touch")
+        {
+            continue;
+        }
+        for splitter in [" without touching ", " without changing ", " do not touch "] {
+            if let Some((head, _)) = trimmed.split_once(splitter) {
+                kept.push(head);
+                return kept.join(" ");
+            }
+        }
+        kept.push(trimmed);
+    }
+    kept.join(" ")
+}
 
 const COMMENT_ONLY_NEGATIONS: &[&str] = &[
     "不是只改",
@@ -101,33 +112,33 @@ pub(crate) fn is_benign_non_logic_edit_prompt(prompt_lower: &str) -> bool {
     {
         return false;
     }
-    let has_comment_cue = BENIGN_COMMENT_ONLY_CUES
-        .iter()
-        .any(|cue| prompt_lower.contains(cue))
-        || ((prompt_lower.contains("只改") || prompt_lower.contains("only fix"))
-            && (prompt_lower.contains("注释") || prompt_lower.contains("comment"))
-            && (prompt_lower.contains("错别字") || prompt_lower.contains("typo")));
+    let mentions_comment = prompt_lower.contains("注释") || prompt_lower.contains("comment");
+    let mentions_trivial_scope = prompt_lower.contains("只改")
+        || prompt_lower.contains("仅改")
+        || prompt_lower.contains("错别字")
+        || prompt_lower.contains("拼写")
+        || prompt_lower.contains("typo")
+        || prompt_lower.contains("only fix");
+    let has_comment_cue = mentions_comment && mentions_trivial_scope;
     if !has_comment_cue {
         return false;
     }
-    let mut scrubbed = prompt_lower.to_owned();
-    for guard in BENIGN_NON_LOGIC_GUARDS {
-        scrubbed = scrubbed.replace(guard, " ");
-    }
+    let scrubbed = strip_non_logic_disclaimer_clauses(prompt_lower);
     !SUBSTANTIVE_CHANGE_MARKERS
         .iter()
         .any(|m| scrubbed.contains(m))
 }
 
-enum ContainedFileResolution {
+pub(crate) enum ContainedFileResolution {
     RegularFile(PathBuf),
     MissingInPopulatedDir,
+    MissingPath,
     Unverifiable,
 }
 
 /// Returns true when an active `Adopt` rule mandates retaining specific `snake_case` or `camelCase`
 /// symbols (or an entire file) inside a `path:` file strictly contained in the caller's canonical
-/// worktree, and either:
+/// worktree, the symbols have NOT migrated to another live file, and either:
 /// - the file exists and none of the referenced symbols survive in non-comment code, or
 /// - the file itself was deleted from an existing, populated non-symlink module directory.
 pub(crate) fn is_stale_deleted_symbol_retention_rule(
@@ -162,8 +173,10 @@ pub(crate) fn is_stale_deleted_symbol_retention_rule(
     let referenced_symbols = extract_retention_code_symbols(&dec.summary_text, rel_path);
 
     match resolve_contained_worktree_file(cwd, scope, rel_path) {
-        ContainedFileResolution::Unverifiable => false,
-        ContainedFileResolution::MissingInPopulatedDir => true,
+        ContainedFileResolution::Unverifiable | ContainedFileResolution::MissingPath => false,
+        ContainedFileResolution::MissingInPopulatedDir => {
+            detect_path_rename_migration(cwd, scope, dec).is_none()
+        }
         ContainedFileResolution::RegularFile(file_path) => {
             if referenced_symbols.is_empty() {
                 return false;
@@ -199,7 +212,7 @@ pub(crate) fn is_stale_deleted_symbol_retention_rule(
     }
 }
 
-fn resolve_contained_worktree_file(
+pub(crate) fn resolve_contained_worktree_file(
     cwd: &Path,
     scope: &ResolvedScope,
     rel_path: &str,
@@ -234,13 +247,14 @@ fn resolve_contained_worktree_file(
                     return ContainedFileResolution::Unverifiable;
                 }
             }
-            Err(err) if idx == last_idx && err.kind() == io::ErrorKind::NotFound => {
-                if parent_dir != canon_root
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if idx == last_idx
+                    && parent_dir != canon_root
                     && dir_has_regular_source_sibling(&parent_dir, &canon_root)
                 {
                     return ContainedFileResolution::MissingInPopulatedDir;
                 }
-                return ContainedFileResolution::Unverifiable;
+                return ContainedFileResolution::MissingPath;
             }
             Err(_) => return ContainedFileResolution::Unverifiable,
         }
@@ -276,7 +290,7 @@ fn dir_has_regular_source_sibling(dir: &Path, canon_root: &Path) -> bool {
     false
 }
 
-fn derive_canonical_worktree_root(cwd: &Path, scope: &ResolvedScope) -> Option<PathBuf> {
+pub(crate) fn derive_canonical_worktree_root(cwd: &Path, scope: &ResolvedScope) -> Option<PathBuf> {
     let mut root = fs::canonicalize(cwd).ok()?;
     if let Some(sub) = scope.subpath.as_deref() {
         for _ in sub.split('/').filter(|s| !s.is_empty()) {
@@ -286,36 +300,30 @@ fn derive_canonical_worktree_root(cwd: &Path, scope: &ResolvedScope) -> Option<P
     fs::canonicalize(root).ok()
 }
 
-/// Bridges compound engineering symptom descriptions to architectural mechanism terms only when
-/// at least two independent lexical overlap spans already exist (`independent_spans >= 2`).
-pub(crate) fn symptom_mechanism_bridge_bonus(
-    prompt_lower: &str,
-    summary_lower: &str,
-    independent_spans: usize,
-) -> i32 {
-    if independent_spans < 2 {
-        return 0;
+/// Computes the visible Hook tag for a decision, reserving `CONFIRMED RULE` / `CONFIRMED AVOID`
+/// strictly for user-authored or user-promoted entries (`rsvu note` / `rsvu promote` / imported notes).
+#[must_use]
+pub(crate) fn format_visible_hook_tag(item: &RecalledDecision) -> String {
+    let user_confirmed =
+        item.confirmation == ConfirmationState::Confirmed && is_user_confirmed_decision(item);
+    if user_confirmed {
+        return match item.polarity {
+            CandidatePolarity::Adopt => "CONFIRMED RULE".to_owned(),
+            CandidatePolarity::Abandon => "CONFIRMED AVOID".to_owned(),
+        };
     }
-    let auth_drop_symptom = ["掉线", "踢回", "退出登录", "logged out", "kicked to login"]
-        .iter()
-        .any(|k| prompt_lower.contains(k));
-    let auth_refresh_mech = ["刷新令牌", "鉴权", "互斥", "refresh token", "mutex"]
-        .iter()
-        .any(|k| summary_lower.contains(k));
-    if auth_drop_symptom && auth_refresh_mech {
-        return 12;
+    let base = match (item.confirmation, item.polarity) {
+        (_, CandidatePolarity::Adopt) => "OBSERVED",
+        (ConfirmationState::Confirmed, CandidatePolarity::Abandon) => "OBSERVED AVOID",
+        (ConfirmationState::Inferred, CandidatePolarity::Abandon) => "CAUTION",
+    };
+    let ts = item.evidence.first().map_or(0, |e| e.created_at);
+    if ts > 0 {
+        let (y, m, d) = civil_from_days(ts.div_euclid(SECS_PER_DAY));
+        format!("{base} {y:04}-{m:02}-{d:02}")
+    } else {
+        base.to_owned()
     }
-
-    let hang_symptom = ["卡死", "卡住", "无响应", "deadlock", "stuck"]
-        .iter()
-        .any(|k| prompt_lower.contains(k));
-    let lock_mech = ["死锁", "持锁", "连接锁", ".await"]
-        .iter()
-        .any(|k| summary_lower.contains(k));
-    if hang_symptom && lock_mech {
-        return 12;
-    }
-    0
 }
 
 /// Formats a single decision line under tight `--max-chars` budgets without silently dropping Top-1 to 0 bytes.
@@ -324,12 +332,7 @@ pub(crate) fn format_compact_top1_line(
     max_chars: usize,
 ) -> Option<String> {
     let ev = item.evidence.first()?;
-    let tag = match (item.confirmation, item.polarity) {
-        (ConfirmationState::Confirmed, CandidatePolarity::Adopt) => "CONFIRMED RULE",
-        (ConfirmationState::Confirmed, CandidatePolarity::Abandon) => "CONFIRMED AVOID",
-        (ConfirmationState::Inferred, CandidatePolarity::Adopt) => "EXPERIENCE",
-        (ConfirmationState::Inferred, CandidatePolarity::Abandon) => "CAUTION",
-    };
+    let tag = format_visible_hook_tag(item);
     let full_src = format!(
         " (source: {}:{}/{} #off={})\n",
         ev.host,

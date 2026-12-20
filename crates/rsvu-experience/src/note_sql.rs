@@ -1,4 +1,4 @@
-//! SQLite topic superseding, version invalidation, and human formatters for `rsvu note` (`DRS-213`).
+//! SQLite topic superseding, version invalidation, and human formatters for `rsvu note` (`DRS-213` / `DRS-289`).
 
 use rusqlite::{OptionalExtension, params};
 
@@ -7,12 +7,20 @@ use rsvu_core::{RepoId, RsvuError, WorktreeId};
 use crate::note_store::{NoteRecord, NoteScopeKind};
 use crate::recall_format::format_unix_utc_timestamp;
 use crate::topic_merge::map_tx_err;
-use crate::topic_orthogonality::should_note_supersede_auto_rule;
+use crate::topic_orthogonality::{
+    should_newer_note_supersede_older_note, should_note_supersede_auto_rule,
+};
 
 const IS_MANUAL_NOTE_EVIDENCE_SQL: &str = "EXISTS (
     SELECT 1 FROM decision_evidence ne
     WHERE ne.decision_id = decisions.decision_id
-      AND ne.host IN ('rsvu-note', 'legacy-note', 'legacy-repo-memory')
+      AND ne.host IN (
+          'rsvu-note',
+          'legacy-note',
+          'legacy-deja-note',
+          'legacy-repo-memory',
+          'legacy-deja-repo-memory'
+      )
 )";
 
 /// Formats note write result for human terminal display.
@@ -65,7 +73,7 @@ pub(crate) fn supersede_matching_topic_in_tx(
     worktree_id: &WorktreeId,
     topic_key: &str,
     new_decision_id: &str,
-    new_note_summary: &str,
+    new_stored_summary: &str,
     now_unix: i64,
 ) -> Result<(), RsvuError> {
     let newer_head: Option<(String, i64)> = match scope_kind {
@@ -81,7 +89,7 @@ pub(crate) fn supersede_matching_topic_in_tx(
             tx.query_row(
                 "SELECT decision_id, valid_from FROM decisions
                  WHERE scope_kind = 'global' AND topic_key = ?1 AND decision_id != ?2
-                   AND valid_from > ?3
+                   AND status != 'revoked' AND valid_from > ?3
                  ORDER BY valid_from ASC, decision_id ASC LIMIT 1",
                 params![topic_key, new_decision_id, now_unix],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -91,18 +99,38 @@ pub(crate) fn supersede_matching_topic_in_tx(
         }
         NoteScopeKind::Repo => {
             if topic_key.starts_with("path:") {
-                let note_upd = format!(
-                    "UPDATE decisions
-                     SET status = 'superseded', superseded_by = ?1, valid_until = ?2
-                     WHERE repo_id = ?3 AND scope_kind = 'repo' AND topic_key = ?4
-                       AND status = 'active' AND decision_id != ?1 AND valid_from <= ?2
+                let note_sel = format!(
+                    "SELECT decision_id, summary_text FROM decisions
+                     WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2
+                       AND status = 'active' AND decision_id != ?3 AND valid_from <= ?4
                        AND {IS_MANUAL_NOTE_EVIDENCE_SQL}"
                 );
-                tx.execute(
-                    &note_upd,
-                    params![new_decision_id, now_unix, repo_id.as_str(), topic_key],
-                )
-                .map_err(map_tx_err)?;
+                let prior_notes: Vec<(String, String)> = {
+                    let mut st = tx.prepare(&note_sel).map_err(map_tx_err)?;
+                    let mapped = st
+                        .query_map(
+                            params![repo_id.as_str(), topic_key, new_decision_id, now_unix],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(map_tx_err)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
+                };
+                for (old_nid, old_nsum) in prior_notes {
+                    if should_newer_note_supersede_older_note(
+                        topic_key,
+                        new_decision_id,
+                        new_stored_summary,
+                        &old_nsum,
+                    ) {
+                        tx.execute(
+                            "UPDATE decisions
+                             SET status = 'superseded', superseded_by = ?1, valid_until = ?2
+                             WHERE decision_id = ?3",
+                            params![new_decision_id, now_unix, old_nid],
+                        )
+                        .map_err(map_tx_err)?;
+                    }
+                }
 
                 let auto_sel = format!(
                     "SELECT decision_id, summary_text FROM decisions
@@ -125,7 +153,7 @@ pub(crate) fn supersede_matching_topic_in_tx(
                         .strip_prefix("[ADOPT] ")
                         .or_else(|| old_sum.strip_prefix("[ABANDON] "))
                         .unwrap_or(old_sum.as_str());
-                    if should_note_supersede_auto_rule(topic_key, new_note_summary, stripped) {
+                    if should_note_supersede_auto_rule(topic_key, new_stored_summary, stripped) {
                         tx.execute(
                             "UPDATE decisions
                              SET status = 'superseded', superseded_by = ?1, valid_until = ?2
@@ -135,6 +163,35 @@ pub(crate) fn supersede_matching_topic_in_tx(
                         .map_err(map_tx_err)?;
                     }
                 }
+
+                let newer_candidates: Vec<(String, i64, String)> = {
+                    let newer_sel = format!(
+                        "SELECT decision_id, valid_from, summary_text FROM decisions
+                         WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2
+                           AND decision_id != ?3 AND status != 'revoked' AND valid_from > ?4
+                           AND {IS_MANUAL_NOTE_EVIDENCE_SQL}
+                         ORDER BY valid_from ASC, decision_id ASC"
+                    );
+                    let mut st = tx.prepare(&newer_sel).map_err(map_tx_err)?;
+                    let mapped = st
+                        .query_map(
+                            params![repo_id.as_str(), topic_key, new_decision_id, now_unix],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .map_err(map_tx_err)?;
+                    mapped.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
+                };
+                newer_candidates
+                    .into_iter()
+                    .find(|(n_id, _, n_sum)| {
+                        should_newer_note_supersede_older_note(
+                            topic_key,
+                            n_id,
+                            n_sum,
+                            new_stored_summary,
+                        )
+                    })
+                    .map(|(id, vf, _)| (id, vf))
             } else {
                 tx.execute(
                     "UPDATE decisions
@@ -144,21 +201,17 @@ pub(crate) fn supersede_matching_topic_in_tx(
                     params![new_decision_id, now_unix, repo_id.as_str(), topic_key],
                 )
                 .map_err(map_tx_err)?;
+                tx.query_row(
+                    "SELECT decision_id, valid_from FROM decisions
+                     WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2
+                       AND decision_id != ?3 AND status != 'revoked' AND valid_from > ?4
+                     ORDER BY valid_from ASC, decision_id ASC LIMIT 1",
+                    params![repo_id.as_str(), topic_key, new_decision_id, now_unix],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(map_tx_err)?
             }
-            let newer_note_sel = format!(
-                "SELECT decision_id, valid_from FROM decisions
-                 WHERE repo_id = ?1 AND scope_kind = 'repo' AND topic_key = ?2
-                   AND decision_id != ?3 AND valid_from > ?4
-                   AND ({IS_MANUAL_NOTE_EVIDENCE_SQL} OR NOT (?2 LIKE 'path:%'))
-                 ORDER BY valid_from ASC, decision_id ASC LIMIT 1"
-            );
-            tx.query_row(
-                &newer_note_sel,
-                params![repo_id.as_str(), topic_key, new_decision_id, now_unix],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(map_tx_err)?
         }
         NoteScopeKind::Worktree => {
             tx.execute(
@@ -179,7 +232,7 @@ pub(crate) fn supersede_matching_topic_in_tx(
             tx.query_row(
                 "SELECT decision_id, valid_from FROM decisions
                  WHERE repo_id = ?1 AND scope_kind = 'worktree' AND worktree_id = ?2
-                   AND topic_key = ?3 AND decision_id != ?4 AND valid_from > ?5
+                   AND topic_key = ?3 AND decision_id != ?4 AND status != 'revoked' AND valid_from > ?5
                  ORDER BY valid_from ASC, decision_id ASC LIMIT 1",
                 params![
                     repo_id.as_str(),

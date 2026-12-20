@@ -1,8 +1,4 @@
 //! Bounded same-session tail conclusion and approval-caveat lookahead for active retrieval (`recall` / `search`).
-//!
-//! Prevents stale opening turns (`Parquet`, `周日`/`周五`) or unapproved drafts (`48 小时`) from
-//! monopolizing Top-5 when later turns in the same conversation revise, settle, or hold the topic
-//! without repeating the query's opening noun phrase.
 
 use rusqlite::{Connection, params};
 use std::cmp::Reverse;
@@ -14,6 +10,7 @@ use crate::model::EvidencePointer;
 use crate::recall_format::normalize_harness_alias;
 use crate::search_fts::MsgDedupKey;
 use crate::search_rank::CandidateSignalMeta;
+use crate::stance_modality::{has_hedging_or_deferred_decision, has_schedule_shift_verb};
 
 const MAX_SESSIONS_INSPECTED: usize = 4;
 const MAX_FOLLOWUP_TURNS: i64 = 12;
@@ -25,15 +22,11 @@ enum FollowupSignalKind {
 }
 
 const APPROVAL_HOLD_CUES: &[&str] = &[
-    "点头才算",
-    "待审批",
-    "审批通过才",
     "尚未确认",
     "未确认",
     "未拍板",
-    "先做个成本估计",
     "pending approval",
-    "needs legal approval",
+    "needs approval",
 ];
 
 const SETTLEMENT_OR_REVISION_CUES: &[&str] = &[
@@ -41,34 +34,25 @@ const SETTLEMENT_OR_REVISION_CUES: &[&str] = &[
     "定了",
     "敲定了",
     "定下来了",
-    "还是中间那个",
-    "照这份出",
-    "往后给各家的都照",
+    "照这份",
+    "按这版",
     "往后都照",
     "以后都照",
-    "改周一",
-    "改周二",
-    "改周三",
-    "改周四",
-    "改周五",
-    "改周六",
-    "改周日",
-    "挪周一",
-    "挪周二",
-    "挪周三",
-    "挪周四",
-    "挪周五",
-    "挪周六",
-    "挪周日",
     "改成",
     "改用",
     "换成",
+    "切到",
+    "切换到",
+    "挪到",
+    "改到",
     "后面那个",
     "前面那个",
     "就它",
     "就这个",
     "settled on",
     "go with that",
+    "switch to ",
+    "replace with ",
 ];
 
 /// Extracted follow-up message hit from the tail of a matched session.
@@ -285,12 +269,15 @@ fn classify_followup_user_turn(body: &str) -> Option<FollowupSignalKind> {
         return None;
     }
     let lower = trimmed.to_lowercase();
-    if APPROVAL_HOLD_CUES.iter().any(|c| lower.contains(c)) {
+    if APPROVAL_HOLD_CUES.iter().any(|c| lower.contains(c))
+        || has_hedging_or_deferred_decision(trimmed)
+    {
         return Some(FollowupSignalKind::ApprovalHoldCaveat);
     }
     if SETTLEMENT_OR_REVISION_CUES
         .iter()
         .any(|c| lower.contains(c))
+        || has_schedule_shift_verb(&lower)
     {
         return Some(FollowupSignalKind::SettlementOrRevision);
     }
@@ -303,6 +290,7 @@ fn enrich_anaphoric_tail_body(user_body: &str, prev_asst: Option<&str>) -> Strin
         && (u_trim.contains("就它")
             || u_trim.contains("就这个")
             || u_trim.contains("照这份")
+            || u_trim.contains("按这版")
             || u_trim.contains("后面那个")
             || u_trim.contains("前面那个"));
     if needs_context

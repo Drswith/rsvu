@@ -1,5 +1,5 @@
 //! Rich CLI `rsvu recall` query engine supporting `--harness`, `--since`, `--offset`,
-//! optional explicit cross-project search, and forgotten-session filtering (`DRS-213`).
+//! optional explicit cross-project search, rename-migration remapping, and temporal decay (`DRS-213` / `DRS-289`).
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,9 @@ use rsvu_sqlite_ffi::Fts5TokenizeMode;
 use crate::model::{
     CandidatePolarity, ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision,
 };
-use crate::rank_format::{extract_dir_scaffolding, score_decision};
+use crate::promote_store::is_user_confirmed_decision;
+use crate::rank_format::{extract_dir_scaffolding, score_decision_with_migration};
+use crate::rank_rename::detect_path_rename_migration;
 use crate::rank_subject::has_conflicting_entity_modifier;
 use crate::recall_candidates::append_message_candidates;
 use crate::recall_format::normalize_harness_alias;
@@ -27,6 +29,7 @@ use crate::search_rank::{CandidateSignalMeta, recency_decay_bonus, role_weight, 
 use crate::search_summary::{
     MAX_SEARCH_SUMMARY_BYTES, bound_search_summary, exact_literal_bonus, extract_exact_literals,
 };
+use crate::stance_modality::is_time_or_condition_bounded;
 
 /// Explicit request parameters for `rsvu recall`.
 #[derive(Debug, Clone)]
@@ -113,9 +116,6 @@ pub struct RecallResponse {
 }
 
 /// Executes `rsvu recall` against a read-only SQLite connection (`DRS-213`).
-///
-/// Enforces `(RepoId, WorktreeId)` isolation unless `req.allow_cross_project` is explicitly true,
-/// filters out any session present in `forgotten_sessions`, and respects `harness_filter` and `since_unix`.
 ///
 /// # Examples
 /// ```
@@ -205,6 +205,20 @@ pub(crate) fn recall_with_conn_internal(
             continue;
         };
 
+        let dec_view = RecalledDecision {
+            decision_id: dec.decision_id.clone(),
+            scope: dec.scope,
+            confirmation: dec.confirmation,
+            polarity: dec.polarity,
+            topic_key: dec.topic_key.clone(),
+            summary_text: dec.summary_text.clone(),
+            relevance_score: 0,
+            evidence: filtered_ev.clone(),
+        };
+        let migration = (!req.allow_cross_project)
+            .then(|| detect_path_rename_migration(&req.cwd, &scope, &dec_view))
+            .flatten();
+
         let mut score = if query_trimmed.is_empty() {
             if dec.confirmation == ConfirmationState::Confirmed {
                 80
@@ -217,21 +231,13 @@ pub(crate) fn recall_with_conn_internal(
             {
                 continue;
             }
-            let mut s = score_decision(
+            let mut s = score_decision_with_migration(
                 &query_lower,
                 query_trimmed,
                 &dir_scaffolding,
                 &scope,
-                &RecalledDecision {
-                    decision_id: dec.decision_id.clone(),
-                    scope: dec.scope,
-                    confirmation: dec.confirmation,
-                    polarity: dec.polarity,
-                    topic_key: dec.topic_key.clone(),
-                    summary_text: dec.summary_text.clone(),
-                    relevance_score: 0,
-                    evidence: filtered_ev.clone(),
-                },
+                &dec_view,
+                migration.as_ref(),
             );
             s = s.saturating_add(exact_literal_bonus(&dec.summary_text, &exact_lits));
             if s <= 0 {
@@ -245,9 +251,22 @@ pub(crate) fn recall_with_conn_internal(
             }
             s
         };
-        if dec.confirmation == ConfirmationState::Confirmed {
+        if is_user_confirmed_decision(&dec_view) {
             score += 25;
+        } else if dec.confirmation == ConfirmationState::Confirmed {
+            score += 18;
         }
+
+        let mut display_summary = dec.summary_text;
+        if let Some(mig) = migration
+            && !display_summary.contains("[migrated:")
+        {
+            display_summary = format!(
+                "[migrated: {} -> {}] {display_summary}",
+                mig.old_path, mig.new_path
+            );
+        }
+
         for ev in &filtered_ev {
             covered_msgs.insert((
                 ev.host.clone(),
@@ -279,7 +298,7 @@ pub(crate) fn recall_with_conn_internal(
                 session_id: primary_ev.session_id.clone(),
                 created_at: ts,
                 evidence_offset: primary_ev.evidence_offset,
-                summary_text: dec.summary_text,
+                summary_text: display_summary,
                 relevance_score: score,
                 evidence: filtered_ev,
             },
@@ -321,9 +340,11 @@ pub(crate) fn recall_with_conn_internal(
                 }
                 hit.relevance_score = hit.relevance_score.saturating_add(adj);
             } else {
-                hit.relevance_score = hit
-                    .relevance_score
-                    .saturating_add(recency_decay_bonus(meta.created_at, newest_ts) / 2);
+                let mut adj = recency_decay_bonus(meta.created_at, newest_ts) / 2;
+                if meta.created_at < newest_ts && is_time_or_condition_bounded(&hit.summary_text) {
+                    adj -= 24;
+                }
+                hit.relevance_score = hit.relevance_score.saturating_add(adj);
             }
             hit
         })
