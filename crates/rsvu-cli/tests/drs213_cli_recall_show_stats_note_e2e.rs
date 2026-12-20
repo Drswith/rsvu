@@ -57,7 +57,17 @@ fn spawn_daemon(
     if allow_cross_project {
         cmd.arg("--allow-cross-project");
     }
-    let child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let child = match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = fs::remove_dir_all(rt_dir);
+            return Err(err.into());
+        }
+    };
+    let guard = DaemonGuard {
+        child,
+        rt_dir: rt_dir.to_path_buf(),
+    };
     let sock = RuntimePaths::resolve(Some(rt_dir))?.socket_path;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -66,10 +76,7 @@ fn spawn_daemon(
                 IpcClient::connect_until(&sock, Instant::now() + Duration::from_millis(200))
             && c.hello().is_ok()
         {
-            return Ok(DaemonGuard {
-                child,
-                rt_dir: rt_dir.to_path_buf(),
-            });
+            return Ok(guard);
         }
         thread::sleep(Duration::from_millis(25));
     }

@@ -21,12 +21,14 @@ fn rsvu_bin() -> &'static str {
 
 struct DaemonGuard {
     child: Child,
+    rt_dir: std::path::PathBuf,
 }
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.rt_dir);
     }
 }
 
@@ -51,7 +53,10 @@ fn spawn_daemon_for_home(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut guard = DaemonGuard { child };
+    let mut guard = DaemonGuard {
+        child,
+        rt_dir: rt.to_path_buf(),
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Some(status) = guard.child.try_wait()? {
@@ -1110,6 +1115,7 @@ fn setup_doctor_and_cutover_reject_overlapping_client_dirs()
 
 struct SocketShutdownGuard {
     socket_path: std::path::PathBuf,
+    runtime_dir: std::path::PathBuf,
 }
 
 impl Drop for SocketShutdownGuard {
@@ -1119,6 +1125,30 @@ impl Drop for SocketShutdownGuard {
         {
             let _ = ipc.call(rsvu_ipc::IpcRequest::DrainAndStop { timeout_ms: 1500 });
         }
+        let lock_path = self.runtime_dir.join("daemon.lock");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let sock_gone = !self.socket_path.exists();
+            let lock_free = !lock_path.exists()
+                || matches!(
+                    rsvu_ipc::AdvisoryLock::try_acquire_exclusive(&lock_path),
+                    Ok(Some(_))
+                );
+            if sock_gone && lock_free {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = fs::remove_dir_all(&self.runtime_dir);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -1208,6 +1238,15 @@ fn setup_forwards_source_overrides_to_mcp_and_daemon() -> Result<(), Box<dyn std
     let db_path = setup_rep["db_path"]
         .as_str()
         .ok_or("missing db_path in setup output")?;
+    let rt_dir = std::path::PathBuf::from(
+        setup_rep["runtime_dir"]
+            .as_str()
+            .ok_or("missing runtime_dir in setup output")?,
+    );
+    let _daemon_guard = SocketShutdownGuard {
+        socket_path: rt_dir.join("rsvu.sock"),
+        runtime_dir: rt_dir,
+    };
 
     let codex_toml = fs::read_to_string(home.join(".codex/config.toml"))?;
     assert!(
@@ -1231,14 +1270,16 @@ fn setup_forwards_source_overrides_to_mcp_and_daemon() -> Result<(), Box<dyn std
     assert!(rendered_args.iter().any(|a| a == &custom_codex_s));
 
     // Launch `rsvu` using the exact rendered MCP args and verify live daemon watches `custom_codex_dir`.
-    let mut mcp_child = Command::new(rsvu_bin())
-        .args(&rendered_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut mcp_stdin = mcp_child.stdin.take().ok_or("missing mcp stdin")?;
-    let mcp_stdout = mcp_child.stdout.take().ok_or("missing mcp stdout")?;
+    let mut mcp_guard = ChildGuard(
+        Command::new(rsvu_bin())
+            .args(&rendered_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut mcp_stdin = mcp_guard.0.stdin.take().ok_or("missing mcp stdin")?;
+    let mcp_stdout = mcp_guard.0.stdout.take().ok_or("missing mcp stdout")?;
     let (tx, rx) = mpsc::channel::<String>();
     thread::spawn(move || {
         for line in BufReader::new(mcp_stdout).lines().map_while(Result::ok) {
@@ -1279,12 +1320,9 @@ fn setup_forwards_source_overrides_to_mcp_and_daemon() -> Result<(), Box<dyn std
         "--require-daemon",
         "--json",
     ])?;
-    let sock_str = doc_live["socket_path"]
+    let _ = doc_live["socket_path"]
         .as_str()
         .ok_or("missing socket_path in doctor output")?;
-    let _daemon_guard = SocketShutdownGuard {
-        socket_path: std::path::PathBuf::from(sock_str),
-    };
 
     // Initial sync must have indexed `zxqcustominit01` and ignored default home codex dir.
     let init_hits = call_mcp(
@@ -1419,6 +1457,6 @@ fn setup_forwards_source_overrides_to_mcp_and_daemon() -> Result<(), Box<dyn std
     );
 
     drop(mcp_stdin);
-    let _ = mcp_child.wait();
+    let _ = mcp_guard.0.wait();
     Ok(())
 }

@@ -3,7 +3,7 @@
 use rusqlite::Connection;
 use serde::Serialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -348,19 +348,26 @@ pub(crate) fn inspect_sqlite_guard(
     }
 
     let nomem_probe_verified = if verify_nomem {
+        struct ScratchDirGuard(PathBuf);
+        impl Drop for ScratchDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let scratch_dir =
-            std::env::temp_dir().join(format!("rsvu-doctor-nomem-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&scratch_dir).map_err(|e| RsvuError::Storage {
+        let scratch_guard = ScratchDirGuard(
+            std::env::temp_dir().join(format!("rsvu-doctor-nomem-{}-{nanos}", std::process::id())),
+        );
+        fs::create_dir_all(&scratch_guard.0).map_err(|e| RsvuError::Storage {
             category: "doctor_nomem_mkdir",
             detail: e.kind().to_string(),
         })?;
-        let scratch_db = scratch_dir.join("probe.db");
+        let scratch_db = scratch_guard.0.join("probe.db");
         let probe_res = open_pool_with_budget(&scratch_db, budget)
             .and_then(|pool| verify_real_c_allocator_nomem_rollback(&pool));
-        let _ = fs::remove_dir_all(&scratch_dir);
+        drop(scratch_guard);
         match probe_res {
             Ok(()) => Some(true),
             Err(e) => {

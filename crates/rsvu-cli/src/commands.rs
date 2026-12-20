@@ -3,6 +3,7 @@
 use serde::Serialize;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -167,18 +168,25 @@ pub(crate) fn run_bench_fts(flags: &[OsString]) -> Result<(), RsvuError> {
             })?,
         None => 20,
     };
+    struct ScratchDirGuard(PathBuf);
+    impl Drop for ScratchDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let scratch =
-        std::env::temp_dir().join(format!("rsvu-bench-fts-{}-{nanos}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).map_err(|e| RsvuError::Storage {
+    let scratch_guard = ScratchDirGuard(
+        std::env::temp_dir().join(format!("rsvu-bench-fts-{}-{nanos}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&scratch_guard.0);
+    std::fs::create_dir_all(&scratch_guard.0).map_err(|e| RsvuError::Storage {
         category: "bench_mkdir",
         detail: e.kind().to_string(),
     })?;
-    let metrics = evaluate_frozen_v1_corpus(&fixtures_root, &scratch, rounds);
-    let _ = std::fs::remove_dir_all(&scratch);
+    let metrics = evaluate_frozen_v1_corpus(&fixtures_root, &scratch_guard.0, rounds);
+    drop(scratch_guard);
     write_json_stdout(&metrics?)
 }
 

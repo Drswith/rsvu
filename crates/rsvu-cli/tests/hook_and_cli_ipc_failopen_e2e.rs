@@ -3,12 +3,36 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rsvu_ipc::{IpcClient, IpcRequest, RuntimePaths};
 use serde_json::{Value, json};
+
+struct DaemonGuard(Child);
+
+impl Deref for DaemonGuard {
+    type Target = Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for DaemonGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn wait_for_socket(sock: &Path, timeout: Duration) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + timeout;
@@ -25,7 +49,7 @@ fn spawn_daemon_proc(
     rt_dir: &Path,
     db_path: &Path,
     extra: &[&str],
-) -> Result<Child, Box<dyn std::error::Error>> {
+) -> Result<DaemonGuard, Box<dyn std::error::Error>> {
     let child = Command::new(env!("CARGO_BIN_EXE_rsvu"))
         .args(["daemon", "--runtime-dir"])
         .arg(rt_dir)
@@ -36,7 +60,7 @@ fn spawn_daemon_proc(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    Ok(child)
+    Ok(DaemonGuard(child))
 }
 
 #[test]
