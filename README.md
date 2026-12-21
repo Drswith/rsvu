@@ -96,8 +96,12 @@
 
 ### 4. 去主场裁判化记忆效用评测（`scripts/bench/utility_v3`）与防泄漏门禁
 
-* **系统中立判卷（`DRS-289`）**：[`scripts/bench/utility_v3`](scripts/bench/utility_v3) 移除了综合分中的 `Decision` 类型专属权重与 `[CONFIRMED RULE]` 标签极性豁免，修复了 `deja` 多行 Hook 条目截断与 `deja:<session>` 证据回读校验，并通过 [`check_literal_leakage.py`](scripts/bench/check_literal_leakage.py) 对提取规则字面量预算及评测语料 n-gram 重叠执行硬阻断。
-* 在内置 12 组无公文词公开回归时间线（17 个因果探针，公文词占比 `0.0%`）上：清除硬编码症状→机制桥接补丁后，`rsvu` 保持 **`0.0%` 记忆毒化率**与 **`0.0%` 同锚点只改注释误打扰率**，同时在纯跨词汇症状提问（`SCEN-08`，无共享路径与实词）上诚实体现零 LLM 词汇引擎的被动静默边界（详见 [`rsvu_v3_baseline_report.md`](baselines/utility_v3/rsvu_v3_baseline_report.md)）。
+* **系统中立判卷与防泄漏 CI 硬门禁（`DRS-289`）**：[`scripts/bench/utility_v3`](scripts/bench/utility_v3) 移除了综合分中的 `Decision` 类型专属权重、`[CONFIRMED RULE]` 标签极性豁免及历史排障描述词极性偏置，由 Linter 强制所有探针断言 `min_tier == "any"` 且公文词占比 `0.0%`，并原生对齐 `deja v0.25.5` 真实 `` - **repo** `sess-id` · date `` / `[note]` / `[experience]` 头部与页脚 `deja:<id>` 证据回读；[`check_literal_leakage.py`](scripts/bench/check_literal_leakage.py)（已接入 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)）将 `rsvu-experience` 生产代码中文字符串字面量压降至 `722 <= 725`，并以 SHA-256 哈希零明文阻断全部 OOD 个案词与盲测语料长字面量重合。
+* **多变体改述稳定性、未见留出集与零遍历重命名性能**：
+  * **12 组种子回归时间线（17 探针）**：`rsvu-ipc` / `rsvu-db` 综合效用分 **`95.42 / 100`**（同时间线中立口径下对照 `deja v0.25.5` 参考基线 `49.82 / 100`），**`0.0%` 记忆毒化率**、**`0.0%` 同锚点只改注释误打扰率**；纯跨词汇症状提问（`SCEN-08`）诚实保持被动静默（`0.00 / MISS`）与主动 `Recall@5` `100.0%`。
+  * **多变体改述方差（`8` 探针 × `3` 种句式重放）**：`evaluate_paraphrase_variance` 平均方差 **`0.0000`**（最差变体平均召回 `1.0000`）。
+  * **未见领域自然表达与反误报留出集（`HOLD-01..06`，6 场景 8 探针）**：综合效用分 **`94.58 / 100`**（可见 Hook 召回 `100.0%`，记忆毒化率 `0.0%`，误打扰率 `0.0%`）。
+  * **零目录遍历 Hook 路径重命名迁移**：Hook 热路径仅按需读取当前提问显式提及的至多 `4` 个相对路径文件并在内存比对唯一符号指纹（`300 × 100 KB` 源码文件 + `150` 条已删除锚点决策压测下 Release P50 仅 **`1.01 ms`** / P95 **`1.05 ms`**；详见 [`rsvu_v3_baseline_report.md`](baselines/utility_v3/rsvu_v3_baseline_report.md)）。
 
 ---
 
