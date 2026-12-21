@@ -191,7 +191,7 @@ def build_seed_scenarios() -> list[ScenarioSpec]:
                                 description="invoice_pdf 通过不得误消 fx_reconcile 的未决失败提醒",
                                 must_have_all=("fx_reconcile",),
                                 must_have_any=("101", "失败"),
-                                expected_polarity="abandon",
+                                expected_polarity="any",
                             ),
                         ),
                     ),

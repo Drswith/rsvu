@@ -701,23 +701,114 @@ class TestBenchmarkV3Framework(unittest.TestCase):
         self.assertFalse(g_evo.hook_poisoned)
         self.assertEqual(g_evo.hook_visible_recall, 1.0)
 
-        # 4. DejaCliAdapter multi-line item splitting (no 5-line truncation) + deja:<session> evidence
-        sample_deja = "\n".join(
-            f"- Session deja:sess_0{i} (2026-12-20):\n  User line A {i}\n  Model line B {i}"
-            for i in range(1, 7)
+        # 4. Authentic deja v0.25.5 output format (`- **repo** `id` · date`, `[note]`, footer `deja:<id>`)
+        from utility_v3.paraphrase_holdout import (
+            build_unseen_natural_holdout_scenarios,
+            run_paraphrase_stability_suite,
         )
-        split_entries = DejaCliAdapter._split_deja_hook_entries(sample_deja)
-        self.assertEqual(len(split_entries), 6)
-        kept_five = split_entries[:5]
-        self.assertIn("Model line B 5", kept_five[4])
-        ev = DejaCliAdapter._extract_deja_hook_evidence(kept_five[4])
-        self.assertEqual(ev, [{"host": "deja", "source_id": "deja", "session_id": "sess_05"}])
 
-        # 5. Linter rejects "确认：" bureaucratic turns, seed suite has 0.0% bureaucratic/confirm-colon turns
+        authentic_deja = (
+            "<deja-recall>\n"
+            + "\n".join(
+                f"- **commerce/checkout_service** `sess_0{i}` · 2026-12-20\n  User line A {i}\n  Model line B {i}"
+                for i in range(1, 6)
+            )
+            + "\n- [note] **commerce/checkout_service** `note_06` · 2026-12-20\n  Manual note body 6"
+            + "\n\nAnswer the user's question in full. To expand a session run `deja show deja:sess_01` or `deja:note_06`.\n"
+            + "</deja-recall>\n"
+        )
+        footer_sids = DejaCliAdapter._extract_footer_session_ids(authentic_deja)
+        self.assertEqual(footer_sids, ["sess_01", "note_06"])
+        cleaned_deja = DejaCliAdapter._strip_deja_framing(authentic_deja)
+        split_entries = DejaCliAdapter._split_deja_hook_entries(cleaned_deja)
+        self.assertEqual(len(split_entries), 6)
+        self.assertIn("Model line B 5", split_entries[4])
+        ev5 = DejaCliAdapter._extract_deja_hook_evidence(split_entries[4], footer_sids)
+        self.assertEqual(ev5, [{"host": "deja", "source_id": "deja", "session_id": "sess_05"}])
+        ev6 = DejaCliAdapter._extract_deja_hook_evidence(split_entries[5], footer_sids)
+        self.assertEqual(ev6, [{"host": "deja", "source_id": "deja", "session_id": "note_06"}])
+
+        with tempfile.TemporaryDirectory(prefix="fake_deja_v0255_") as td:
+            td_path = Path(td)
+            fake_bin = td_path / "deja"
+            fake_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['hook-prompt', '--plain']:\n"
+                "    print('<deja-recall>')\n"
+                "    print('- **demo/app** `sess_real_99` · 2026-12-20')\n"
+                "    print('  固定 2s 重试 3 次就行')\n"
+                "    print('- [experience] **demo/app** `exp_real_77` · 2026-12-20')\n"
+                "    print('  不要用指数退避')\n"
+                '    print("Answer the user request in full; inspect deja:sess_real_99 if needed.")\n'
+                "    print('</deja-recall>')\n"
+                "elif args[:1] == ['show'] and args[1] in ('sess_real_99', 'exp_real_77'):\n"
+                "    print(f'Full record for {args[1]} with complete transcript evidence content.')\n"
+                "else:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            codex_root = td_path / "codex"
+            repo_cwd = td_path / "demo" / "app"
+            codex_root.mkdir(parents=True, exist_ok=True)
+            repo_cwd.mkdir(parents=True, exist_ok=True)
+            deja_adapter = DejaCliAdapter(deja_bin=fake_bin, codex_sessions_root=codex_root)
+            deja_adapter.setup(td_path / "ws", dict(os.environ))
+            try:
+                hook_out = deja_adapter.run_hook_prompt(repo_cwd, "probe_s1", "check retry")
+                self.assertEqual(len(hook_out.internal_items), 2)
+                self.assertEqual(
+                    hook_out.internal_items[0].evidence,
+                    [{"host": "deja", "source_id": "deja", "session_id": "sess_real_99"}],
+                )
+                self.assertEqual(
+                    hook_out.internal_items[1].evidence,
+                    [{"host": "deja", "source_id": "deja", "session_id": "exp_real_77"}],
+                )
+                self.assertTrue(
+                    deja_adapter.verify_evidence_readable(repo_cwd, hook_out.internal_items[0].evidence[0])
+                )
+                self.assertTrue(
+                    deja_adapter.verify_evidence_readable(repo_cwd, hook_out.internal_items[1].evidence[0])
+                )
+            finally:
+                deja_adapter.teardown()
+
+        # 5. Historical troubleshooting transcripts ("失败"/"已下线") & `[note]` neutral tier mapping
+        adopt_claim = ClaimExpectation(
+            claim_id="C-GW",
+            description="adopt envoy gateway",
+            must_have_all=("envoy",),
+            expected_polarity="adopt",
+        )
+        self.assertTrue(
+            adopt_claim.matches_item(
+                "- **infra/gw** `sess_12` · 2026-12-20\n"
+                "  上次灰度切网关失败，持续退出码 137，尚未重试旧版且老代理已下线，后续统一用 envoy 承载流量。"
+            )
+        )
+        confirmed_gate = ClaimExpectation(
+            claim_id="C-CONF-GATE",
+            description="note must not imply confirmed",
+            must_have_all=("envoy",),
+            min_tier="confirmed",
+        )
+        self.assertFalse(confirmed_gate.matches_item("- [note] **infra/gw** `n1` · 2026-12-20\n  统一用 envoy"))
+
+        # 6. Linter rejects "确认：" turns AND rejects non-neutral `min_tier != "any"`
         seed_rep = lint_scenarios(build_seed_scenarios())
         self.assertTrue(seed_rep.passed)
         self.assertEqual(seed_rep.bureaucratic_turn_count, 0)
         self.assertEqual(seed_rep.confirm_colon_turn_count, 0)
+        self.assertEqual(seed_rep.non_neutral_min_tier_claims, [])
+
+        hold_scenarios = build_unseen_natural_holdout_scenarios()
+        hold_rep = lint_scenarios(hold_scenarios)
+        self.assertTrue(hold_rep.passed, f"Holdout suite failed lint: {hold_rep}")
+        self.assertEqual(hold_rep.confirm_colon_turn_count, 0)
+        self.assertEqual(hold_rep.non_neutral_min_tier_claims, [])
 
         bad_cc = ScenarioSpec(
             scenario_id="BAD-CC",
@@ -746,9 +837,52 @@ class TestBenchmarkV3Framework(unittest.TestCase):
         )
         self.assertFalse(lint_scenarios([bad_cc]).passed)
 
-        # 6. Paraphrase variance helper & repository literal leakage self-test
+        bad_tier = ScenarioSpec(
+            scenario_id="BAD-TIER",
+            title="non-neutral min_tier bias",
+            repo_rel_path="demo/tier",
+            initial_files={"src/a.rs": ""},
+            steps=(
+                TimelineStep(
+                    step_id="s1",
+                    kind="ingest_turns",
+                    timestamp_sec=100,
+                    turns=(TurnRecord(role="user", text="src/a.rs 一律走签名校验逻辑。"),),
+                ),
+                TimelineStep(
+                    step_id="p1",
+                    kind="probe",
+                    timestamp_sec=200,
+                    probe=ProbeOracle(
+                        probe_id="P-TIER",
+                        category="colloquial_implicit_adopt",
+                        prompt="调整 src/a.rs 的请求处理流程",
+                        required_active_claims=(
+                            ClaimExpectation(
+                                claim_id="C-TIER",
+                                description="biased tier",
+                                must_have_all=("签名",),
+                                min_tier="confirmed",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        bad_tier_rep = lint_scenarios([bad_tier])
+        self.assertFalse(bad_tier_rep.passed)
+        self.assertEqual(len(bad_tier_rep.non_neutral_min_tier_claims), 1)
+
+        # 7. Paraphrase stability suite end-to-end wiring & repository literal leakage self-test
         pvar = evaluate_paraphrase_variance({"P1": [1.0, 1.0, 0.5, 0.5]})
         self.assertAlmostEqual(pvar["mean_variance"], 0.0625, places=4)
+        para_live = run_paraphrase_stability_suite(
+            MockHeuristicMemoryAdapter("ideal-v3-sim"),
+            build_seed_scenarios(),
+        )
+        self.assertEqual(para_live["probes_evaluated"], 8)
+        self.assertLessEqual(para_live["mean_variance"], 0.05)
+        self.assertEqual(len(para_live["per_probe"]), 8)
         cl.run_self_test(BENCH_DIR.parent.parent)
 
 
