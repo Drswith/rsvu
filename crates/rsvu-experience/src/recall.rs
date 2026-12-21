@@ -1,11 +1,10 @@
-//! Rich CLI `rsvu recall` query engine supporting `--harness`, `--since`, `--offset`,
-//! optional explicit cross-project search, and forgotten-session filtering (`DRS-213`).
+//! Rich CLI `rsvu recall` query engine (`DRS-213` / `DRS-289`).
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{ByteOffset, RepoId, RsvuError, SessionId, TopicKey, WorktreeId, resolve_scope};
 use rsvu_ingest::tokenize_code_zh;
@@ -14,12 +13,15 @@ use rsvu_sqlite_ffi::Fts5TokenizeMode;
 use crate::model::{
     CandidatePolarity, ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision,
 };
-use crate::rank_format::{extract_dir_scaffolding, score_decision};
+use crate::promote_store::is_user_confirmed_decision;
+use crate::rank_format::{extract_dir_scaffolding, score_decision_with_migration};
+use crate::rank_rename::detect_path_rename_migration_cached;
 use crate::rank_subject::has_conflicting_entity_modifier;
 use crate::recall_candidates::append_message_candidates;
 use crate::recall_format::normalize_harness_alias;
 use crate::recall_sql::{
     load_bounded_cross_project_decisions, load_forgotten_session_set, load_scoped_recall_decisions,
+    query_repo_max_created_at,
 };
 use crate::search::SearchHitKind;
 use crate::search_fts::{MsgDedupKey, is_search_stop_term};
@@ -27,17 +29,18 @@ use crate::search_rank::{CandidateSignalMeta, recency_decay_bonus, role_weight, 
 use crate::search_summary::{
     MAX_SEARCH_SUMMARY_BYTES, bound_search_summary, exact_literal_bonus, extract_exact_literals,
 };
+use crate::stance_modality::has_expired_temporal_bound;
 
 /// Explicit request parameters for `rsvu recall`.
 #[derive(Debug, Clone)]
 pub struct RecallQueryRequest {
-    /// Explicit caller working directory (`AGENTS.md` §1.2: never infer in daemon).
+    /// Explicit caller working directory (`AGENTS.md` §1.2).
     pub cwd: PathBuf,
-    /// Calling client/host identifier (`"cli"`, `"codex"`, ...).
+    /// Calling client/host identifier.
     pub host: String,
     /// Calling session identifier.
     pub session_id: SessionId,
-    /// Query text (empty returns recent/confirmed project highlights).
+    /// Query text.
     pub query: String,
     /// Maximum hits returned per page (`>= 1`).
     pub limit: usize,
@@ -45,9 +48,9 @@ pub struct RecallQueryRequest {
     pub offset: usize,
     /// Include `scope_kind = 'global'` confirmed rules.
     pub include_global_rules: bool,
-    /// Explicit opt-in for cross-project recall (`false` by default).
+    /// Explicit opt-in for cross-project recall.
     pub allow_cross_project: bool,
-    /// Optional harness/host filter (`"codex"`, `"cursor"`, `"claude-code"`, `"opencode"`, ...).
+    /// Optional harness/host filter.
     pub harness_filter: Option<String>,
     /// Optional inclusive lower-bound Unix timestamp (seconds).
     pub since_unix: Option<i64>,
@@ -58,20 +61,20 @@ pub struct RecallQueryRequest {
 pub struct RecallHit {
     /// Hit category (`Decision` vs `Message`).
     pub kind: SearchHitKind,
-    /// Owning repository ID if scoped/applicable.
+    /// Owning repository ID.
     pub repo_id: Option<RepoId>,
-    /// Owning worktree ID if scoped/applicable.
+    /// Owning worktree ID.
     pub worktree_id: Option<WorktreeId>,
-    /// Decision tier (`"repo"`, `"worktree"`, `"global"`) when `kind == Decision`.
+    /// Decision tier (`"repo"`, `"worktree"`, `"global"`).
     pub scope_kind: Option<String>,
     /// Optional structural anchor topic key.
     pub topic_key: Option<TopicKey>,
-    /// `"confirmed"`, `"inferred"`, or `"history"`.
+    /// `"confirmed"`, `"observed"`, `"inferred"`, or `"history"`.
     pub confirmation_state: String,
-    /// Structured decision stance (`Some(Adopt | Abandon)` for `Decision` hits, `None` for `Message`).
+    /// Structured decision stance (`Some(Adopt | Abandon)`).
     #[serde(default)]
     pub polarity: Option<CandidatePolarity>,
-    /// Host producing the primary evidence (`"codex"`, `"cursor"`, `"rsvu-note"`, ...).
+    /// Host producing the primary evidence.
     pub host: String,
     /// Session identifier of the primary evidence.
     pub session_id: SessionId,
@@ -96,7 +99,7 @@ pub struct RecallResponse {
     pub worktree_id: WorktreeId,
     /// Whether explicit cross-project recall was enabled.
     pub cross_project: bool,
-    /// Total matched hits before pagination slicing (`limit`/`offset`).
+    /// Total matched hits before pagination slicing.
     pub total_matched: usize,
     /// Applied pagination offset.
     pub offset: usize,
@@ -108,51 +111,11 @@ pub struct RecallResponse {
     pub elapsed_us: u64,
     /// Whether this response came from the warm project cache.
     pub cache_hit: bool,
-    /// Number of active decision rows scanned (`0` on warm cache hit).
+    /// Number of active decision rows scanned.
     pub experience_rows_scanned: u64,
 }
 
 /// Executes `rsvu recall` against a read-only SQLite connection (`DRS-213`).
-///
-/// Enforces `(RepoId, WorktreeId)` isolation unless `req.allow_cross_project` is explicitly true,
-/// filters out any session present in `forgotten_sessions`, and respects `harness_filter` and `since_unix`.
-///
-/// # Examples
-/// ```
-/// use rsvu_core::SessionId;
-/// use rsvu_experience::{RecallQueryRequest, recall_with_conn};
-/// use rsvu_ingest::fts5_code_zh_callback;
-/// use rsvu_storage::{CustomTokenizer, MemoryBudget, StoragePool, TokenizerKind};
-///
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let tmp = tempfile::tempdir()?;
-/// let repo = tmp.path().join("repo");
-/// std::fs::create_dir_all(&repo)?;
-/// let db_path = tmp.path().join("recall.db");
-/// let _pool = StoragePool::open_with_tokenizer(
-///     &db_path, MemoryBudget::default(), TokenizerKind::RsvuCodeZhV1,
-///     Some(CustomTokenizer { name: "rsvu_code_zh", callback: fts5_code_zh_callback }),
-/// )?;
-/// let ro = rsvu_storage::open_readonly_query_connection_with_tokenizer(
-///     &db_path, 4096, 1000,
-///     Some(CustomTokenizer { name: "rsvu_code_zh", callback: fts5_code_zh_callback }),
-/// )?;
-/// let resp = recall_with_conn(&ro, &RecallQueryRequest {
-///     cwd: repo,
-///     host: "cli".to_owned(),
-///     session_id: SessionId::parse("cli-doc")?,
-///     query: "sqlite".to_owned(),
-///     limit: 5,
-///     offset: 0,
-///     include_global_rules: true,
-///     allow_cross_project: false,
-///     harness_filter: None,
-///     since_unix: None,
-/// })?;
-/// assert!(resp.hits.is_empty());
-/// # Ok(())
-/// # }
-/// ```
 pub fn recall_with_conn(
     conn: &Connection,
     req: &RecallQueryRequest,
@@ -205,11 +168,31 @@ pub(crate) fn recall_with_conn_internal(
             continue;
         };
 
+        let mut dec_view = RecalledDecision {
+            decision_id: dec.decision_id.clone(),
+            scope: dec.scope,
+            confirmation: dec.confirmation,
+            user_confirmed: dec.user_confirmed,
+            polarity: dec.polarity,
+            topic_key: dec.topic_key.clone(),
+            summary_text: dec.summary_text.clone(),
+            relevance_score: 0,
+            evidence: filtered_ev.clone(),
+        };
+        let user_confirmed = is_user_confirmed_decision(&dec_view);
+        dec_view.user_confirmed = user_confirmed;
+
+        let migration = (!req.allow_cross_project && !query_trimmed.is_empty())
+            .then(|| detect_path_rename_migration_cached(&req.cwd, &scope, &dec_view))
+            .flatten();
+
         let mut score = if query_trimmed.is_empty() {
-            if dec.confirmation == ConfirmationState::Confirmed {
+            if user_confirmed {
                 80
+            } else if dec.confirmation == ConfirmationState::Confirmed {
+                55
             } else {
-                40
+                45
             }
         } else {
             if dec.topic_key.is_none()
@@ -217,21 +200,13 @@ pub(crate) fn recall_with_conn_internal(
             {
                 continue;
             }
-            let mut s = score_decision(
+            let mut s = score_decision_with_migration(
                 &query_lower,
                 query_trimmed,
                 &dir_scaffolding,
                 &scope,
-                &RecalledDecision {
-                    decision_id: dec.decision_id.clone(),
-                    scope: dec.scope,
-                    confirmation: dec.confirmation,
-                    polarity: dec.polarity,
-                    topic_key: dec.topic_key.clone(),
-                    summary_text: dec.summary_text.clone(),
-                    relevance_score: 0,
-                    evidence: filtered_ev.clone(),
-                },
+                &dec_view,
+                migration.as_ref(),
             );
             s = s.saturating_add(exact_literal_bonus(&dec.summary_text, &exact_lits));
             if s <= 0 {
@@ -245,9 +220,20 @@ pub(crate) fn recall_with_conn_internal(
             }
             s
         };
-        if dec.confirmation == ConfirmationState::Confirmed {
+        if user_confirmed {
             score += 25;
         }
+
+        let mut display_summary = dec.summary_text;
+        if let Some(mig) = migration
+            && !display_summary.contains("[migrated:")
+        {
+            display_summary = format!(
+                "[migrated: {} -> {}] {display_summary}",
+                mig.old_path, mig.new_path
+            );
+        }
+
         for ev in &filtered_ev {
             covered_msgs.insert((
                 ev.host.clone(),
@@ -256,9 +242,12 @@ pub(crate) fn recall_with_conn_internal(
                 ev.message_id.clone(),
             ));
         }
-        let conf_str = match dec.confirmation {
-            ConfirmationState::Confirmed => "confirmed",
-            ConfirmationState::Inferred => "inferred",
+        let conf_str = if user_confirmed {
+            "confirmed"
+        } else if dec.confirmation == ConfirmationState::Confirmed {
+            "observed"
+        } else {
+            "inferred"
         };
         let tier_str = match dec.scope {
             DecisionScope::Repo => "repo",
@@ -279,7 +268,7 @@ pub(crate) fn recall_with_conn_internal(
                 session_id: primary_ev.session_id.clone(),
                 created_at: ts,
                 evidence_offset: primary_ev.evidence_offset,
-                summary_text: dec.summary_text,
+                summary_text: display_summary,
                 relevance_score: score,
                 evidence: filtered_ev,
             },
@@ -308,7 +297,24 @@ pub(crate) fn recall_with_conn_internal(
         &mut ranked,
     )?;
 
-    let newest_ts = ranked.iter().map(|(_, m)| m.created_at).max().unwrap_or(0);
+    let repo_max_ts = query_repo_max_created_at(conn, &scope.repo_id, req.allow_cross_project)?;
+    let newest_ts = ranked
+        .iter()
+        .map(|(_, m)| m.created_at)
+        .max()
+        .unwrap_or(0)
+        .max(repo_max_ts);
+    let wall_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let reference_now = if newest_ts >= 1_000_000_000 {
+        newest_ts.max(wall_now)
+    } else {
+        newest_ts
+    };
+
     let mut hits: Vec<RecallHit> = ranked
         .into_iter()
         .map(|(mut hit, meta)| {
@@ -321,9 +327,12 @@ pub(crate) fn recall_with_conn_internal(
                 }
                 hit.relevance_score = hit.relevance_score.saturating_add(adj);
             } else {
-                hit.relevance_score = hit
-                    .relevance_score
-                    .saturating_add(recency_decay_bonus(meta.created_at, newest_ts) / 2);
+                let mut adj =
+                    role_weight(&meta.role) + recency_decay_bonus(meta.created_at, newest_ts) / 2;
+                if has_expired_temporal_bound(&hit.summary_text, meta.created_at, reference_now) {
+                    adj -= 24;
+                }
+                hit.relevance_score = hit.relevance_score.saturating_add(adj);
             }
             hit
         })
@@ -333,22 +342,19 @@ pub(crate) fn recall_with_conn_internal(
         b.relevance_score
             .cmp(&a.relevance_score)
             .then_with(|| {
-                let ka = i32::from(a.kind == SearchHitKind::Decision);
-                let kb = i32::from(b.kind == SearchHitKind::Decision);
-                kb.cmp(&ka)
+                i32::from(b.kind == SearchHitKind::Decision)
+                    .cmp(&i32::from(a.kind == SearchHitKind::Decision))
             })
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
 
     let mut seen_session_bodies: HashSet<(String, String)> = HashSet::new();
     hits.retain(|h| {
-        if h.kind != SearchHitKind::Message {
-            return true;
-        }
-        seen_session_bodies.insert((
-            h.session_id.as_str().to_owned(),
-            h.summary_text.trim().to_owned(),
-        ))
+        h.kind != SearchHitKind::Message
+            || seen_session_bodies.insert((
+                h.session_id.as_str().to_owned(),
+                h.summary_text.trim().to_owned(),
+            ))
     });
     let total_matched = hits.len();
     let limit = req.limit.max(1);
@@ -367,19 +373,21 @@ pub(crate) fn recall_with_conn_internal(
         })
         .collect();
 
-    let resp = RecallResponse {
-        repo_id: scope.repo_id,
-        worktree_id: scope.worktree_id,
-        cross_project: req.allow_cross_project,
-        total_matched,
-        offset: req.offset,
-        limit,
-        hits: page,
-        elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        cache_hit: false,
-        experience_rows_scanned: rows_scanned,
-    };
-    Ok((resp, rows_scanned))
+    Ok((
+        RecallResponse {
+            repo_id: scope.repo_id,
+            worktree_id: scope.worktree_id,
+            cross_project: req.allow_cross_project,
+            total_matched,
+            offset: req.offset,
+            limit,
+            hits: page,
+            elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            cache_hit: false,
+            experience_rows_scanned: rows_scanned,
+        },
+        rows_scanned,
+    ))
 }
 
 pub(crate) fn extract_recall_tokens(raw: &str) -> HashSet<String> {

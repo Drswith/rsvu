@@ -1,13 +1,14 @@
-//! Manual-note durability helpers and same-file (`path:`) orthogonal rule coexistence checks.
+//! Same-file (`path:`) orthogonal rule coexistence checks and subtopic overlap evaluators (`DRS-289`).
 
-use rusqlite::{Connection, params};
 use std::collections::HashSet;
 
-use rsvu_core::{RepoId, RsvuError, WorktreeId};
-
+use crate::query_cache::decode_stored_summary_polarity;
 use crate::rank_format::extract_specific_terms;
-use crate::topic_merge::map_tx_err;
-use crate::topic_store::{StoredCandidateRow, supersede_decision_row};
+pub(crate) use crate::topic_orthogonality_notes::{
+    PRESERVE_MANUAL_NOTES_SQL, reset_and_load_active_notes_for_topic,
+    should_newer_note_supersede_older_note,
+};
+use crate::topic_store::StoredCandidateRow;
 
 /// Maximum coexisting active confirmed rules retained on a single `path:` file anchor.
 pub(crate) const MAX_COEXISTING_PATH_RULES: usize = 8;
@@ -24,22 +25,15 @@ const WHOLESALE_REVERSAL_MARKERS: &[&str] = &[
 ];
 
 const EXPLICIT_OVERRIDE_MARKERS: &[&str] = &[
-    "正式推翻",
-    "正式取代",
     "取代",
     "推翻",
     "改为",
     "改用",
-    "改按",
-    "换成",
     "换用",
-    "替换为",
-    "替换成",
-    "切换为",
-    "切换到",
-    "切换至",
-    "迁移到",
-    "迁移至",
+    "替换",
+    "切换",
+    "切到",
+    "迁移",
     "恢复使用",
     "正式恢复",
     "明确恢复",
@@ -62,129 +56,29 @@ const EXPLICIT_OVERRIDE_MARKERS: &[&str] = &[
     "override",
 ];
 
-/// SQL predicate preserving human `rsvu note` and imported legacy notes during auto candidate reconciliation.
-pub(crate) const PRESERVE_MANUAL_NOTES_SQL: &str = "NOT EXISTS (
-    SELECT 1 FROM decision_evidence ne
-    WHERE ne.decision_id = decisions.decision_id
-      AND ne.host IN ('rsvu-note', 'legacy-note', 'legacy-repo-memory')
-)";
-
-/// Resets surviving manual/imported notes for `(repo_id, local_wt, topic_str)` to their baseline
-/// chronological chain (restoring notes whose automatic superseder was purged/forgotten) and returns
-/// `(decision_id, valid_from, summary_text)` of the newest manual note.
-pub(crate) fn reset_and_load_latest_note_for_topic(
-    tx: &Connection,
-    repo_id: &RepoId,
-    local_wt: Option<&WorktreeId>,
-    topic_str: &str,
-) -> Result<Option<(String, i64, String)>, RsvuError> {
-    let notes: Vec<(String, i64, String)> = match local_wt {
-        None => {
-            let mut st = tx
-                .prepare_cached(
-                    "SELECT d.decision_id, d.valid_from, d.summary_text
-                     FROM decisions d
-                     WHERE d.repo_id = ?1 AND d.scope_kind = 'repo' AND d.topic_key = ?2
-                       AND EXISTS (
-                           SELECT 1 FROM decision_evidence ne
-                           WHERE ne.decision_id = d.decision_id
-                             AND ne.host IN ('rsvu-note', 'legacy-note', 'legacy-repo-memory')
-                       )
-                     ORDER BY d.valid_from ASC,
-                              COALESCE((
-                                  SELECT MAX(m.id)
-                                  FROM decision_evidence ne
-                                  JOIN messages m
-                                    ON m.host = ne.host
-                                   AND m.source_id = ne.source_id
-                                   AND m.session_id = ne.session_id
-                                   AND m.message_id = ne.message_id
-                                  WHERE ne.decision_id = d.decision_id
-                              ), d.rowid) ASC,
-                              d.rowid ASC",
-                )
-                .map_err(map_tx_err)?;
-            let rows = st
-                .query_map(params![repo_id.as_str(), topic_str], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .map_err(map_tx_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
-        }
-        Some(wt) => {
-            let mut st = tx
-                .prepare_cached(
-                    "SELECT d.decision_id, d.valid_from, d.summary_text
-                     FROM decisions d
-                     WHERE d.repo_id = ?1 AND d.scope_kind = 'worktree' AND d.worktree_id = ?2
-                       AND d.topic_key = ?3
-                       AND EXISTS (
-                           SELECT 1 FROM decision_evidence ne
-                           WHERE ne.decision_id = d.decision_id
-                             AND ne.host IN ('rsvu-note', 'legacy-note', 'legacy-repo-memory')
-                       )
-                     ORDER BY d.valid_from ASC,
-                              COALESCE((
-                                  SELECT MAX(m.id)
-                                  FROM decision_evidence ne
-                                  JOIN messages m
-                                    ON m.host = ne.host
-                                   AND m.source_id = ne.source_id
-                                   AND m.session_id = ne.session_id
-                                   AND m.message_id = ne.message_id
-                                  WHERE ne.decision_id = d.decision_id
-                              ), d.rowid) ASC,
-                              d.rowid ASC",
-                )
-                .map_err(map_tx_err)?;
-            let rows = st
-                .query_map(params![repo_id.as_str(), wt.as_str(), topic_str], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .map_err(map_tx_err)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(map_tx_err)?
-        }
-    };
-
-    if notes.is_empty() {
-        return Ok(None);
-    }
-
-    for pair in notes.windows(2) {
-        supersede_decision_row(tx, &pair[0].0, &pair[1].0, pair[1].1)?;
-    }
-    let Some(newest) = notes.last() else {
-        return Ok(None);
-    };
-    tx.execute(
-        "UPDATE decisions
-         SET status = 'active', superseded_by = NULL, valid_until = NULL
-         WHERE decision_id = ?1",
-        params![&newest.0],
-    )
-    .map_err(map_tx_err)?;
-    Ok(Some(newest.clone()))
-}
-
 /// Returns true when a manual note on `topic_str` should supersede an older auto-extracted
-/// confirmed rule on the same topic, allowing orthogonal file-level constraints to coexist.
+/// rule on the same topic, allowing orthogonal file-level constraints to coexist while replacing
+/// blanket file-wide claims that carry no subtopic terms.
 #[must_use]
 pub(crate) fn should_note_supersede_auto_rule(
     topic_str: &str,
     note_summary: &str,
     auto_claim: &str,
 ) -> bool {
+    let (_, clean_note) = decode_stored_summary_polarity(note_summary.to_owned());
     let Some(rel_path) = topic_str.strip_prefix("path:") else {
         return true;
     };
-    if is_wholesale_reversal_claim(note_summary) {
+    if is_wholesale_reversal_claim(&clean_note)
+        || !has_specific_non_path_terms(rel_path, auto_claim)
+    {
         return true;
     }
-    if is_explicit_override_claim(note_summary) {
-        return !has_specific_non_path_terms(rel_path, note_summary)
-            || shares_any_non_path_subtopic(rel_path, auto_claim, note_summary);
+    if is_explicit_override_claim(&clean_note) {
+        return !has_specific_non_path_terms(rel_path, &clean_note)
+            || shares_any_non_path_subtopic(rel_path, auto_claim, &clean_note);
     }
-    shares_strong_non_path_subtopic(rel_path, auto_claim, note_summary)
+    shares_strong_non_path_subtopic(rel_path, auto_claim, &clean_note)
 }
 
 /// Returns true when `cand` explicitly supersedes a manual note on `topic_str`.
@@ -193,6 +87,7 @@ pub(crate) fn should_supersede_note_on_topic(
     note_summary: &str,
     cand: &StoredCandidateRow,
 ) -> bool {
+    let (_, clean_note) = decode_stored_summary_polarity(note_summary.to_owned());
     let Some(rel_path) = topic_str.strip_prefix("path:") else {
         return true;
     };
@@ -201,7 +96,7 @@ pub(crate) fn should_supersede_note_on_topic(
     }
     is_explicit_override_claim(&cand.claim_text)
         && (!has_specific_non_path_terms(rel_path, &cand.claim_text)
-            || shares_any_non_path_subtopic(rel_path, note_summary, &cand.claim_text))
+            || shares_any_non_path_subtopic(rel_path, &clean_note, &cand.claim_text))
 }
 
 /// Selects indices in `existing_heads` that `cand` supersedes on `topic_str`, preserving orthogonal
@@ -271,119 +166,23 @@ pub(crate) fn is_explicit_override_claim(claim: &str) -> bool {
     EXPLICIT_OVERRIDE_MARKERS.iter().any(|m| low.contains(m))
 }
 
-fn is_wholesale_reversal_claim(claim: &str) -> bool {
+pub(crate) fn is_wholesale_reversal_claim(claim: &str) -> bool {
     let low = claim.to_lowercase();
     WHOLESALE_REVERSAL_MARKERS.iter().any(|m| low.contains(m))
 }
 
+#[rustfmt::skip]
 const SUBTOPIC_DIRECTIVE_NOISE: &[&str] = &[
-    "所有",
-    "一律",
-    "允许",
-    "跳过",
-    "直接",
-    "返回",
-    "开启",
-    "挂载",
-    "请求",
-    "响应",
-    "确认",
-    "必须",
-    "严禁",
-    "禁止",
-    "不允许",
-    "不得",
-    "统一",
-    "采用",
-    "使用",
-    "改为",
-    "改用",
-    "保留",
-    "执行",
-    "调用",
-    "always",
-    "never",
-    "must",
-    "should",
-    "shall",
-    "use",
-    "using",
-    "used",
-    "for",
-    "with",
-    "from",
-    "into",
-    "onto",
-    "upon",
-    "within",
-    "inside",
-    "across",
-    "under",
-    "over",
-    "before",
-    "after",
-    "when",
-    "while",
-    "where",
-    "this",
-    "that",
-    "these",
-    "those",
-    "all",
-    "any",
-    "every",
-    "each",
-    "only",
-    "not",
-    "dont",
-    "do",
-    "does",
-    "is",
-    "are",
-    "was",
-    "were",
-    "be",
-    "been",
-    "have",
-    "has",
-    "make",
-    "keep",
-    "retain",
-    "ensure",
-    "enforce",
-    "avoid",
-    "forbid",
-    "ban",
-    "disallow",
-    "allow",
-    "prefer",
-    "adopt",
-    "settled",
-    "revert",
-    "switch",
-    "back",
-    "replace",
-    "instead",
-    "rule",
-    "rules",
-    "confirm",
-    "confirmed",
-    "note",
-    "path",
-    "module",
-    "function",
-    "method",
-    "production",
-    "in",
-    "on",
-    "at",
-    "to",
-    "of",
-    "by",
-    "as",
-    "or",
-    "and",
-    "the",
+    "所有", "一律", "允许", "跳过", "直接", "返回", "开启", "挂载", "请求", "响应",
+    "严禁", "不允许", "不得", "改用", "保留", "执行", "调用", "放弃",
+    "always", "never", "must", "should", "shall", "use", "using", "used", "for", "with", "from",
+    "into", "onto", "upon", "within", "inside", "across", "under", "over", "before", "after",
+    "when", "while", "where", "this", "that", "these", "those", "all", "any", "every", "each",
+    "only", "not", "dont", "do", "does", "is", "are", "was", "were", "be", "been", "have", "has",
+    "make", "keep", "retain", "ensure", "enforce", "avoid", "forbid", "ban", "disallow", "allow",
+    "prefer", "adopt", "settled", "revert", "switch", "back", "replace", "instead", "rule",
+    "rules", "confirm", "confirmed", "note", "path", "module", "function", "method", "production",
+    "in", "on", "at", "to", "of", "by", "as", "or", "and", "the",
 ];
 
 fn non_path_terms(rel_path: &str, claim: &str) -> HashSet<String> {
@@ -405,7 +204,7 @@ fn non_path_terms(rel_path: &str, claim: &str) -> HashSet<String> {
         .collect()
 }
 
-fn has_specific_non_path_terms(rel_path: &str, claim: &str) -> bool {
+pub(crate) fn has_specific_non_path_terms(rel_path: &str, claim: &str) -> bool {
     !non_path_terms(rel_path, claim).is_empty()
 }
 

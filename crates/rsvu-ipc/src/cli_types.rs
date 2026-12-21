@@ -1,4 +1,4 @@
-//! Typed IPC request payloads for human & Agent Skill CLI commands (`recall`, `show`, `stats`, `note`, `DRS-213`).
+//! Typed IPC request payloads for human & Agent Skill CLI commands (`recall`, `show`, `stats`, `note`, `promote`, `DRS-213` / `DRS-289`).
 
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +55,7 @@ pub struct ShowSessionIpcRequest {
     pub allow_cross_project: bool,
 }
 
-/// IPC payload for writing a confirmed note (`rsvu note`).
+/// IPC payload for writing a confirmed note (`rsvu note`) or promoting/rejecting an observation (`rsvu promote`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteWriteIpcRequest {
     /// Explicit caller context.
@@ -65,11 +65,21 @@ pub struct NoteWriteIpcRequest {
     /// Optional short title prefix.
     #[serde(default)]
     pub title: Option<String>,
-    /// Note content to redact and persist.
+    /// Note content to redact and persist (empty when `promote_target` is set).
+    #[serde(default)]
     pub text: String,
     /// Optional topic anchor string.
     #[serde(default)]
     pub topic_key: Option<String>,
+    /// Optional explicit polarity (`"adopt"` or `"abandon"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity: Option<String>,
+    /// Optional promotion/rejection disposition (`"confirmed"` or `"rejected"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Optional existing `decision_id` or `topic_key` to promote or revoke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promote_target: Option<String>,
     /// Optional explicit Unix timestamp override for deterministic replay testing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,

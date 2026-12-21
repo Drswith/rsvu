@@ -399,7 +399,7 @@ fn ingest_codex_query_project_and_hook_prompt_end_to_end_without_creating_missin
         .output()?;
     assert!(hook_ok.status.success());
     let hook_stdout = String::from_utf8(hook_ok.stdout)?;
-    assert!(hook_stdout.contains("CONFIRMED RULE"));
+    assert!(hook_stdout.contains("[OBSERVED ") && !hook_stdout.contains("CONFIRMED RULE"));
     assert!(hook_stdout.contains("后端返回为准"));
     let audit_raw = fs::read_to_string(&audit_ok)?;
     assert!(!audit_raw.contains("后端返回为准"));

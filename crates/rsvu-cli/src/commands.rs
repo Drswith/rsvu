@@ -218,6 +218,9 @@ pub(crate) fn run_admin_command(subcmd: &str, flags: &[OsString]) -> Result<(), 
     if subcmd == "note" {
         return crate::stats_note_cmd::run_note(flags);
     }
+    if subcmd == "promote" {
+        return crate::promote_cmd::run_promote(flags);
+    }
     let has_ipc_flag = parse_path_flag(flags, "--socket").is_some()
         || parse_path_flag(flags, "--runtime-dir").is_some();
     let maybe_db = parse_path_flag(flags, "--db");

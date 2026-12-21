@@ -30,10 +30,6 @@ const INQUIRY_OR_NEGATION_GUARDS: &[&str] = &[
     "对比",
     "比较",
     "如果",
-    "法务",
-    "点头才算",
-    "待审批",
-    "先做个",
 ];
 
 const SHORT_DEFAULT_CONFIRMATIONS: &[&str] = &[
@@ -48,19 +44,6 @@ const SHORT_DEFAULT_CONFIRMATIONS: &[&str] = &[
     "that one",
     "go with that",
     "make that default",
-];
-
-const ENDURING_ARTIFACT_ADOPTIONS: &[&str] = &[
-    "往后给各家的都照这份",
-    "往后都照这份",
-    "以后都照这份",
-    "往后都按这版",
-    "以后都按这版",
-    "统一照这份",
-    "统一按这版",
-    "照这份出",
-    "use this version going forward",
-    "standardize on this output",
 ];
 
 const PROPOSAL_DEFAULT_CUES: &[&str] = &[
@@ -98,14 +81,27 @@ const REVISION_FINALIZE_CUES: &[&str] = &[
     "定了",
     "敲定了",
     "定下来了",
-    "还是中间那个",
     "还是选",
     "还是按",
+    "还是用",
     "settled on",
 ];
 
+fn has_enduring_artifact_adoption_cue(lower: &str) -> bool {
+    let has_future_quantifier =
+        lower.contains("往后") || lower.contains("以后") || lower.contains("统一");
+    let has_deictic_ref = lower.contains("照这份")
+        || lower.contains("照这版")
+        || lower.contains("按这份")
+        || lower.contains("按这版");
+    (has_future_quantifier && has_deictic_ref)
+        || lower.contains("照这份出")
+        || lower.contains("use this version going forward")
+        || lower.contains("standardize on this")
+}
+
 /// Resolves unnumbered colloquial proposal confirmations, binary `"或者"` alternatives,
-/// enduring artifact adoptions (`"往后...都照这份出"`), and same-window schedule/choice settlements.
+/// enduring artifact adoptions, and same-window schedule/choice settlements.
 pub(crate) fn resolve_colloquial_unnumbered_choice(
     turns: &[TurnInput],
     idx: usize,
@@ -142,10 +138,7 @@ fn resolve_enduring_artifact_adoption(
     lower: &str,
     max_span: u32,
 ) -> Option<(Option<TopicKey>, String)> {
-    if !ENDURING_ARTIFACT_ADOPTIONS
-        .iter()
-        .any(|m| lower.contains(m))
-    {
+    if !has_enduring_artifact_adoption_cue(lower) {
         return None;
     }
     let cur_seq = turns[idx].turn_seq.as_u32();
@@ -309,15 +302,13 @@ fn find_recent_topic_subject(turns: &[TurnInput], idx: usize, max_span: u32) -> 
     const PIVOTS: &[&str] = &[
         "现在是",
         "目前是",
-        "默认放",
-        "默认走",
-        "默认在",
-        "默认用",
-        "统一走",
-        "统一用",
-        "挪周",
+        "默认",
+        "统一",
         "挪到",
+        "挪",
         "改到",
+        "改成",
+        "定在",
     ];
     for prev in turns[..idx].iter().rev() {
         if cur_seq.saturating_sub(prev.turn_seq.as_u32()) > max_span {

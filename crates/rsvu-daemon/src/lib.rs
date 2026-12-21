@@ -11,13 +11,16 @@ pub(crate) mod handler_cli;
 pub(crate) mod handler_evidence;
 pub(crate) mod handler_helpers;
 pub mod inflight;
+pub(crate) mod mcp_args;
 pub(crate) mod mcp_conn;
 pub(crate) mod mcp_handler;
+pub(crate) mod mcp_response;
 pub(crate) mod mcp_schemas;
 pub mod server;
 pub mod watcher;
 pub(crate) mod watcher_dispatch;
 pub(crate) mod worker_pool;
+pub(crate) mod writer_actions;
 pub(crate) mod writer_ingest;
 pub mod writer_queue;
 

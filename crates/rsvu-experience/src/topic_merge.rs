@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use rsvu_core::{RepoId, RsvuError, WorktreeId};
 
 use crate::model::DecisionScope;
+use crate::stance_modality::is_scoped_exception_claim;
 use crate::topic_orthogonality::{
     MAX_COEXISTING_PATH_RULES, PRESERVE_MANUAL_NOTES_SQL, matches_reaffirm_slot,
-    reset_and_load_latest_note_for_topic, select_superseded_slot_indices,
+    reset_and_load_active_notes_for_topic, select_superseded_slot_indices,
     should_note_supersede_auto_rule, should_supersede_note_on_topic,
 };
 use crate::topic_relocation::{
@@ -38,8 +39,6 @@ pub(crate) fn map_tx_err(err: rusqlite::Error) -> RsvuError {
 }
 
 /// Reconciles active and superseded `decisions` across all surviving candidates for `affected_topics`.
-///
-/// Returns `(shared_changed, mutated_worktrees, anchored_topic_count)`.
 pub(crate) fn reconcile_affected_topics_in_tx(
     tx: &Connection,
     repo_id: &RepoId,
@@ -114,7 +113,7 @@ fn reconcile_confirmed_repo_tier(
     tx.execute(&del_sql, params![repo_id.as_str(), topic_str])
         .map_err(map_tx_err)?;
 
-    let mut active_note = reset_and_load_latest_note_for_topic(tx, repo_id, None, topic_str)?;
+    let mut active_notes = reset_and_load_active_notes_for_topic(tx, repo_id, None, topic_str)?;
 
     struct PendingConfirmed {
         decision_id: String,
@@ -124,9 +123,14 @@ fn reconcile_confirmed_repo_tier(
 
     let mut active_slots: Vec<PendingConfirmed> = Vec::new();
     for_each_topic_candidate(tx, repo_id, None, Some(topic_str), |cand| {
-        if let Some((ref note_did, note_ts, ref note_summary)) = active_note
-            && cand.created_at <= note_ts
-            && should_note_supersede_auto_rule(topic_str, note_summary, &cand.claim_text)
+        if let Some((note_did, note_ts, _)) = active_notes
+            .iter()
+            .rev()
+            .find(|(_, n_ts, n_sum)| {
+                cand.created_at <= *n_ts
+                    && should_note_supersede_auto_rule(topic_str, n_sum, &cand.claim_text)
+            })
+            .cloned()
         {
             let old_did = deterministic_decision_id(DecisionScope::Repo, &cand);
             insert_decision_row(
@@ -171,13 +175,17 @@ fn reconcile_confirmed_repo_tier(
         }
 
         let new_did = deterministic_decision_id(DecisionScope::Repo, &cand);
-        if let Some((ref note_did, note_ts, ref note_summary)) = active_note
-            && cand.created_at > note_ts
-            && should_supersede_note_on_topic(topic_str, note_summary, &cand)
-        {
-            supersede_decision_row(tx, note_did, &new_did, cand.created_at)?;
-            active_note = None;
+        let mut kept_notes = Vec::with_capacity(active_notes.len());
+        for (note_did, note_ts, note_summary) in active_notes.drain(..) {
+            if cand.created_at > note_ts
+                && should_supersede_note_on_topic(topic_str, &note_summary, &cand)
+            {
+                supersede_decision_row(tx, &note_did, &new_did, cand.created_at)?;
+            } else {
+                kept_notes.push((note_did, note_ts, note_summary));
+            }
         }
+        active_notes = kept_notes;
 
         let head_refs: Vec<&StoredCandidateRow> = active_slots.iter().map(|s| &s.head).collect();
         let to_supersede = select_superseded_slot_indices(topic_str, &head_refs, &cand);
@@ -238,7 +246,8 @@ fn reconcile_inferred_worktree_tier(
     )
     .map_err(map_tx_err)?;
 
-    let active_wt_note = reset_and_load_latest_note_for_topic(tx, repo_id, Some(wt_id), topic_str)?;
+    let active_wt_notes =
+        reset_and_load_active_notes_for_topic(tx, repo_id, Some(wt_id), topic_str)?;
 
     struct PendingInferred {
         decision_id: String,
@@ -247,14 +256,15 @@ fn reconcile_inferred_worktree_tier(
         last_ev_key: ChronologicalKey,
     }
 
-    let mut pending: Option<PendingInferred> = None;
+    let mut active_slots: Vec<PendingInferred> = Vec::new();
     for_each_topic_candidate(tx, repo_id, Some(wt_id), Some(topic_str), |cand| {
-        if let Some((ref note_did, note_ts, _)) = active_wt_note
-            && cand.created_at <= note_ts
+        if !is_scoped_exception_claim(&cand.claim_text)
+            && let Some((note_did, note_ts, _)) = active_wt_notes
+                .iter()
+                .rev()
+                .find(|(_, n_ts, _)| cand.created_at <= *n_ts)
+                .cloned()
         {
-            if let Some(prev) = pending.take() {
-                supersede_decision_row(tx, &prev.decision_id, note_did, note_ts)?;
-            }
             let old_did = deterministic_decision_id(DecisionScope::Worktree, &cand);
             insert_decision_row(
                 tx,
@@ -272,7 +282,7 @@ fn reconcile_inferred_worktree_tier(
             return Ok(());
         }
 
-        if let Some(ref mut cur) = pending {
+        if let Some(cur) = active_slots.last_mut() {
             match classify_chain_step(&cur.head, cur.last_turn_seq, &cand) {
                 ChainStep::ExactRepeat => {
                     insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
@@ -280,7 +290,9 @@ fn reconcile_inferred_worktree_tier(
                     cur.last_ev_key = cand.chrono_key();
                     return Ok(());
                 }
-                ChainStep::SameSessionReaffirm => {
+                ChainStep::SameSessionReaffirm
+                    if matches_reaffirm_slot(topic_str, &cur.head, &cand) =>
+                {
                     insert_decision_evidence_row(tx, &cur.decision_id, &cand)?;
                     update_decision_on_reaffirm(tx, &cur.decision_id, &cand)?;
                     cur.last_turn_seq = cand.turn_seq;
@@ -288,21 +300,32 @@ fn reconcile_inferred_worktree_tier(
                     cur.head = cand;
                     return Ok(());
                 }
-                ChainStep::NewEntry => {}
+                _ => {}
             }
         }
 
         let new_did = deterministic_decision_id(DecisionScope::Worktree, &cand);
-        if let Some(prev) = pending.take() {
-            let local_next = (cand.chrono_key(), new_did.as_str(), cand.created_at);
-            let conf_next =
-                find_next_confirmed_milestone(tx, repo_id, topic_str, &prev.last_ev_key)?;
-            let chosen = match conf_next {
-                Some((ck, cdid, cts)) if ck < local_next.0 => (cdid, cts),
-                _ => (local_next.1.to_owned(), local_next.2),
-            };
-            supersede_decision_row(tx, &prev.decision_id, &chosen.0, chosen.1)?;
+        let cand_is_exc = is_scoped_exception_claim(&cand.claim_text);
+        let mut retained = Vec::with_capacity(active_slots.len() + 1);
+        for prev in active_slots.drain(..) {
+            if cand_is_exc || is_scoped_exception_claim(&prev.head.claim_text) {
+                retained.push(prev);
+            } else {
+                let local_next = (cand.chrono_key(), new_did.as_str(), cand.created_at);
+                let conf_next =
+                    find_next_confirmed_milestone(tx, repo_id, topic_str, &prev.last_ev_key)?;
+                let chosen = match conf_next {
+                    Some((ck, cdid, cts)) if ck < local_next.0 => (cdid, cts),
+                    _ => (local_next.1.to_owned(), local_next.2),
+                };
+                supersede_decision_row(tx, &prev.decision_id, &chosen.0, chosen.1)?;
+            }
         }
+        if retained.len() >= 4 {
+            let oldest = retained.remove(0);
+            supersede_decision_row(tx, &oldest.decision_id, &new_did, cand.created_at)?;
+        }
+
         insert_decision_row(
             tx,
             repo_id,
@@ -318,22 +341,27 @@ fn reconcile_inferred_worktree_tier(
         insert_decision_evidence_row(tx, &new_did, &cand)?;
         let seq = cand.turn_seq;
         let ev_key = cand.chrono_key();
-        pending = Some(PendingInferred {
+        retained.push(PendingInferred {
             decision_id: new_did,
             head: cand,
             last_turn_seq: seq,
             last_ev_key: ev_key,
         });
+        active_slots = retained;
         Ok(())
     })?;
 
-    if let Some(last) = pending {
-        if let Some((ref note_did, note_ts, _)) = active_wt_note
-            && last.last_ev_key.created_at <= note_ts
+    for last in active_slots {
+        if !is_scoped_exception_claim(&last.head.claim_text)
+            && let Some((note_did, note_ts, _)) = active_wt_notes
+                .iter()
+                .rev()
+                .find(|(_, n_ts, _)| last.last_ev_key.created_at <= *n_ts)
         {
-            supersede_decision_row(tx, &last.decision_id, note_did, note_ts)?;
-        } else if let Some((_, cdid, cts)) =
-            find_next_confirmed_milestone(tx, repo_id, topic_str, &last.last_ev_key)?
+            supersede_decision_row(tx, &last.decision_id, note_did, *note_ts)?;
+        } else if !is_scoped_exception_claim(&last.head.claim_text)
+            && let Some((_, cdid, cts)) =
+                find_next_confirmed_milestone(tx, repo_id, topic_str, &last.last_ev_key)?
         {
             supersede_decision_row(tx, &last.decision_id, &cdid, cts)?;
         }

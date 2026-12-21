@@ -1,6 +1,6 @@
-//! Single-writer serial queue executing deduplicated incremental ingest and forget jobs.
+//! Single-writer serial queue executing deduplicated incremental ingest, forget, note, and promote jobs.
 
-use rusqlite::params;
+use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,11 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use rsvu_core::{RepoId, RsvuError, SessionId, SourceId, WorktreeId};
-use rsvu_experience::{
-    IngestExtractMode, NoteRecord, NoteWriteRequest, tighten_privacy_forget_session,
-    write_confirmed_note,
-};
+use rsvu_core::{RepoId, RsvuError, SessionId, WorktreeId};
+use rsvu_experience::IngestExtractMode;
 use rsvu_ingest::{Redactor, load_effective_exclusion_policy};
 use rsvu_storage::StoragePool;
 
@@ -21,6 +18,8 @@ use crate::config::{DaemonMetrics, SanitizedLogRecord, SanitizedLogSink};
 use crate::external_poll::{
     CompletedDbStamps, CompletedJsonlStamps, JsonlFileStamp, SqliteFileStamp,
 };
+use crate::writer_actions::{ForgetJob, NoteWriteJob, execute_forget_job, execute_note_action};
+pub(crate) use crate::writer_actions::{ForgetOutcome, NoteWriteAction};
 use crate::writer_ingest::execute_ingest_job;
 
 #[derive(Debug)]
@@ -58,30 +57,6 @@ impl IngestJob {
             reply: None,
         }
     }
-}
-
-#[derive(Debug)]
-pub(crate) enum ForgetOutcome {
-    Purged(usize),
-    UnauthorizedCrossProject,
-}
-
-#[derive(Debug)]
-pub(crate) struct ForgetJob {
-    pub host: String,
-    pub source_id: String,
-    pub session_id: SessionId,
-    pub repo_id: RepoId,
-    pub worktree_id: WorktreeId,
-    pub reply: SyncSender<Result<ForgetOutcome, RsvuError>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct NoteWriteJob {
-    pub req: NoteWriteRequest,
-    pub now_unix: i64,
-    pub cancel: Option<Arc<AtomicBool>>,
-    pub reply: SyncSender<Result<NoteRecord, RsvuError>>,
 }
 
 enum QueueItem {
@@ -242,13 +217,13 @@ impl WriterQueueHandle {
         rx.recv().map_err(|_| RsvuError::Cancelled)?
     }
 
-    /// Enqueues a confirmed note write on the serial writer thread (`DRS-213`), honoring optional cancellation.
-    pub fn enqueue_note_write_cancellable(
+    /// Enqueues a confirmed note write or decision promotion/rejection on the serial writer thread.
+    pub fn enqueue_note_action_cancellable(
         &self,
-        req: NoteWriteRequest,
+        action: NoteWriteAction,
         now_unix: i64,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<NoteRecord, RsvuError> {
+    ) -> Result<Value, RsvuError> {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(RsvuError::Cancelled);
         }
@@ -263,7 +238,7 @@ impl WriterQueueHandle {
                 return Err(RsvuError::SqliteBusy);
             }
             guard.items.push_back(QueueItem::NoteWrite(NoteWriteJob {
-                req,
+                action,
                 now_unix,
                 cancel,
                 reply: tx,
@@ -376,7 +351,7 @@ fn run_writer_loop(
                 }
                 let res = match load_effective_exclusion_policy(pool, require_migrated_policy) {
                     Ok(exclusion) => {
-                        write_confirmed_note(pool, &exclusion, redactor, &job.req, job.now_unix)
+                        execute_note_action(pool, &exclusion, redactor, &job.action, job.now_unix)
                     }
                     Err(err) => Err(err),
                 };
@@ -392,38 +367,4 @@ fn run_writer_loop(
             }
         }
     }
-}
-
-fn execute_forget_job(pool: &StoragePool, job: &ForgetJob) -> Result<ForgetOutcome, RsvuError> {
-    let sid = SourceId::parse(&job.source_id)?;
-    let cross_owned: bool = pool.with_writer(|conn| {
-        conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM sessions
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-                   AND (repo_id != ?4 OR worktree_id != ?5)
-             ) OR EXISTS(
-                 SELECT 1 FROM messages
-                 WHERE host = ?1 AND source_id = ?2 AND session_id = ?3
-                   AND (repo_id != ?4 OR worktree_id != ?5)
-             )",
-            params![
-                &job.host,
-                sid.as_str(),
-                job.session_id.as_str(),
-                job.repo_id.as_str(),
-                job.worktree_id.as_str()
-            ],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(|e| RsvuError::Storage {
-            category: "forget_scope_check",
-            detail: e.to_string(),
-        })
-    })?;
-    if cross_owned {
-        return Ok(ForgetOutcome::UnauthorizedCrossProject);
-    }
-    let purged = tighten_privacy_forget_session(pool, &job.host, &sid, &job.session_id)?;
-    Ok(ForgetOutcome::Purged(purged))
 }

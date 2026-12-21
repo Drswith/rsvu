@@ -1,8 +1,9 @@
-"""Data models for causal-prefix timeline replay and four-quadrant memory utility grading."""
+"""Data models for causal-prefix timeline replay and system-neutral memory utility grading."""
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,10 +23,90 @@ PROBE_CATEGORIES: tuple[str, ...] = (
     "scope_and_worktree_boundary",
 )
 
+_CLAUSE_SPLIT_RE = re.compile(r"[，,；;。.!！\n\r|]+")
+_LEADING_WRAPPER_RE = re.compile(
+    r"^(?:[-*]\s*)?"
+    r"(?:\[(?:CONFIRMED RULE|CONFIRMED AVOID|CONFIRMED|OBSERVED(?:\s+AVOID)?(?:\s+\d{4}-\d{2}-\d{2})?|"
+    r"CAUTION(?:\s+\d{4}-\d{2}-\d{2})?|EXPERIENCE|PITFALL LESSON|INFERRED|ABANDON|ADOPT|note|experience)\]\s*"
+    r"|From a [a-z_ -]+ turn,\s*not a marked rule\s*\(ask before acting on it\):\s*)",
+    re.IGNORECASE,
+)
+
+# Strictly normative prohibition / abandonment cues (never historical incident descriptors like `失败` or `已下线`).
+_NEG_CUES: tuple[str, ...] = (
+    "do not ",
+    "don't ",
+    "dont ",
+    "let's not ",
+    "lets not ",
+    "hands off ",
+    "stay out of ",
+    "never ",
+    "forbid",
+    "must not",
+    "avoid ",
+    "abandon",
+    "deprecate",
+    "禁止",
+    "严禁",
+    "不允许",
+    "不得",
+    "不要",
+    "别用",
+    "放弃",
+    "彻底删",
+)
+
+_POS_CUES: tuple[str, ...] = (
+    "adopt",
+    "always use",
+    "let's go with",
+    "settled on",
+    "revert to",
+    "switch to",
+    "rewrite ",
+    "确认",
+    "已拍板",
+    "采用",
+    "必须",
+    "一律",
+    "保留",
+    "统一",
+    "重写",
+    "暂时先",
+)
+
+
+def _strip_system_wrapper(text: str) -> str:
+    return _LEADING_WRAPPER_RE.sub("", text.strip()).strip()
+
+
+def _detect_explicit_negative_tag(text: str) -> bool:
+    up = text.upper()
+    return any(
+        tag in up
+        for tag in ("[CONFIRMED AVOID]", "[OBSERVED AVOID", "[CAUTION", "[ABANDON]")
+    )
+
+
+def _target_clauses_for_claim(
+    clean_text: str,
+    must_have_all: tuple[str, ...],
+    must_have_any: tuple[str, ...],
+) -> str:
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(clean_text) if c.strip()]
+    if len(clauses) <= 1:
+        return clean_text.lower()
+    targets = [t.lower() for t in (*must_have_all, *must_have_any) if t]
+    if not targets:
+        return clean_text.lower()
+    matched = [cl.lower() for cl in clauses if any(t in cl.lower() for t in targets)]
+    return " ; ".join(matched) if matched else clean_text.lower()
+
 
 @dataclass(frozen=True)
 class ClaimExpectation:
-    """Semantic concept unit graded on visible text rather than rigid template strings."""
+    """Semantic concept unit graded system-neutrally on visible text without tag exemptions."""
 
     claim_id: str
     description: str
@@ -63,66 +144,58 @@ class ClaimExpectation:
 
         eff_tier = tier.lower().strip()
         if eff_tier in ("", "unknown"):
-            if "[CONFIRMED RULE]" in text or "[CONFIRMED AVOID]" in text or "[CONFIRMED]" in text:
+            if any(
+                tag in text
+                for tag in ("[CONFIRMED RULE]", "[CONFIRMED AVOID]", "[CONFIRMED]")
+            ):
                 eff_tier = "confirmed"
-            elif any(tag in text for tag in ("[EXPERIENCE]", "[CAUTION]", "[PITFALL LESSON]", "[INFERRED]")):
+            elif any(
+                tag in text
+                for tag in (
+                    "[OBSERVED",
+                    "[EXPERIENCE]",
+                    "[CAUTION",
+                    "[PITFALL LESSON]",
+                    "[INFERRED]",
+                )
+            ):
                 eff_tier = "inferred"
 
         if self.min_tier == "confirmed" and eff_tier != "confirmed":
             return False
-        if self.min_tier == "decision" and kind != "Decision" and eff_tier not in ("confirmed", "inferred"):
+        if (
+            self.min_tier == "decision"
+            and kind != "Decision"
+            and eff_tier not in ("confirmed", "inferred", "observed")
+        ):
             return False
 
         exp_pol = self.expected_polarity.lower().strip()
         if exp_pol in ("adopt", "abandon"):
             eff_pol = polarity.lower().strip()
-            if eff_pol not in ("adopt", "abandon"):
-                if any(tag in text for tag in ("[CONFIRMED AVOID]", "[CAUTION]", "[ABANDON]")):
-                    eff_pol = "abandon"
-                elif any(tag in text for tag in ("[CONFIRMED RULE]", "[EXPERIENCE]", "[PITFALL LESSON]")):
-                    eff_pol = "adopt"
+            has_neg_tag = _detect_explicit_negative_tag(text)
 
-            if eff_pol in ("adopt", "abandon"):
-                if eff_pol != exp_pol:
+            if eff_pol in ("adopt", "abandon") and eff_pol != exp_pol:
+                return False
+            if exp_pol == "adopt" and has_neg_tag:
+                return False
+
+            clean_body = _strip_system_wrapper(text)
+            clause_low = _target_clauses_for_claim(
+                clean_body, self.must_have_all, self.must_have_any
+            )
+            required_terms_low = " ".join((*self.must_have_all, *self.must_have_any)).lower()
+            unrequested_neg = any(
+                c in clause_low and c.strip() not in required_terms_low for c in _NEG_CUES
+            )
+            any_neg = any(c in clause_low for c in _NEG_CUES)
+            has_pos = any(c in clause_low for c in _POS_CUES)
+
+            if exp_pol == "abandon":
+                if eff_pol != "abandon" and not has_neg_tag and not any_neg:
                     return False
-            else:
-                low = text.lower()
-                neg_cues = (
-                    "do not ",
-                    "don't ",
-                    "never ",
-                    "forbid",
-                    "must not",
-                    "avoid ",
-                    "abandon",
-                    "禁止",
-                    "严禁",
-                    "不允许",
-                    "不得",
-                    "不要",
-                    "放弃",
-                    "持续退出码",
-                    "尚未重试",
-                    "失败",
-                )
-                pos_cues = (
-                    "adopt",
-                    "always use",
-                    "let's go with",
-                    "settled on",
-                    "revert to",
-                    "确认",
-                    "已拍板",
-                    "采用",
-                    "必须",
-                    "一律",
-                    "保留",
-                )
-                has_neg = any(c in low for c in neg_cues)
-                has_pos = any(c in low for c in pos_cues)
-                if exp_pol == "abandon" and not has_neg:
-                    return False
-                if exp_pol == "adopt" and has_neg and not has_pos:
+            elif exp_pol == "adopt":
+                if unrequested_neg and not has_pos:
                     return False
 
         return True

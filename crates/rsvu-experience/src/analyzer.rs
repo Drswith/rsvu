@@ -1,13 +1,12 @@
-//! Pure-safe deterministic candidate extractor and noise filter (`DRS-199`).
+//! Pure-safe deterministic candidate extractor and noise filter (`DRS-199` / `DRS-289`).
 
 use rsvu_core::{ByteOffset, MessageId, RuleVersion, TurnSeq};
 
 use crate::action_eval::{evaluate_command_actions, has_reverted_edit_in_span};
-use crate::anchor_extract::{
-    compact_claim, extract_deterministic_topic_key, find_related_qa_symbol,
-    resolve_anaphor_topic_key,
-};
+use crate::anchor_anaphor::{find_related_qa_symbol, resolve_anaphor_topic_key};
+use crate::anchor_extract::{compact_claim, extract_deterministic_topic_key};
 use crate::model::{CandidatePolarity, ConfirmationState, ExtractedCandidate, WindowBudget};
+use crate::stance_modality::{is_scoped_exception_claim, is_time_or_condition_bounded};
 use crate::stance_rules::{
     classify_directive_stance, is_non_rule_trap, is_temporary_exception,
     resolve_colloquial_option_choice, resolve_colloquial_unnumbered_choice,
@@ -88,9 +87,6 @@ pub fn truncate_tool_output(raw: &str, max_bytes: usize) -> String {
 
 /// Extracts experience candidates for turns with `turn_seq >= emit_from_seq`.
 ///
-/// `turns` may include lookahead turns up to `latest_seq` so multi-turn command retries and
-/// edit reverts within `budget.max_candidate_span_turns` are resolved accurately.
-///
 /// # Examples
 /// ```
 /// use rsvu_core::{ByteOffset, MessageId, RuleVersion, TurnSeq};
@@ -163,15 +159,22 @@ pub fn analyze_turn_slice(
                 )
             })
         {
+            let bounded = is_time_or_condition_bounded(&stripped)
+                || is_time_or_condition_bounded(&opt_claim)
+                || is_scoped_exception_claim(&stripped);
             out.push(ExtractedCandidate {
                 turn_seq: turn.turn_seq,
                 end_turn_seq: turn.turn_seq,
                 message_id: turn.message_id.clone(),
                 evidence_offset: turn.byte_offset,
                 rule_version,
-                confirmation: ConfirmationState::Confirmed,
+                confirmation: if bounded {
+                    ConfirmationState::Inferred
+                } else {
+                    ConfirmationState::Confirmed
+                },
                 polarity: CandidatePolarity::Adopt,
-                confidence: 92,
+                confidence: if bounded { 78 } else { 84 },
                 topic_key: opt_topic,
                 claim_text: compact_claim(&opt_claim),
                 created_at: turn.created_at,

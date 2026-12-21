@@ -1,9 +1,10 @@
-"""Anti-Goodhart blind-corpus linter preventing synthetic/frozen oracle leakage."""
+"""Anti-Goodhart blind-corpus linter and paraphrase-variance robustness helpers (`DRS-289`)."""
 
 from __future__ import annotations
 
+import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .schema import ScenarioSpec
@@ -11,6 +12,8 @@ from .schema import ScenarioSpec
 EXPLICIT_TAG_RE = re.compile(r"\b(?:rule|sym|cfg|err|path|cmd):[A-Za-z0-9_./-]+")
 
 BUREAUCRATIC_MARKERS: tuple[str, ...] = (
+    "确认：",
+    "确认:",
     "确认规则",
     "确认符号规则",
     "确认配置",
@@ -42,7 +45,10 @@ class CorpusLintReport:
     causal_order_violations: list[str]
     confirm_colon_turn_count: int = 0
     confirm_colon_turn_ratio: float = 0.0
-    unanchored_silent_negative_probes: list[str] = ()
+    path_anchored_probe_count: int = 0
+    path_anchored_probe_ratio: float = 0.0
+    unanchored_silent_negative_probes: list[str] = field(default_factory=list)
+    non_neutral_min_tier_claims: list[str] = field(default_factory=list)
     passed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -63,10 +69,43 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(union) if union else 0.0
 
 
+def evaluate_paraphrase_variance(scores_by_probe: dict[str, list[float]]) -> dict[str, Any]:
+    """Computes per-probe paraphrase score variance, standard deviation, and worst-case drop."""
+    per_probe: dict[str, dict[str, float]] = {}
+    variances: list[float] = []
+    worst_scores: list[float] = []
+    for probe_id, vals in sorted(scores_by_probe.items()):
+        if not vals:
+            continue
+        mean = sum(vals) / len(vals)
+        var = sum((x - mean) ** 2 for x in vals) / len(vals)
+        std = math.sqrt(var)
+        lo = min(vals)
+        hi = max(vals)
+        variances.append(var)
+        worst_scores.append(lo)
+        per_probe[probe_id] = {
+            "variants": float(len(vals)),
+            "mean": round(mean, 4),
+            "variance": round(var, 4),
+            "std": round(std, 4),
+            "min": round(lo, 4),
+            "max": round(hi, 4),
+        }
+    return {
+        "probes_evaluated": len(per_probe),
+        "mean_variance": round(sum(variances) / max(1, len(variances)), 4),
+        "max_variance": round(max(variances, default=0.0), 4),
+        "mean_worst_case_score": round(sum(worst_scores) / max(1, len(worst_scores)), 4),
+        "per_probe": per_probe,
+    }
+
+
 def lint_scenarios(
     scenarios: list[ScenarioSpec] | tuple[ScenarioSpec, ...],
     *,
     max_bureaucratic_ratio: float = 0.15,
+    max_confirm_colon_ratio: float = 0.05,
     max_prompt_jaccard: float = 0.45,
     min_silent_probe_ratio: float = 0.15,
 ) -> CorpusLintReport:
@@ -78,8 +117,12 @@ def lint_scenarios(
     self_hit_leaks: list[str] = []
     order_violations: list[str] = []
     confirm_colon_hits = 0
+    path_anchored_probes = 0
     unanchored_neg_probes: list[str] = []
-    rel_path_re = re.compile(r"(?<![A-Za-z0-9_/])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)")
+    non_neutral_tiers: list[str] = []
+    rel_path_re = re.compile(
+        r"(?<![A-Za-z0-9_/])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)"
+    )
 
     for sc in scenarios:
         last_ts = -1
@@ -129,6 +172,17 @@ def lint_scenarios(
             elif step.kind == "probe" and step.probe is not None:
                 pr = step.probe
                 probes_total += 1
+                if rel_path_re.search(pr.prompt):
+                    path_anchored_probes += 1
+                for claim in (
+                    *pr.required_active_claims,
+                    *pr.poison_claims,
+                    *pr.historical_trace_claims,
+                ):
+                    if claim.min_tier.lower().strip() != "any":
+                        non_neutral_tiers.append(
+                            f"{sc.scenario_id}:{pr.probe_id}:{claim.claim_id}(min_tier={claim.min_tier})"
+                        )
                 if pr.should_remain_silent:
                     silent_probes += 1
                     if pr.category == "same_anchor_benign_negative":
@@ -138,7 +192,11 @@ def lint_scenarios(
                         if not (probe_paths & scenario_anchors):
                             unanchored_neg_probes.append(f"{sc.scenario_id}:{pr.probe_id}")
                 query_targets: list[tuple[str, str]] = [("prompt", pr.prompt)]
-                if pr.active_query is not None and pr.active_query.strip() and pr.active_query != pr.prompt:
+                if (
+                    pr.active_query is not None
+                    and pr.active_query.strip()
+                    and pr.active_query != pr.prompt
+                ):
                     query_targets.append(("active_query", pr.active_query))
                 for q_field, q_text in query_targets:
                     for m in EXPLICIT_TAG_RE.finditer(q_text):
@@ -164,13 +222,16 @@ def lint_scenarios(
 
     b_ratio = round(bureaucratic_hits / max(1, user_turns), 4)
     cc_ratio = round(confirm_colon_hits / max(1, user_turns), 4)
+    pa_ratio = round(path_anchored_probes / max(1, probes_total), 4)
     silent_ratio = silent_probes / max(1, probes_total)
     passed = (
         len(tag_leaks) == 0
         and len(self_hit_leaks) == 0
         and len(order_violations) == 0
         and len(unanchored_neg_probes) == 0
+        and len(non_neutral_tiers) == 0
         and b_ratio <= max_bureaucratic_ratio
+        and cc_ratio <= max_confirm_colon_ratio
         and silent_ratio >= min_silent_probe_ratio
     )
     return CorpusLintReport(
@@ -185,6 +246,9 @@ def lint_scenarios(
         causal_order_violations=order_violations,
         confirm_colon_turn_count=confirm_colon_hits,
         confirm_colon_turn_ratio=cc_ratio,
+        path_anchored_probe_count=path_anchored_probes,
+        path_anchored_probe_ratio=pa_ratio,
         unanchored_silent_negative_probes=unanchored_neg_probes,
+        non_neutral_min_tier_claims=non_neutral_tiers,
         passed=passed,
     )

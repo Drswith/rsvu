@@ -1,13 +1,13 @@
-//! CLI handlers for `rsvu stats` and `rsvu note` (`DRS-213`).
+//! CLI handler for `rsvu note` and re-export for `rsvu stats` (`DRS-213` / `DRS-289`).
 
 use std::ffi::OsString;
 use std::path::Path;
 
-use rsvu_core::{RsvuError, resolve_scope};
+use rsvu_core::RsvuError;
 use rsvu_experience::{
-    IndexStatsReport, NoteListRequest, NoteRecord, NoteScopeKind, NoteWriteRequest,
-    collect_index_stats_with_conn, format_note_list_human, format_note_write_human,
-    format_stats_human, list_confirmed_notes_with_conn, parse_note_topic_key, write_confirmed_note,
+    CandidatePolarity, NoteListRequest, NoteRecord, NoteScopeKind, NoteWriteRequest,
+    format_note_list_human, format_note_write_human, list_confirmed_notes_with_conn,
+    parse_note_topic_key, write_confirmed_note_with_polarity,
 };
 use rsvu_ingest::{Redactor, load_effective_exclusion_policy};
 use rsvu_ipc::{IpcErrorCode, IpcRequest, IpcResponse, NoteListIpcRequest, NoteWriteIpcRequest};
@@ -18,59 +18,12 @@ use crate::cli_context::{
     resolve_fallback_db_path, should_prefer_direct_db, try_connect_cli_ipc, write_text_stdout,
 };
 use crate::ipc_cmds::map_ipc_error_to_rsvu;
+use crate::promote_cmd::parse_polarity_flag;
 use crate::query_cmds::{
     has_flag, is_boolean_flag, open_pool_with_budget, parse_memory_profile_flag, parse_str_flag,
     parse_usize_flag, write_json_stdout,
 };
-
-pub(crate) fn run_stats(flags: &[OsString]) -> Result<(), RsvuError> {
-    let cwd = resolve_cli_cwd(flags)?;
-    let project_only = has_flag(flags, "--project");
-    let json_mode = has_flag(flags, "--json");
-
-    let report = if should_prefer_direct_db(flags) {
-        let db_path = resolve_fallback_db_path(flags).ok_or_else(|| RsvuError::Storage {
-            category: "db_missing",
-            detail: "missing required --db <PATH> argument".to_owned(),
-        })?;
-        stats_direct_db(&db_path, &cwd, project_only)?
-    } else {
-        let ctx = build_cli_request_context(flags, cwd.clone())?;
-        match try_connect_cli_ipc(flags)? {
-            IpcAttemptOutcome::Connected(mut client) => {
-                match client.call(IpcRequest::Stats { ctx, project_only })? {
-                    IpcResponse::Stats { data } => serde_json::from_value::<IndexStatsReport>(data)
-                        .map_err(|e| RsvuError::Storage {
-                            category: "ipc_decode_stats",
-                            detail: e.to_string(),
-                        })?,
-                    IpcResponse::Error(err) => return Err(map_ipc_error_to_rsvu(err.code)),
-                    _ => {
-                        return Err(RsvuError::Storage {
-                            category: "ipc_unexpected_response",
-                            detail: "expected Stats response".to_owned(),
-                        });
-                    }
-                }
-            }
-            IpcAttemptOutcome::TransportUnavailable(ipc_err) => {
-                if allow_db_fallback(flags)
-                    && let Some(db_path) = resolve_fallback_db_path(flags)
-                {
-                    stats_direct_db(&db_path, &cwd, project_only)?
-                } else {
-                    return Err(ipc_err);
-                }
-            }
-        }
-    };
-
-    if json_mode {
-        write_json_stdout(&report)
-    } else {
-        write_text_stdout(&format_stats_human(&report))
-    }
-}
+pub(crate) use crate::stats_cmd::run_stats;
 
 pub(crate) fn run_note(flags: &[OsString]) -> Result<(), RsvuError> {
     let normalized = normalize_note_flags(flags);
@@ -191,6 +144,7 @@ fn run_note_list(flags: &[OsString]) -> Result<(), RsvuError> {
 fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuError> {
     let cwd = resolve_cli_cwd(flags)?;
     let scope_kind = parse_note_scope_kind(flags)?;
+    let polarity = parse_polarity_flag(flags)?.unwrap_or(CandidatePolarity::Adopt);
     let title = parse_str_flag(flags, "--title")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -235,6 +189,7 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
             flags,
             cwd,
             scope_kind,
+            polarity,
             title,
             text,
             topic_raw.as_deref(),
@@ -242,6 +197,10 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
         )?
     } else {
         let ctx = build_cli_request_context(flags, cwd.clone())?;
+        let pol_str = match polarity {
+            CandidatePolarity::Adopt => Some("adopt".to_owned()),
+            CandidatePolarity::Abandon => Some("abandon".to_owned()),
+        };
         match try_connect_cli_ipc(flags)? {
             IpcAttemptOutcome::Connected(mut client) => {
                 match client.call(IpcRequest::NoteWrite(NoteWriteIpcRequest {
@@ -250,6 +209,9 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
                     title: title.clone(),
                     text: text.clone(),
                     topic_key: topic_raw.clone(),
+                    polarity: pol_str,
+                    state: None,
+                    promote_target: None,
                     created_at,
                 }))? {
                     IpcResponse::NoteWrite { data } => serde_json::from_value::<NoteRecord>(data)
@@ -283,6 +245,7 @@ fn run_note_write(flags: &[OsString], positional: &[String]) -> Result<(), RsvuE
                         flags,
                         cwd,
                         scope_kind,
+                        polarity,
                         title,
                         text,
                         topic_raw.as_deref(),
@@ -320,20 +283,6 @@ fn parse_note_scope_kind(flags: &[OsString]) -> Result<NoteScopeKind, RsvuError>
     }
 }
 
-fn stats_direct_db(
-    db_path: &Path,
-    cwd: &Path,
-    project_only: bool,
-) -> Result<IndexStatsReport, RsvuError> {
-    let conn = open_readonly_with_fts_tokenizer(db_path)?;
-    let scope = if project_only {
-        Some(resolve_scope(cwd)?)
-    } else {
-        None
-    };
-    collect_index_stats_with_conn(&conn, db_path, scope.as_ref(), current_unix_secs())
-}
-
 fn note_list_direct_db(
     db_path: &Path,
     cwd: std::path::PathBuf,
@@ -359,6 +308,7 @@ fn note_write_direct_db(
     flags: &[OsString],
     cwd: std::path::PathBuf,
     scope_kind: NoteScopeKind,
+    polarity: CandidatePolarity,
     title: Option<String>,
     text: String,
     topic_raw: Option<&str>,
@@ -370,7 +320,7 @@ fn note_write_direct_db(
     let exclusion = load_effective_exclusion_policy(&pool, require_migrated)?;
     let redactor = Redactor::new_default()?;
     let topic_key = topic_raw.map(parse_note_topic_key).transpose()?;
-    write_confirmed_note(
+    write_confirmed_note_with_polarity(
         &pool,
         &exclusion,
         &redactor,
@@ -381,6 +331,7 @@ fn note_write_direct_db(
             text,
             topic_key,
         },
+        polarity,
         created_at.unwrap_or_else(current_unix_secs),
     )
 }
@@ -400,7 +351,7 @@ mod tests {
             "/tmp/rsvu.db",
             "--title",
             "--repo",
-            "note body",
+            "body",
         ]
         .into_iter()
         .map(OsString::from)
@@ -416,7 +367,7 @@ mod tests {
         );
         assert_eq!(parse_str_flag(&norm, "--title").as_deref(), Some("--repo"));
         assert_eq!(parse_note_scope_kind(&norm)?, NoteScopeKind::Repo);
-        assert_eq!(parse_positional_args(&norm)?, vec!["note body".to_owned()]);
+        assert_eq!(parse_positional_args(&norm)?, vec!["body".to_owned()]);
         Ok(())
     }
 }

@@ -1,9 +1,10 @@
 //! Prefix-freeze sliding-window experience extraction, deterministic `TopicKey` merge,
-//! and version-audited project / `hook-prompt` recall (`DRS-199`).
+//! and version-audited project / `hook-prompt` recall (`DRS-199` / `DRS-289`).
 #![forbid(unsafe_code)]
 
 pub(crate) mod action_eval;
 pub mod analyzer;
+pub(crate) mod anchor_anaphor;
 pub(crate) mod anchor_extract;
 pub(crate) mod codex_extract;
 pub(crate) mod codex_extract_drain;
@@ -13,6 +14,7 @@ pub mod evidence;
 pub mod legacy_import;
 pub(crate) mod legacy_import_sql;
 pub mod model;
+pub(crate) mod note_list;
 pub(crate) mod note_sql;
 pub mod note_store;
 pub mod opencode_extract;
@@ -24,9 +26,15 @@ pub(crate) mod privacy_dedup;
 pub mod privacy_purge;
 pub(crate) mod privacy_purge_decisions;
 pub(crate) mod privacy_purge_scan;
+pub(crate) mod promote_query;
+pub mod promote_store;
 pub mod query_cache;
+pub(crate) mod query_cache_sql;
 pub(crate) mod rank_format;
 pub(crate) mod rank_guards;
+pub(crate) mod rank_rename;
+pub(crate) mod rank_rename_index;
+pub(crate) mod rank_render;
 pub(crate) mod rank_subject;
 pub mod recall;
 pub(crate) mod recall_cache;
@@ -42,15 +50,21 @@ pub(crate) mod search_rank;
 pub(crate) mod search_summary;
 pub mod session_show;
 pub(crate) mod session_show_format;
+pub(crate) mod stance_cjk;
 pub(crate) mod stance_colloquial;
+pub(crate) mod stance_deadline;
+pub(crate) mod stance_modality;
 pub(crate) mod stance_options;
+pub(crate) mod stance_options_letter;
 mod stance_rules;
 pub(crate) mod stats_format;
 pub mod stats_store;
 pub mod topic_merge;
 pub(crate) mod topic_orthogonality;
+pub(crate) mod topic_orthogonality_notes;
 pub(crate) mod topic_relocation;
 pub(crate) mod topic_store;
+pub(crate) mod topic_store_digest;
 pub(crate) mod window_sql;
 pub mod window_tx;
 
@@ -78,11 +92,16 @@ pub use note_sql::{format_note_list_human, format_note_write_human};
 pub use note_store::{
     NoteListRequest, NoteRecord, NoteScopeKind, NoteWriteRequest, USER_NOTE_HOST,
     list_confirmed_notes_with_conn, parse_note_topic_key, write_confirmed_note,
+    write_confirmed_note_with_polarity,
 };
 pub use opencode_extract::{OpencodeExperienceIngestReport, ingest_opencode_sqlite_and_extract};
 pub use privacy::{tighten_privacy_forget_session, tighten_privacy_purge_path_prefix};
 pub use privacy_dedup::purge_host_source_prefix_sessions;
 pub use privacy_purge::{migrate_legacy_privacy_and_purge, purge_excluded_and_forgotten_in_db};
+pub use promote_store::{
+    PromoteDecisionReport, PromoteDecisionRequest, PromoteTargetState, USER_CONFIRMED_HOSTS,
+    format_promote_human, is_user_confirmed_decision, is_user_confirmed_host, promote_decision,
+};
 pub use query_cache::{ProjectExperienceEngine, scoped_active_decisions_sql};
 pub use recall::{RecallHit, RecallQueryRequest, RecallResponse, recall_with_conn};
 pub use recall_format::{

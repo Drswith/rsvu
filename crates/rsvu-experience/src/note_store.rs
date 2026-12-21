@@ -1,9 +1,9 @@
 //! Explicit-confirmation project & global notes (`rsvu note`) with redaction, exclusion checks,
-//! optional topic superseding, and atomic version invalidation (`DRS-213`).
+//! optional polarity/topic superseding, and atomic version invalidation (`DRS-213` / `DRS-289`).
 
 use std::path::PathBuf;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 
 use rsvu_core::{
@@ -14,10 +14,12 @@ use rsvu_ingest::{ExclusionDecision, ExclusionPolicy, Redactor};
 use rsvu_storage::StoragePool;
 
 use crate::legacy_import_sql::{ImportedEntry, upsert_imported_entry_in_tx};
+use crate::model::CandidatePolarity;
+pub use crate::note_list::list_confirmed_notes_with_conn;
 use crate::note_sql::{bump_note_scope_version, supersede_matching_topic_in_tx};
 use crate::topic_merge::map_tx_err;
 
-/// Host identifier recorded for notes authored via `rsvu note`.
+/// Host identifier recorded for notes authored via `rsvu note` and `rsvu promote`.
 pub const USER_NOTE_HOST: &str = "rsvu-note";
 
 const GLOBAL_NOTE_SCOPE_ID: &str = "rsvu-global";
@@ -104,7 +106,7 @@ pub fn parse_note_topic_key(raw: &str) -> Result<TopicKey, RsvuError> {
     TopicKey::new(AnchorKind::RuleId, trimmed)
 }
 
-/// Redacts, exclusion-checks, persists, and version-bumps a user-confirmed note (`DRS-213`).
+/// Redacts, exclusion-checks, persists, and version-bumps a user-confirmed `Adopt` note (`DRS-213`).
 ///
 /// # Examples
 /// ```
@@ -143,6 +145,25 @@ pub fn write_confirmed_note(
     exclusion: &ExclusionPolicy,
     redactor: &Redactor,
     req: &NoteWriteRequest,
+    now_unix: i64,
+) -> Result<NoteRecord, RsvuError> {
+    write_confirmed_note_with_polarity(
+        pool,
+        exclusion,
+        redactor,
+        req,
+        CandidatePolarity::Adopt,
+        now_unix,
+    )
+}
+
+/// Redacts, exclusion-checks, persists, and version-bumps a user-confirmed note with explicit polarity (`Adopt` or `Abandon`).
+pub fn write_confirmed_note_with_polarity(
+    pool: &StoragePool,
+    exclusion: &ExclusionPolicy,
+    redactor: &Redactor,
+    req: &NoteWriteRequest,
+    polarity: CandidatePolarity,
     now_unix: i64,
 ) -> Result<NoteRecord, RsvuError> {
     let body = req.text.trim();
@@ -214,7 +235,10 @@ pub fn write_confirmed_note(
     };
     let (redacted_cow, stats) = redactor.redact(&combined);
     let clean_text = redacted_cow.into_owned();
-    let summary_text = clean_text.clone();
+    let stored_summary = match polarity {
+        CandidatePolarity::Adopt => clean_text.clone(),
+        CandidatePolarity::Abandon => format!("[ABANDON] {clean_text}"),
+    };
 
     let scope_key = req.scope_kind.as_str();
     let (topic_str, topic_redacted) = match req.topic_key.as_ref() {
@@ -267,7 +291,7 @@ pub fn write_confirmed_note(
         repo_id.as_str().as_bytes(),
         worktree_id.as_str().as_bytes(),
         topic_str.as_bytes(),
-        clean_text.as_bytes(),
+        stored_summary.as_bytes(),
         now_str.as_bytes(),
     ]);
     let short_id = &unique_seed[..16];
@@ -299,7 +323,7 @@ pub fn write_confirmed_note(
                 byte_len: i64::try_from(clean_text.len()).unwrap_or(i64::MAX),
                 timestamp: now_unix,
                 redacted_content: &clean_text,
-                summary_text: &summary_text,
+                summary_text: &stored_summary,
             },
         )?;
 
@@ -311,7 +335,7 @@ pub fn write_confirmed_note(
                 &worktree_id,
                 &topic_str,
                 &decision_id,
-                &summary_text,
+                &stored_summary,
                 now_unix,
             )?;
         }
@@ -327,147 +351,8 @@ pub fn write_confirmed_note(
         repo_id,
         worktree_id: (req.scope_kind != NoteScopeKind::Global).then_some(worktree_id),
         topic_key: Some(parsed_topic),
-        summary_text,
+        summary_text: clean_text,
         created_at: now_unix,
         redacted: was_redacted,
     })
-}
-
-/// Lists active confirmed notes visible to the caller's `(RepoId, WorktreeId)` (plus optional global notes).
-pub fn list_confirmed_notes_with_conn(
-    conn: &Connection,
-    req: &NoteListRequest,
-) -> Result<Vec<NoteRecord>, RsvuError> {
-    let scope = resolve_scope(&req.cwd)?;
-    let limit = i64::try_from(req.limit.clamp(1, 200)).unwrap_or(200);
-
-    let sql = if req.global_only {
-        "SELECT decision_id, scope_kind, repo_id, worktree_id, topic_key, summary_text, valid_from
-         FROM decisions
-         WHERE scope_kind = 'global' AND status = 'active' AND confirmation_state = 'confirmed'
-         ORDER BY valid_from DESC, decision_id ASC
-         LIMIT ?1"
-    } else if req.include_global {
-        "SELECT decision_id, scope_kind, repo_id, worktree_id, topic_key, summary_text, valid_from
-         FROM decisions
-         WHERE status = 'active' AND confirmation_state = 'confirmed'
-           AND (scope_kind = 'global'
-             OR (scope_kind = 'repo' AND repo_id = ?1)
-             OR (scope_kind = 'worktree' AND repo_id = ?1 AND worktree_id = ?2))
-         ORDER BY valid_from DESC, decision_id ASC
-         LIMIT ?3"
-    } else {
-        "SELECT decision_id, scope_kind, repo_id, worktree_id, topic_key, summary_text, valid_from
-         FROM decisions
-         WHERE status = 'active' AND confirmation_state = 'confirmed'
-           AND ((scope_kind = 'repo' AND repo_id = ?1)
-             OR (scope_kind = 'worktree' AND repo_id = ?1 AND worktree_id = ?2))
-         ORDER BY valid_from DESC, decision_id ASC
-         LIMIT ?3"
-    };
-
-    let mut st = conn.prepare(sql).map_err(|e| RsvuError::Storage {
-        category: "note_list_prep",
-        detail: e.to_string(),
-    })?;
-    let mapper = |r: &rusqlite::Row<'_>| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, i64>(6)?,
-        ))
-    };
-    let rows = if req.global_only {
-        st.query_map(params![limit], mapper)
-    } else {
-        st.query_map(
-            params![scope.repo_id.as_str(), scope.worktree_id.as_str(), limit],
-            mapper,
-        )
-    }
-    .map_err(|e| RsvuError::Storage {
-        category: "note_list_query",
-        detail: e.to_string(),
-    })?;
-
-    let mut out = Vec::new();
-    for item in rows {
-        let (did, sk, rp, wt_opt, tk_opt, summary_text, created_at) =
-            item.map_err(|e| RsvuError::Storage {
-                category: "note_list_row",
-                detail: e.to_string(),
-            })?;
-        let Ok(repo_id) = RepoId::parse(&rp) else {
-            continue;
-        };
-        let worktree_id = wt_opt.as_deref().and_then(|w| WorktreeId::parse(w).ok());
-        let topic_key = tk_opt
-            .as_deref()
-            .and_then(|t| TopicKey::from_persisted(t).ok());
-        out.push(NoteRecord {
-            decision_id: did,
-            scope_kind: sk,
-            repo_id,
-            worktree_id,
-            topic_key,
-            summary_text,
-            created_at,
-            redacted: false,
-        });
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rsvu_ingest::fts5_code_zh_callback;
-    use rsvu_storage::{CustomTokenizer, MemoryBudget, TokenizerKind};
-
-    #[test]
-    fn global_note_is_blocked_when_caller_path_is_excluded()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tmp = tempfile::tempdir()?;
-        let excluded_dir = tmp.path().join("private-secret-repo");
-        std::fs::create_dir_all(&excluded_dir)?;
-        let db_path = tmp.path().join("notes-excl.db");
-        let pool = StoragePool::open_with_tokenizer(
-            &db_path,
-            MemoryBudget::default(),
-            TokenizerKind::RsvuCodeZhV1,
-            Some(CustomTokenizer {
-                name: "rsvu_code_zh",
-                callback: fts5_code_zh_callback,
-            }),
-        )?;
-        let mut exclusion = ExclusionPolicy::with_standard_defaults();
-        exclusion.add_excluded_project("rule-excl", excluded_dir.to_string_lossy().as_ref());
-        let redactor = Redactor::new_default()?;
-
-        let res = write_confirmed_note(
-            &pool,
-            &exclusion,
-            &redactor,
-            &NoteWriteRequest {
-                cwd: excluded_dir,
-                scope_kind: NoteScopeKind::Global,
-                title: None,
-                text: "Should never bypass caller path exclusion".to_owned(),
-                topic_key: None,
-            },
-            1_767_225_600,
-        );
-        assert!(matches!(
-            res,
-            Err(RsvuError::Storage {
-                category: "privacy_excluded",
-                ..
-            })
-        ));
-        Ok(())
-    }
 }

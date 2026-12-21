@@ -1,4 +1,4 @@
-//! MCP tool catalog schema definitions and bounded JSON argument parsers (`DRS-205`).
+//! MCP tool catalog schema definitions and core parameter parsers (`DRS-205` / `DRS-289`).
 
 use std::path::PathBuf;
 
@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use rsvu_core::{SessionId, SourceId};
 use rsvu_experience::QueryMode;
-use rsvu_ipc::{NoteWriteIpcRequest, RecallIpcRequest, RequestContext, SearchScopeMode};
+use rsvu_ipc::SearchScopeMode;
+
+pub(crate) use crate::mcp_args::{parse_mcp_note_args, parse_mcp_recall_args};
 
 pub(crate) struct ParsedReadEvidenceArgs {
     pub host: String,
@@ -88,7 +90,7 @@ pub(crate) fn tools_list_payload() -> Value {
             },
             {
                 "name": "rsvu_note",
-                "description": "Persist a redacted, privacy-checked, confirmed engineering decision or architectural rule (`repo`, `worktree`, or `global`) that survives session recomputation.",
+                "description": "Persist a redacted user-confirmed engineering note (`text`), or promote/reject an existing observed decision (`promote_decision_id` + `state`: `confirmed` | `rejected`).",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -96,14 +98,16 @@ pub(crate) fn tools_list_payload() -> Value {
                         "text": { "type": "string", "maxLength": 16384 },
                         "title": { "type": "string", "maxLength": 256 },
                         "topic_key": { "type": "string", "maxLength": 256 },
-                        "scope_kind": { "type": "string", "enum": ["repo", "worktree", "global"] }
-                    },
-                    "required": ["text"]
+                        "scope_kind": { "type": "string", "enum": ["repo", "worktree", "global"] },
+                        "polarity": { "type": "string", "enum": ["adopt", "abandon"] },
+                        "state": { "type": "string", "enum": ["confirmed", "rejected"] },
+                        "promote_decision_id": { "type": "string", "maxLength": 256 }
+                    }
                 }
             },
             {
                 "name": "rsvu_recall",
-                "description": "Unified two-tier project recall combining active confirmed/inferred decisions with FTS5 transcript search.",
+                "description": "Unified two-tier project recall combining active confirmed/observed decisions with FTS5 transcript search.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -247,123 +251,18 @@ pub(crate) fn parse_read_evidence_args(
     })
 }
 
-pub(crate) const MAX_MCP_NOTE_TEXT_BYTES: usize = 16 * 1024;
-pub(crate) const MAX_MCP_NOTE_META_BYTES: usize = 256;
-
-fn reject_unknown_mcp_fields(
-    args: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-    err_msg: &'static str,
-) -> Result<(), &'static str> {
-    for key in args.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(err_msg);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn parse_mcp_note_args(
-    ctx: &RequestContext,
-    args: &serde_json::Map<String, Value>,
-) -> Result<NoteWriteIpcRequest, &'static str> {
-    reject_unknown_mcp_fields(
-        args,
-        &["text", "title", "topic_key", "scope_kind"],
-        "rsvu_note received unknown argument (supported: text, title, topic_key, scope_kind)",
-    )?;
-    let text = args
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("rsvu_note requires non-empty string arguments.text")?;
-    if text.len() > MAX_MCP_NOTE_TEXT_BYTES {
-        return Err("rsvu_note text exceeds 16384-byte maximum");
-    }
-    let scope_kind = match args.get("scope_kind") {
-        None => "repo",
-        Some(v) => match v.as_str() {
-            Some(s @ ("repo" | "worktree" | "global")) => s,
-            _ => return Err("rsvu_note scope_kind must be 'repo', 'worktree', or 'global'"),
-        },
-    };
-    let title = match args.get("title") {
-        None => None,
-        Some(Value::String(s)) if s.len() <= MAX_MCP_NOTE_META_BYTES => Some(s.clone()),
-        Some(Value::String(_)) => return Err("rsvu_note title exceeds 256-byte maximum"),
-        Some(_) => return Err("rsvu_note title must be a string"),
-    };
-    let topic_key = match args.get("topic_key") {
-        None => None,
-        Some(Value::String(s)) if s.len() <= MAX_MCP_NOTE_META_BYTES => Some(s.clone()),
-        Some(Value::String(_)) => return Err("rsvu_note topic_key exceeds 256-byte maximum"),
-        Some(_) => return Err("rsvu_note topic_key must be a string"),
-    };
-    Ok(NoteWriteIpcRequest {
-        ctx: ctx.clone(),
-        scope_kind: scope_kind.to_owned(),
-        title,
-        text: text.to_owned(),
-        topic_key,
-        created_at: None,
-    })
-}
-
-pub(crate) fn parse_mcp_recall_args(
-    ctx: &RequestContext,
-    args: &serde_json::Map<String, Value>,
-) -> Result<RecallIpcRequest, &'static str> {
-    reject_unknown_mcp_fields(
-        args,
-        &[
-            "query",
-            "limit",
-            "offset",
-            "harness",
-            "include_global_rules",
-            "allow_cross_project",
-        ],
-        "rsvu_recall received unknown argument",
-    )?;
-    let query = match args.get("query") {
-        None => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(_) => return Err("rsvu_recall query must be a string"),
-    };
-    let limit = parse_optional_usize_range(args, "limit", 1, 50, 10)?;
-    let offset = parse_optional_usize_range(args, "offset", 0, 500, 0)?;
-    let include_global_rules = parse_optional_bool(args, "include_global_rules", true)?;
-    let allow_cross_project = parse_optional_bool(args, "allow_cross_project", false)?;
-    let harness_filter = match args.get("harness") {
-        None => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err("rsvu_recall harness must be a string"),
-    };
-    Ok(RecallIpcRequest {
-        ctx: ctx.clone(),
-        query,
-        limit,
-        offset,
-        include_global_rules,
-        allow_cross_project,
-        harness_filter,
-        since_unix: None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsvu_core::SessionId;
+    use rsvu_ipc::RequestContext;
 
     #[test]
-    fn mcp_catalog_exposes_structured_note_and_recall_tools_with_strict_validation()
+    fn mcp_catalog_exposes_six_tools_with_strict_validation()
     -> Result<(), Box<dyn std::error::Error>> {
         let catalog = tools_list_payload();
-        let names: Vec<&str> = catalog["tools"]
-            .as_array()
-            .ok_or("tools array")?
+        let tools_arr = catalog["tools"].as_array().ok_or("tools array")?;
+        assert_eq!(tools_arr.len(), 6, "MCP tool count must remain strictly 6");
+        let names: Vec<&str> = tools_arr
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
@@ -390,12 +289,17 @@ mod tests {
         );
         ok_note.insert("topic_key".into(), json!("path:src/pay/refund.rs"));
         ok_note.insert("scope_kind".into(), json!("repo"));
+        ok_note.insert("polarity".into(), json!("abandon"));
         let parsed_note = parse_mcp_note_args(&ctx, &ok_note)?;
         assert_eq!(parsed_note.scope_kind, "repo");
-        assert_eq!(
-            parsed_note.topic_key.as_deref(),
-            Some("path:src/pay/refund.rs")
-        );
+        assert_eq!(parsed_note.polarity.as_deref(), Some("abandon"));
+
+        let mut ok_prom = serde_json::Map::new();
+        ok_prom.insert("promote_decision_id".into(), json!("dec-12345678"));
+        ok_prom.insert("state".into(), json!("rejected"));
+        let parsed_prom = parse_mcp_note_args(&ctx, &ok_prom)?;
+        assert_eq!(parsed_prom.promote_target.as_deref(), Some("dec-12345678"));
+        assert_eq!(parsed_prom.state.as_deref(), Some("rejected"));
 
         let mut bad_note = serde_json::Map::new();
         bad_note.insert("text".into(), json!("   "));

@@ -5,11 +5,9 @@ use rsvu_core::{AnchorKind, TopicKey};
 use crate::analyzer::TurnActionInput;
 
 const FILE_DELETION_CUES: &[&str] = &[
-    "整个删了",
+    "删了",
     "删掉了",
-    "全删了",
-    "已删除",
-    "删除了",
+    "删除",
     "已移除",
     "废弃了",
     " was deleted",
@@ -31,8 +29,7 @@ const FILE_RELOCATION_CUES: &[&str] = &[
     "relocated to ",
 ];
 
-/// Detects explicit cross-file deletion + relocation statements (e.g. `"core/refund.rs 整个删了，roundDue 搬到 ledger/dust.rs"`),
-/// returning `(old_path_topic, new_path_topic)`.
+/// Detects explicit cross-file deletion + relocation statements, returning `(old_path_topic, new_path_topic)`.
 #[must_use]
 pub(crate) fn extract_relocation_paths(text: &str) -> Option<(TopicKey, TopicKey)> {
     let lower = text.to_lowercase();
@@ -41,27 +38,8 @@ pub(crate) fn extract_relocation_paths(text: &str) -> Option<(TopicKey, TopicKey
     {
         return None;
     }
-    let delimiters = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '[' | ']'
-                    | '('
-                    | ')'
-                    | '`'
-                    | '"'
-                    | '\''
-                    | '，'
-                    | '。'
-                    | '；'
-                    | '（'
-                    | '）'
-                    | '、'
-                    | '：'
-            )
-    };
     let mut paths: Vec<&str> = Vec::new();
-    for raw_tok in text.split(delimiters) {
+    for raw_tok in text.split(token_delimiter) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
             .trim_end_matches([',', '.', ';', ':', '：']);
@@ -77,32 +55,33 @@ pub(crate) fn extract_relocation_paths(text: &str) -> Option<(TopicKey, TopicKey
     (old_tk != new_tk).then_some((old_tk, new_tk))
 }
 
+fn token_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '[' | ']'
+                | '('
+                | ')'
+                | '`'
+                | '"'
+                | '\''
+                | '，'
+                | '。'
+                | '；'
+                | '（'
+                | '）'
+                | '、'
+                | '：'
+        )
+}
+
 /// Extracts a deterministic `TopicKey` strictly from explicit structural anchors (`DRS-193` §4).
 #[must_use]
 pub fn extract_deterministic_topic_key(
     text: &str,
     actions: &[TurnActionInput],
 ) -> Option<TopicKey> {
-    let delimiters = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '[' | ']'
-                    | '('
-                    | ')'
-                    | '`'
-                    | '"'
-                    | '\''
-                    | '，'
-                    | '。'
-                    | '；'
-                    | '（'
-                    | '）'
-                    | '、'
-                    | '：'
-            )
-    };
-    for raw_tok in text.split(delimiters) {
+    for raw_tok in text.split(token_delimiter) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
             .trim_end_matches([',', '.', ';', ':', '：']);
@@ -115,11 +94,11 @@ pub fn extract_deterministic_topic_key(
         return Some(new_tk);
     }
 
-    for raw_tok in text.split(delimiters) {
+    for raw_tok in text.split(token_delimiter) {
         let tok = raw_tok
             .trim_start_matches([',', ';'])
             .trim_end_matches([',', '.', ';', ':', '：']);
-        if looks_like_rel_file_path(tok)
+        if (looks_like_rel_file_path(tok) || looks_like_rel_dir_path(tok))
             && let Ok(k) = TopicKey::new(AnchorKind::RelPath, tok)
         {
             return Some(k);
@@ -152,6 +131,11 @@ pub fn extract_deterministic_topic_key(
         if let Some(k) = parse_prefixed_anchor(trimmed) {
             return Some(k);
         }
+        if looks_like_rel_dir_path(trimmed)
+            && let Ok(k) = TopicKey::new(AnchorKind::RelPath, trimmed)
+        {
+            return Some(k);
+        }
         if is_config_identifier(trimmed) {
             if let Ok(k) = TopicKey::new(AnchorKind::ConfigKey, trimmed) {
                 return Some(k);
@@ -165,128 +149,6 @@ pub fn extract_deterministic_topic_key(
     }
 
     None
-}
-
-const ANAPHOR_CUES: &[&str] = &[
-    "方案 a",
-    "方案a",
-    "方案 b",
-    "方案b",
-    "方案 x",
-    "方案x",
-    "该方案",
-    "上述方案",
-    "这个方案",
-    "旧方案",
-];
-
-/// Resolves a deterministic `TopicKey` from a recent predecessor turn when the current turn uses
-/// an explicit anaphor (`方案 A`, `该方案`) alongside shared domain terminology within `max_span`.
-pub(crate) fn resolve_anaphor_topic_key(
-    preceding_turns: &[crate::analyzer::TurnInput],
-    current_seq: rsvu_core::TurnSeq,
-    current_text: &str,
-    max_span: u32,
-    allow_qa_link: bool,
-) -> Option<TopicKey> {
-    let cur_lower = current_text.to_lowercase();
-    let has_anaphor = ANAPHOR_CUES.iter().any(|c| cur_lower.contains(c));
-    if !has_anaphor && !allow_qa_link {
-        return None;
-    }
-    let eff_span = if has_anaphor {
-        max_span
-    } else {
-        max_span.min(2)
-    };
-    for prev in preceding_turns.iter().rev() {
-        if current_seq.as_u32().saturating_sub(prev.turn_seq.as_u32()) > eff_span {
-            break;
-        }
-        if !has_anaphor
-            && !(prev.role == "assistant"
-                || prev.redacted_content.trim_end().ends_with('？')
-                || prev.redacted_content.trim_end().ends_with('?'))
-        {
-            continue;
-        }
-        let Some(tk) = extract_deterministic_topic_key(&prev.redacted_content, &prev.actions)
-        else {
-            continue;
-        };
-        let prev_lower = prev.redacted_content.to_lowercase();
-        if shares_technical_cue(&cur_lower, &prev_lower) {
-            return Some(tk);
-        }
-    }
-    None
-}
-
-/// Returns the first CamelCase symbol mentioned in an immediately related Q&A predecessor turn.
-pub(crate) fn find_related_qa_symbol(
-    preceding_turns: &[crate::analyzer::TurnInput],
-    current_seq: rsvu_core::TurnSeq,
-    current_text: &str,
-    max_span: u32,
-) -> Option<String> {
-    let cur_lower = current_text.to_lowercase();
-    for prev in preceding_turns.iter().rev() {
-        if current_seq.as_u32().saturating_sub(prev.turn_seq.as_u32()) > max_span.min(2) {
-            break;
-        }
-        let prev_lower = prev.redacted_content.to_lowercase();
-        if !shares_technical_cue(&cur_lower, &prev_lower) {
-            continue;
-        }
-        for tok in prev
-            .redacted_content
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        {
-            if tok.len() >= 8
-                && tok.chars().any(|c| c.is_ascii_lowercase())
-                && tok.chars().filter(|c| c.is_ascii_uppercase()).count() >= 2
-                && !current_text.contains(tok)
-            {
-                return Some(tok.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn shares_technical_cue(a_lower: &str, b_lower: &str) -> bool {
-    for tok in a_lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if tok.len() >= 3 && !matches!(tok, "for" | "the" | "and" | "not") && b_lower.contains(tok)
-        {
-            return true;
-        }
-    }
-    let cur_cjk: Vec<char> = a_lower
-        .chars()
-        .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
-        .collect();
-    for pair in cur_cjk.windows(2) {
-        let bigram: String = pair.iter().collect();
-        if !matches!(
-            bigram.as_str(),
-            "方案"
-                | "暂时"
-                | "采用"
-                | "放弃"
-                | "使用"
-                | "问题"
-                | "同步"
-                | "写入"
-                | "改用"
-                | "确认"
-                | "怎么"
-                | "如何"
-        ) && b_lower.contains(&bigram)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn parse_prefixed_anchor(tok: &str) -> Option<TopicKey> {
@@ -342,6 +204,28 @@ fn looks_like_rel_file_path(tok: &str) -> bool {
                 | "c"
                 | "h"
         )
+}
+
+fn looks_like_rel_dir_path(tok: &str) -> bool {
+    if tok.starts_with("http://")
+        || tok.starts_with("https://")
+        || tok.starts_with('/')
+        || !tok.ends_with('/')
+    {
+        return false;
+    }
+    let stripped = tok.trim_start_matches("./").trim_end_matches('/');
+    stripped.len() >= 3
+        && stripped
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && stripped.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
 }
 
 fn is_config_identifier(s: &str) -> bool {
@@ -400,9 +284,7 @@ pub(crate) fn canonical_command_head(cmd: &str) -> &str {
 }
 
 const DIRECTIVE_CLAIM_CUES: &[&str] = &[
-    "确认：",
-    "确认:",
-    "确认规则",
+    "确认",
     "拍板",
     "必须",
     "严禁",
@@ -410,15 +292,16 @@ const DIRECTIVE_CLAIM_CUES: &[&str] = &[
     "不允许",
     "不要用",
     "一律",
-    "统一以",
-    "统一使用",
-    "统一用",
+    "统一",
     "彻底删",
     "正式恢复",
     "恢复使用",
     "放弃方案",
     "定位到",
-    "死锁根因",
+    "根因",
+    "改用",
+    "切到",
+    "重写",
     "root cause",
     "let's go with",
     "settled on",

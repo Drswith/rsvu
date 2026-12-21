@@ -159,7 +159,42 @@ fn hook_prompt_ipc_fails_open_when_daemon_unavailable_timeout_or_draining()
         .output()?;
     assert!(out_ok.status.success());
     let stdout_ok = String::from_utf8(out_ok.stdout)?;
-    assert!(stdout_ok.contains("CONFIRMED RULE"), "stdout={stdout_ok}");
+    assert!(
+        stdout_ok.contains("[OBSERVED ") && !stdout_ok.contains("CONFIRMED RULE"),
+        "stdout={stdout_ok}"
+    );
+    let prom_out = Command::new(bin)
+        .args(["promote", "--runtime-dir"])
+        .arg(&rt_dir)
+        .arg("--cwd")
+        .arg(&repo)
+        .args([
+            "path:packages/pay/cert.rs",
+            "--state",
+            "confirmed",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        prom_out.status.success(),
+        "promote stderr={}",
+        String::from_utf8_lossy(&prom_out.stderr)
+    );
+    let out_after_prom = Command::new(bin)
+        .args(["hook-prompt", "--runtime-dir"])
+        .arg(&rt_dir)
+        .arg("--cwd")
+        .arg(&repo)
+        .args([
+            "--host",
+            "codex",
+            "--session",
+            "s-h1b",
+            "--prompt",
+            "修改 packages/pay/cert.rs",
+        ])
+        .output()?;
+    assert!(String::from_utf8_lossy(&out_after_prom.stdout).contains("[CONFIRMED RULE]"));
     assert!(stdout_ok.contains("校验证书"));
     let audit_ok_raw = fs::read_to_string(&audit_ok)?;
     assert!(!audit_ok_raw.contains("校验证书"));

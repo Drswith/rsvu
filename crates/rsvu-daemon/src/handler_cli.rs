@@ -1,4 +1,4 @@
-//! Daemon IPC handlers for `recall`, `show`, `stats`, and `note` commands (`DRS-213`).
+//! Daemon IPC handlers for `recall`, `show`, `stats`, `note`, and `promote` commands (`DRS-213` / `DRS-289`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,9 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsvu_core::{ByteOffset, RsvuError, TurnSeq, resolve_scope};
 use rsvu_experience::{
-    NoteListRequest, NoteScopeKind, NoteWriteRequest, RecallQueryRequest, SessionShowRequest,
-    collect_index_stats_with_conn, list_confirmed_notes_with_conn, parse_note_topic_key,
-    read_session_turns_with_conn,
+    CandidatePolarity, NoteListRequest, NoteScopeKind, NoteWriteRequest, PromoteDecisionRequest,
+    PromoteTargetState, RecallQueryRequest, SessionShowRequest, collect_index_stats_with_conn,
+    list_confirmed_notes_with_conn, parse_note_topic_key, read_session_turns_with_conn,
 };
 use rsvu_ipc::{
     IpcError, IpcErrorCode, IpcResponse, NoteListIpcRequest, NoteWriteIpcRequest, RecallIpcRequest,
@@ -18,6 +18,7 @@ use rsvu_ipc::{
 use crate::handler::HandlerState;
 use crate::handler_helpers::{map_rsvu_error, run_slow_query_hook};
 use crate::inflight::InFlightEntry;
+use crate::writer_queue::NoteWriteAction;
 
 impl HandlerState {
     pub(crate) fn handle_recall(
@@ -227,51 +228,99 @@ impl HandlerState {
                 .fetch_add(1, Ordering::Relaxed);
             return IpcResponse::Error(map_rsvu_error(err));
         }
-        let scope_kind = match req.scope_kind.as_str() {
-            "repo" => NoteScopeKind::Repo,
-            "worktree" => NoteScopeKind::Worktree,
-            "global" => NoteScopeKind::Global,
-            _ => {
+
+        let polarity = match req
+            .polarity
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None => None,
+            Some("adopt") => Some(CandidatePolarity::Adopt),
+            Some("abandon") => Some(CandidatePolarity::Abandon),
+            Some(_) => {
                 self.metrics
                     .requests_rejected
                     .fetch_add(1, Ordering::Relaxed);
                 return IpcResponse::Error(IpcError {
                     code: IpcErrorCode::InvalidRequest,
-                    message: "note scope_kind must be 'repo', 'worktree', or 'global'".to_owned(),
+                    message: "note polarity must be 'adopt' or 'abandon'".to_owned(),
                 });
             }
         };
-        let topic_key = match req
-            .topic_key
+
+        let action = if let Some(target) = req
+            .promote_target
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => match parse_note_topic_key(raw) {
-                Ok(k) => Some(k),
-                Err(err) => return IpcResponse::Error(map_rsvu_error(err)),
-            },
-            None => None,
+            let target_state = match req.state.as_deref() {
+                None => PromoteTargetState::Confirmed,
+                Some(raw) => match PromoteTargetState::parse_str(raw) {
+                    Ok(st) => st,
+                    Err(err) => return IpcResponse::Error(map_rsvu_error(err)),
+                },
+            };
+            NoteWriteAction::Promote(PromoteDecisionRequest {
+                cwd: req.ctx.cwd,
+                target: target.to_owned(),
+                target_state,
+                polarity_override: polarity,
+            })
+        } else {
+            if matches!(req.state.as_deref(), Some(s) if s.eq_ignore_ascii_case("rejected")) {
+                return IpcResponse::Error(IpcError {
+                    code: IpcErrorCode::InvalidRequest,
+                    message: "state='rejected' requires promote_target / promote_decision_id"
+                        .to_owned(),
+                });
+            }
+            let scope_kind = match req.scope_kind.as_str() {
+                "repo" => NoteScopeKind::Repo,
+                "worktree" => NoteScopeKind::Worktree,
+                "global" => NoteScopeKind::Global,
+                _ => {
+                    self.metrics
+                        .requests_rejected
+                        .fetch_add(1, Ordering::Relaxed);
+                    return IpcResponse::Error(IpcError {
+                        code: IpcErrorCode::InvalidRequest,
+                        message: "note scope_kind must be 'repo', 'worktree', or 'global'"
+                            .to_owned(),
+                    });
+                }
+            };
+            let topic_key = match req
+                .topic_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match parse_note_topic_key(raw) {
+                    Ok(k) => Some(k),
+                    Err(err) => return IpcResponse::Error(map_rsvu_error(err)),
+                },
+                None => None,
+            };
+            NoteWriteAction::WriteNote {
+                req: NoteWriteRequest {
+                    cwd: req.ctx.cwd,
+                    scope_kind,
+                    title: req.title,
+                    text: req.text,
+                    topic_key,
+                },
+                polarity: polarity.unwrap_or(CandidatePolarity::Adopt),
+            }
         };
-        let write_req = NoteWriteRequest {
-            cwd: req.ctx.cwd,
-            scope_kind,
-            title: req.title,
-            text: req.text,
-            topic_key,
-        };
+
         let effective_ts = req.created_at.unwrap_or_else(current_unix_secs);
         match self
             .writer
-            .enqueue_note_write_cancellable(write_req, effective_ts, cancel.cloned())
+            .enqueue_note_action_cancellable(action, effective_ts, cancel.cloned())
         {
-            Ok(rec) => match serde_json::to_value(rec) {
-                Ok(data) => IpcResponse::NoteWrite { data },
-                Err(err) => IpcResponse::Error(IpcError {
-                    code: IpcErrorCode::Internal,
-                    message: err.to_string(),
-                }),
-            },
+            Ok(data) => IpcResponse::NoteWrite { data },
             Err(err) => IpcResponse::Error(map_rsvu_error(err)),
         }
     }

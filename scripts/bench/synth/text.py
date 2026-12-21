@@ -251,7 +251,7 @@ def build_user_or_assistant_message(
     ))
     if with_decision_lifecycle:
         head += rng.choice((
-            f" 之前尝试沿用旧的 {repo.mod} 轮询分支，现在正式确认改用游标增量方案，不要回退到全量扫描，必须保留 `{primary_file}` 的校验守卫。",
+            f" 之前尝试沿用旧的 {repo.mod} 轮询分支，现在改走游标增量方案，不要回退到全量扫描，必须保留 `{primary_file}` 的校验守卫。",
             f" 经过对比，我们决定放弃旧版全局锁路径，统一切换到 `{primary_file}` 的单写者队列实现，以后别再直接修改缓存配置。",
         ))
     elif with_decision_signal:
