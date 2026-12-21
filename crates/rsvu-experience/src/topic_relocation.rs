@@ -25,7 +25,7 @@ const UNANCHORED_REVISION_CUES: &[&str] = &[
     "还是用",
     "改成",
     "改用",
-    "换成",
+    "换用",
     "切到",
     "切换到",
     "挪到",
@@ -233,11 +233,20 @@ fn should_supersede_same_session_slot(
 }
 
 fn mentions_weekday_slot(text: &str) -> bool {
-    for prefix in ["周", "星期", "礼拜"] {
+    for (pos, _) in text.match_indices('周') {
+        if text[pos + '周'.len_utf8()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| matches!(ch, '一' | '二' | '三' | '四' | '五' | '六' | '日' | '天'))
+        {
+            return true;
+        }
+    }
+    for prefix in ["星期", "礼拜"] {
         for (pos, _) in text.match_indices(prefix) {
-            if let Some(ch) = text[pos + prefix.len()..].chars().next()
-                && matches!(ch, '一' | '二' | '三' | '四' | '五' | '六' | '日' | '天')
-            {
+            if text[pos + prefix.len()..].chars().next().is_some_and(|ch| {
+                matches!(ch, '一' | '二' | '三' | '四' | '五' | '六' | '日' | '天')
+            }) {
                 return true;
             }
         }
@@ -260,7 +269,7 @@ fn extract_leading_topic_phrase(claim: &str) -> Option<String> {
             return Some(trimmed.to_owned());
         }
     }
-    for piv in ["统一", "默认", "挪到", "挪", "改到"] {
+    for piv in ["统一", "默认", "挪到", "改到"] {
         if let Some(pos) = claim.find(piv) {
             let before = claim[..pos]
                 .rsplit(['，', ',', '。', '；', ';'])

@@ -39,8 +39,6 @@ pub(crate) fn map_tx_err(err: rusqlite::Error) -> RsvuError {
 }
 
 /// Reconciles active and superseded `decisions` across all surviving candidates for `affected_topics`.
-///
-/// Returns `(shared_changed, mutated_worktrees, anchored_topic_count)`.
 pub(crate) fn reconcile_affected_topics_in_tx(
     tx: &Connection,
     repo_id: &RepoId,
@@ -250,7 +248,6 @@ fn reconcile_inferred_worktree_tier(
 
     let active_wt_notes =
         reset_and_load_active_notes_for_topic(tx, repo_id, Some(wt_id), topic_str)?;
-    let active_wt_note = active_wt_notes.last().cloned();
 
     struct PendingInferred {
         decision_id: String,
@@ -261,12 +258,13 @@ fn reconcile_inferred_worktree_tier(
 
     let mut active_slots: Vec<PendingInferred> = Vec::new();
     for_each_topic_candidate(tx, repo_id, Some(wt_id), Some(topic_str), |cand| {
-        if let Some((ref note_did, note_ts, _)) = active_wt_note
-            && cand.created_at <= note_ts
+        if !is_scoped_exception_claim(&cand.claim_text)
+            && let Some((note_did, note_ts, _)) = active_wt_notes
+                .iter()
+                .rev()
+                .find(|(_, n_ts, _)| cand.created_at <= *n_ts)
+                .cloned()
         {
-            for prev in active_slots.drain(..) {
-                supersede_decision_row(tx, &prev.decision_id, note_did, note_ts)?;
-            }
             let old_did = deterministic_decision_id(DecisionScope::Worktree, &cand);
             insert_decision_row(
                 tx,
@@ -354,10 +352,13 @@ fn reconcile_inferred_worktree_tier(
     })?;
 
     for last in active_slots {
-        if let Some((ref note_did, note_ts, _)) = active_wt_note
-            && last.last_ev_key.created_at <= note_ts
+        if !is_scoped_exception_claim(&last.head.claim_text)
+            && let Some((note_did, note_ts, _)) = active_wt_notes
+                .iter()
+                .rev()
+                .find(|(_, n_ts, _)| last.last_ev_key.created_at <= *n_ts)
         {
-            supersede_decision_row(tx, &last.decision_id, note_did, note_ts)?;
+            supersede_decision_row(tx, &last.decision_id, note_did, *note_ts)?;
         } else if !is_scoped_exception_claim(&last.head.claim_text)
             && let Some((_, cdid, cts)) =
                 find_next_confirmed_milestone(tx, repo_id, topic_str, &last.last_ev_key)?
