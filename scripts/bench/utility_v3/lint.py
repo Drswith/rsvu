@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .schema import ScenarioSpec
@@ -47,7 +47,8 @@ class CorpusLintReport:
     confirm_colon_turn_ratio: float = 0.0
     path_anchored_probe_count: int = 0
     path_anchored_probe_ratio: float = 0.0
-    unanchored_silent_negative_probes: list[str] = ()
+    unanchored_silent_negative_probes: list[str] = field(default_factory=list)
+    non_neutral_min_tier_claims: list[str] = field(default_factory=list)
     passed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,6 +119,7 @@ def lint_scenarios(
     confirm_colon_hits = 0
     path_anchored_probes = 0
     unanchored_neg_probes: list[str] = []
+    non_neutral_tiers: list[str] = []
     rel_path_re = re.compile(
         r"(?<![A-Za-z0-9_/])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)"
     )
@@ -172,6 +174,15 @@ def lint_scenarios(
                 probes_total += 1
                 if rel_path_re.search(pr.prompt):
                     path_anchored_probes += 1
+                for claim in (
+                    *pr.required_active_claims,
+                    *pr.poison_claims,
+                    *pr.historical_trace_claims,
+                ):
+                    if claim.min_tier.lower().strip() != "any":
+                        non_neutral_tiers.append(
+                            f"{sc.scenario_id}:{pr.probe_id}:{claim.claim_id}(min_tier={claim.min_tier})"
+                        )
                 if pr.should_remain_silent:
                     silent_probes += 1
                     if pr.category == "same_anchor_benign_negative":
@@ -218,6 +229,7 @@ def lint_scenarios(
         and len(self_hit_leaks) == 0
         and len(order_violations) == 0
         and len(unanchored_neg_probes) == 0
+        and len(non_neutral_tiers) == 0
         and b_ratio <= max_bureaucratic_ratio
         and cc_ratio <= max_confirm_colon_ratio
         and silent_ratio >= min_silent_probe_ratio
@@ -237,5 +249,6 @@ def lint_scenarios(
         path_anchored_probe_count=path_anchored_probes,
         path_anchored_probe_ratio=pa_ratio,
         unanchored_silent_negative_probes=unanchored_neg_probes,
+        non_neutral_min_tier_claims=non_neutral_tiers,
         passed=passed,
     )

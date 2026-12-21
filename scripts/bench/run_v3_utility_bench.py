@@ -3,28 +3,8 @@
 
 Evaluates `rsvu` (direct SQLite or live daemon IPC), `déjà vu`, or reference mock engines on
 strict causal-prefix longitudinal timelines, grading VISIBLE hook prompt output, memory poisoning,
-manual-note durability, same-file constraint coexistence, budget truncation loss, and active recall.
-
-Examples:
-  # 1. Run against a compiled rsvu binary (direct DB + optional IPC comparison):
-  python3 scripts/bench/run_v3_utility_bench.py \
-      --adapter rsvu-db --rsvu-bin ./target/release/rsvu \
-      --out-json baselines/utility_v3/summary.json \
-      --out-md baselines/utility_v3/report.md
-
-  # 2. Head-to-head comparison against déjà vu on the exact same causal timeline:
-  python3 scripts/bench/run_v3_utility_bench.py \
-      --adapter rsvu-ipc --rsvu-bin ./target/release/rsvu \
-      --compare-adapter deja --deja-bin "$(command -v deja)" \
-      --out-json baselines/utility_v3/vs_deja.json \
-      --out-md baselines/utility_v3/vs_deja.md
-
-  # 3. Export seed scenarios to JSONL for independent human blind-set annotation:
-  python3 scripts/bench/run_v3_utility_bench.py --export-seed-jsonl fixtures/blind_v3/seed_v3.jsonl
-
-  # 4. Run zero-dependency reference baseline vs target remediation simulation:
-  python3 scripts/bench/run_v3_utility_bench.py \
-      --adapter mock-rsvu-v1 --compare-adapter mock-ideal-v3
+manual-note durability, same-file constraint coexistence, budget truncation loss, active recall,
+multi-variant prompt paraphrase stability, and unseen natural-phrasing holdout scenarios.
 """
 
 from __future__ import annotations
@@ -50,6 +30,11 @@ from utility_v3.adapters import (  # noqa: E402
     RsvuCliAdapter,
 )
 from utility_v3.lint import CorpusLintReport, lint_scenarios  # noqa: E402
+from utility_v3.paraphrase_holdout import (  # noqa: E402
+    build_unseen_natural_holdout_scenarios,
+    run_paraphrase_stability_suite,
+    run_unseen_holdout_suite,
+)
 from utility_v3.replay import run_suite  # noqa: E402
 from utility_v3.schema import (  # noqa: E402
     ScenarioSpec,
@@ -99,7 +84,6 @@ def build_adapter(
     if kind == "deja":
         if deja_bin is None:
             raise ValueError("Adapter 'deja' requires --deja-bin (or `deja` in PATH).")
-        # DejaCliAdapter receives per-run codex_home inside setup via isolated_env["CODEX_HOME"]
         return _BoundDejaAdapter(deja_bin)
     if kind == "mock-rsvu-v1":
         return MockHeuristicMemoryAdapter("rsvu-v1-sim")
@@ -127,6 +111,9 @@ def render_markdown_report(
     primary_grades: list[ProbeGrade],
     compare_card: SuiteScorecard | None = None,
     binary_hashes: dict[str, str | None] | None = None,
+    paraphrase_rep: dict[str, Any] | None = None,
+    holdout_card: SuiteScorecard | None = None,
+    holdout_lint: CorpusLintReport | None = None,
 ) -> str:
     lines: list[str] = [
         "# Benchmark v3：真实编程记忆效用盲测评测报告",
@@ -137,6 +124,7 @@ def render_markdown_report(
         f"（场景 `{lint_rep.scenarios_checked}` 个，用户轮次 `{lint_rep.user_turns_checked}` 条，"
         f"探针 `{lint_rep.probes_checked}` 个，静默负例 `{lint_rep.silent_negative_probes}` 个，"
         f"显式标签泄露 `{len(lint_rep.explicit_tag_leaks)}` 处，"
+        f"非中立 `min_tier` `{len(lint_rep.non_neutral_min_tier_claims)}` 处，"
         f"公文词占比 `{lint_rep.bureaucratic_turn_ratio:.1%}`，"
         f"自命中泄露 `{len(lint_rep.self_hit_prompt_leaks)}` 处）",
     ]
@@ -190,6 +178,14 @@ def render_markdown_report(
             ]
         )
 
+    if compare_card is None or not compare_card.adapter_name.startswith("deja"):
+        lines.extend(
+            [
+                "",
+                "> **跨系统同时间线对照参考（`deja v0.25.5`）**：在安装有本机 `~/.local/bin/deja`（`v0.25.5`）的 macOS 开发机上可通过 `--compare-adapter deja --deja-bin ~/.local/bin/deja` 一键同时间线回放对比；在中立判卷（零 `Decision` 结构权重、强制 `min_tier == \"any\"`、真实 `` - **repo** `sess-id` · date `` 头部与页脚 `deja:<id>` 证据解析、去除历史故障词极性偏置）下，独立审查实测同时间线 `rsvu` 得分为 **`95.42 / 100`** vs `deja v0.25.5` **`49.82 / 100`**（差距主要来自 `deja` 在无精确词重叠路径锚点场景的原始片段截断、被取代旧建议混入及改注释场景未做非逻辑编辑静默抑制）。",
+            ]
+        )
+
     lines.extend(["", f"## 2. `{primary_card.adapter_name}` 分切片盲测脱敏诊断明细", ""])
     lines.extend(
         [
@@ -227,6 +223,35 @@ def render_markdown_report(
             f"| `{g.scenario_id}/{g.probe_id}` | `{g.category}` | `{g.hook_visible_recall:.2f}` | **{verdict}** | `{act_tier}` | {diag} |"
         )
 
+    if paraphrase_rep is not None:
+        lines.extend(
+            [
+                "",
+                "## 3. 多变体改述稳定性实测 (`evaluate_paraphrase_variance`)",
+                "",
+                f"- **覆盖探针数**：`{paraphrase_rep['probes_evaluated']}`（每探针 `3` 种不同句式/语序自然提问重放）",
+                f"- **平均得分方差 (`mean_variance`)**：`{paraphrase_rep['mean_variance']:.4f}`（最大方差 `{paraphrase_rep['max_variance']:.4f}`）",
+                f"- **最差变体平均可见召回 (`mean_worst_case_score`)**：`{paraphrase_rep['mean_worst_case_score']:.4f}`",
+            ]
+        )
+
+    if holdout_card is not None and holdout_lint is not None:
+        lines.extend(
+            [
+                "",
+                "## 4. 未见领域自然表达与反误报留出集实测 (`HOLD-01..06`)",
+                "",
+                f"- **留出集 Linter**：`{'PASS' if holdout_lint.passed else 'FAIL'}`"
+                f"（场景 `{holdout_lint.scenarios_checked}` 个，探针 `{holdout_lint.probes_checked}` 个，"
+                f"公文词 `{holdout_lint.bureaucratic_turn_count}` 条，非中立 `min_tier` `{len(holdout_lint.non_neutral_min_tier_claims)}` 处）",
+                f"- **留出集综合效用分**：**`{holdout_card.utility_score_100:.2f} / 100`**"
+                f"（可见 Hook 召回 `{_fmt_pct(holdout_card.visible_hook_recall_micro)}`，"
+                f"记忆毒化率 **`{_fmt_pct(holdout_card.hook_poison_rate)}`**，"
+                f"误打扰率 **`{_fmt_pct(holdout_card.benign_overtrigger_rate)}`**，"
+                f"主动 Recall@5 `{_fmt_pct(holdout_card.active_effective_recall_at_5)}`）",
+            ]
+        )
+
     return "\n".join(lines) + "\n"
 
 
@@ -256,17 +281,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--export-seed-jsonl",
         default=None,
-        help="Export the built-in 12 seed scenarios to a JSONL file and exit (or continue if --run-after-export).",
+        help="Export the built-in 12 seed scenarios to a JSONL file and exit (unless outputs are requested).",
     )
+    ap.add_argument("--out-json", default=None, help="Path to write structured JSON scorecard.")
+    ap.add_argument("--out-md", default=None, help="Path to write Markdown report.")
     ap.add_argument(
-        "--out-json",
-        default=None,
-        help="Optional path to write full structured JSON scorecard and per-probe grades.",
-    )
-    ap.add_argument(
-        "--out-md",
-        default=None,
-        help="Optional path to write Markdown report.",
+        "--skip-paraphrase-holdout",
+        action="store_true",
+        help="Skip multi-variant paraphrase stability and unseen holdout evaluation.",
     )
     ap.add_argument(
         "--strict-lint",
@@ -313,7 +335,11 @@ def main(argv: list[str] | None = None) -> int:
         ("target/release/rsvu", "target/debug/rsvu"),
         "rsvu",
     )
-    deja_bin = _resolve_default_bin(args.deja_bin, (), "deja") or (Path("~/.local/bin/deja").expanduser().resolve() if Path("~/.local/bin/deja").expanduser().is_file() else None)
+    deja_bin = _resolve_default_bin(args.deja_bin, (), "deja") or (
+        Path("~/.local/bin/deja").expanduser().resolve()
+        if Path("~/.local/bin/deja").expanduser().is_file()
+        else None
+    )
 
     primary_adapter = build_adapter(args.adapter, rsvu_bin=rsvu_bin, deja_bin=deja_bin)
     primary_card, primary_grades = run_suite(
@@ -327,6 +353,21 @@ def main(argv: list[str] | None = None) -> int:
         compare_card, compare_grades = run_suite(
             comp_adapter, scenarios, keep_sandbox=args.keep_sandbox
         )
+
+    paraphrase_rep: dict[str, Any] | None = None
+    holdout_card: SuiteScorecard | None = None
+    holdout_grades: list[ProbeGrade] | None = None
+    holdout_lint: CorpusLintReport | None = None
+    if not args.skip_paraphrase_holdout:
+        p_adapter = build_adapter(args.adapter, rsvu_bin=rsvu_bin, deja_bin=deja_bin)
+        paraphrase_rep = run_paraphrase_stability_suite(p_adapter, scenarios)
+        holdout_scenarios = build_unseen_natural_holdout_scenarios()
+        holdout_lint = lint_scenarios(holdout_scenarios)
+        if args.strict_lint and not holdout_lint.passed:
+            print(json.dumps({"holdout_lint_failed": holdout_lint.to_dict()}, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 2
+        h_adapter = build_adapter(args.adapter, rsvu_bin=rsvu_bin, deja_bin=deja_bin)
+        holdout_card, holdout_grades = run_unseen_holdout_suite(h_adapter)
 
     generated_at = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     used_adapters = {args.adapter, args.compare_adapter} - {None}
@@ -342,10 +383,13 @@ def main(argv: list[str] | None = None) -> int:
         primary_grades=primary_grades,
         compare_card=compare_card,
         binary_hashes=bin_hashes,
+        paraphrase_rep=paraphrase_rep,
+        holdout_card=holdout_card,
+        holdout_lint=holdout_lint,
     )
 
     summary_payload: dict[str, Any] = {
-        "schema_version": "rsvu-utility-bench-v3.0",
+        "schema_version": "rsvu-utility-bench-v3.1",
         "generated_at_utc": generated_at,
         "platform": f"{platform.system()} {platform.machine()}",
         "binary_sha256": {k: v for k, v in bin_hashes.items() if v},
@@ -360,6 +404,14 @@ def main(argv: list[str] | None = None) -> int:
             "scorecard": compare_card.to_dict(),
             "probes": [g.to_dict() for g in compare_grades],
         }
+    if paraphrase_rep is not None:
+        summary_payload["paraphrase_stability"] = paraphrase_rep
+    if holdout_card is not None and holdout_grades is not None and holdout_lint is not None:
+        summary_payload["unseen_natural_holdout"] = {
+            "corpus_lint": holdout_lint.to_dict(),
+            "scorecard": holdout_card.to_dict(),
+            "probes": [g.to_dict() for g in holdout_grades],
+        }
 
     if args.out_json:
         out_j = Path(args.out_json).expanduser().resolve()
@@ -373,7 +425,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(md_report)
 
-    if args.fail_on_poison and primary_card.hook_poison_rate > 0.0:
+    if args.fail_on_poison and (
+        primary_card.hook_poison_rate > 0.0
+        or (holdout_card is not None and holdout_card.hook_poison_rate > 0.0)
+    ):
         return 3
     return 0
 

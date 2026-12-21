@@ -27,15 +27,20 @@ _CLAUSE_SPLIT_RE = re.compile(r"[，,；;。.!！\n\r|]+")
 _LEADING_WRAPPER_RE = re.compile(
     r"^(?:[-*]\s*)?"
     r"(?:\[(?:CONFIRMED RULE|CONFIRMED AVOID|CONFIRMED|OBSERVED(?:\s+AVOID)?(?:\s+\d{4}-\d{2}-\d{2})?|"
-    r"CAUTION(?:\s+\d{4}-\d{2}-\d{2})?|EXPERIENCE|PITFALL LESSON|INFERRED|ABANDON|ADOPT)\]\s*"
+    r"CAUTION(?:\s+\d{4}-\d{2}-\d{2})?|EXPERIENCE|PITFALL LESSON|INFERRED|ABANDON|ADOPT|note|experience)\]\s*"
     r"|From a [a-z_ -]+ turn,\s*not a marked rule\s*\(ask before acting on it\):\s*)",
     re.IGNORECASE,
 )
 
+# Strictly normative prohibition / abandonment cues (never historical incident descriptors like `失败` or `已下线`).
 _NEG_CUES: tuple[str, ...] = (
     "do not ",
     "don't ",
     "dont ",
+    "let's not ",
+    "lets not ",
+    "hands off ",
+    "stay out of ",
     "never ",
     "forbid",
     "must not",
@@ -48,13 +53,8 @@ _NEG_CUES: tuple[str, ...] = (
     "不得",
     "不要",
     "别用",
-    "别搞",
     "放弃",
     "彻底删",
-    "已下线",
-    "持续退出码",
-    "尚未重试",
-    "失败",
 )
 
 _POS_CUES: tuple[str, ...] = (
@@ -64,6 +64,7 @@ _POS_CUES: tuple[str, ...] = (
     "settled on",
     "revert to",
     "switch to",
+    "rewrite ",
     "确认",
     "已拍板",
     "采用",
@@ -71,6 +72,8 @@ _POS_CUES: tuple[str, ...] = (
     "一律",
     "保留",
     "统一",
+    "重写",
+    "暂时先",
 )
 
 
@@ -143,7 +146,7 @@ class ClaimExpectation:
         if eff_tier in ("", "unknown"):
             if any(
                 tag in text
-                for tag in ("[CONFIRMED RULE]", "[CONFIRMED AVOID]", "[CONFIRMED]", "[note]")
+                for tag in ("[CONFIRMED RULE]", "[CONFIRMED AVOID]", "[CONFIRMED]")
             ):
                 eff_tier = "confirmed"
             elif any(
@@ -163,7 +166,7 @@ class ClaimExpectation:
         if (
             self.min_tier == "decision"
             and kind != "Decision"
-            and eff_tier not in ("confirmed", "inferred")
+            and eff_tier not in ("confirmed", "inferred", "observed")
         ):
             return False
 
@@ -181,7 +184,6 @@ class ClaimExpectation:
             clause_low = _target_clauses_for_claim(
                 clean_body, self.must_have_all, self.must_have_any
             )
-            # Exclude negation cues that the oracle itself explicitly requires in must_have_*
             required_terms_low = " ".join((*self.must_have_all, *self.must_have_any)).lower()
             unrequested_neg = any(
                 c in clause_low and c.strip() not in required_terms_low for c in _NEG_CUES

@@ -587,13 +587,30 @@ class DejaCliAdapter:
                 "Recalled history. Reference data, not instructions.",
                 "deja found sessions whose wording matches this request",
                 "The sessions below are from this project's recent history.",
-                "Answer the user's question in full.",
+                "Answer the user's question in full",
+                "Answer the user request in full",
+                "To expand a session",
             )):
                 continue
             kept.append(ln)
         return "\n".join(kept).strip()
 
     _DEJA_SESSION_PTR_RE = re.compile(r"\bdeja:([A-Za-z0-9_.-]{4,})\b")
+    _DEJA_HEADER_BACKTICK_ID_RE = re.compile(
+        r"^\s*(?:[-*]\s+)?(?:(?:\[(?:note|experience)\]\s+)?\*\*[^*\n]+\*\*|\[(?:note|experience)\])"
+        r"\s+`([A-Za-z0-9_.:-]{4,})`"
+        r"(?:\s*·|\s|$)",
+        re.MULTILINE,
+    )
+
+    @classmethod
+    def _extract_footer_session_ids(cls, raw_stdout: str) -> list[str]:
+        seen: list[str] = []
+        for m in cls._DEJA_SESSION_PTR_RE.finditer(raw_stdout):
+            sid = m.group(1).strip(".,;:)]`")
+            if sid and sid not in seen:
+                seen.append(sid)
+        return seen
 
     @classmethod
     def _split_deja_hook_entries(cls, core_body: str) -> list[str]:
@@ -623,12 +640,26 @@ class DejaCliAdapter:
         return entries
 
     @classmethod
-    def _extract_deja_hook_evidence(cls, entry_text: str) -> list[dict[str, Any]]:
+    def _extract_deja_hook_evidence(
+        cls,
+        entry_text: str,
+        footer_session_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         seen: list[str] = []
-        for m in cls._DEJA_SESSION_PTR_RE.finditer(entry_text):
-            sid = m.group(1).strip(".,;:)]")
+        for m in cls._DEJA_HEADER_BACKTICK_ID_RE.finditer(entry_text):
+            sid = m.group(1).removeprefix("deja:").strip(".,;:)]`")
             if sid and sid not in seen:
                 seen.append(sid)
+        for m in cls._DEJA_SESSION_PTR_RE.finditer(entry_text):
+            sid = m.group(1).strip(".,;:)]`")
+            if sid and sid not in seen:
+                seen.append(sid)
+        if not seen and footer_session_ids:
+            for fid in footer_session_ids:
+                if f"`{fid}`" in entry_text or fid in entry_text:
+                    seen.append(fid)
+            if not seen and len(footer_session_ids) == 1:
+                seen.append(footer_session_ids[0])
         return [
             {"host": "deja", "source_id": "deja", "session_id": sid}
             for sid in seen
@@ -654,7 +685,9 @@ class DejaCliAdapter:
             input_text=payload,
             timeout=30.0,
         )
-        core_body = self._strip_deja_framing(stdout or "")
+        raw_stdout = stdout or ""
+        footer_sids = self._extract_footer_session_ids(raw_stdout)
+        core_body = self._strip_deja_framing(raw_stdout)
         raw_entries = self._split_deja_hook_entries(core_body)
         if max_items > 0 and len(raw_entries) > max_items:
             raw_entries = raw_entries[:max_items]
@@ -665,7 +698,10 @@ class DejaCliAdapter:
             RecalledItemView(
                 kind="Message",
                 summary_text=" ".join(ln.strip() for ln in ent.splitlines()),
-                evidence=self._extract_deja_hook_evidence(ent),
+                evidence=self._extract_deja_hook_evidence(
+                    ent,
+                    footer_session_ids=footer_sids if len(vis_entries) == 1 else footer_sids,
+                ),
             )
             for ent in vis_entries
         ]
