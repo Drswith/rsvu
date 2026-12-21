@@ -1,25 +1,33 @@
-//! General `1..=10` multi-turn numbered option selection resolver (`DRS-227` / `DRS-289`).
+//! Multi-turn numbered (`1..=10`) and lettered (`A..=H`) option selection resolver (`DRS-227` / `DRS-289`).
 
 use rsvu_core::TopicKey;
 
 use crate::TurnInput;
 use crate::anchor_extract::extract_deterministic_topic_key;
+use crate::stance_options_letter::{
+    OPT_LETTERS, extract_clause_letter_mask, extract_lettered_option_clause,
+};
 
 const ZH_NUMERALS: [char; 10] = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 const EN_ORDINALS: [&str; 10] = [
     "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
 ];
 
-/// Resolves a colloquial multi-turn option selection (`1..=10`, e.g. `"按第二种改吧"`, `"选第 3 个"`,
-/// `"刚才第三个方案就行"`, `"go with option 4"`) against a recent assistant proposal within `max_span`.
+#[derive(Clone, Copy)]
+enum ChosenOption {
+    Number(usize),
+    Letter(usize),
+}
+
+/// Resolves a colloquial multi-turn option selection (`1..=10` or `A..=H`) against a recent
+/// assistant proposal within `max_span`.
 pub(crate) fn resolve_colloquial_option_choice(
     turns: &[TurnInput],
     idx: usize,
     text: &str,
     max_span: u32,
 ) -> Option<(Option<TopicKey>, String)> {
-    let chosen_idx = parse_unambiguous_affirmative_option(text)?;
-
+    let chosen = parse_unambiguous_affirmative_option(text)?;
     let cur_seq = turns[idx].turn_seq.as_u32();
     for prev in turns[..idx].iter().rev() {
         if cur_seq.saturating_sub(prev.turn_seq.as_u32()) > max_span.min(3) {
@@ -28,9 +36,11 @@ pub(crate) fn resolve_colloquial_option_choice(
         if prev.role != "assistant" {
             continue;
         }
-        if let Some((preamble, clause)) =
-            extract_numbered_option_clause(&prev.redacted_content, chosen_idx)
-        {
+        let extracted = match chosen {
+            ChosenOption::Number(n) => extract_numbered_option_clause(&prev.redacted_content, n),
+            ChosenOption::Letter(li) => extract_lettered_option_clause(&prev.redacted_content, li),
+        };
+        if let Some((preamble, clause)) = extracted {
             let tk = extract_deterministic_topic_key(text, &turns[idx].actions)
                 .or_else(|| extract_deterministic_topic_key(&clause, &[]))
                 .or_else(|| {
@@ -51,12 +61,15 @@ fn is_cjk_number_continuation(ch: char) -> bool {
     )
 }
 
-fn find_bounded_marker_pos(text: &str, marker: &str) -> Option<usize> {
+pub(crate) fn find_bounded_marker_pos(text: &str, marker: &str) -> Option<usize> {
     let last_ch = marker.chars().last()?;
     for (pos, _) in text.match_indices(marker) {
         let after = &text[pos + marker.len()..];
         let next_ch = after.chars().next();
         if last_ch.is_ascii_digit() && next_ch.is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if last_ch.is_ascii_alphabetic() && next_ch.is_some_and(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
         if ZH_NUMERALS.iter().any(|&z| marker.ends_with(z))
@@ -74,10 +87,9 @@ fn parse_leading_index_1_to_10(s: &str) -> Option<(usize, &str)> {
     let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
     if !digits.is_empty() {
         let num = digits.parse::<usize>().ok()?;
-        if (1..=10).contains(&num) {
-            return Some((num, &trimmed[digits.len()..]));
-        }
-        return None;
+        return (1..=10)
+            .contains(&num)
+            .then_some((num, &trimmed[digits.len()..]));
     }
     for (i, &zh) in ZH_NUMERALS.iter().enumerate() {
         if let Some(rest) = trimmed.strip_prefix(zh)
@@ -89,26 +101,25 @@ fn parse_leading_index_1_to_10(s: &str) -> Option<(usize, &str)> {
     None
 }
 
-fn extract_clause_option_mask(clause: &str) -> u16 {
+fn extract_clause_number_mask(clause: &str) -> u16 {
     let mut mask = 0_u16;
-
     const ZH_VERBS: &[&str] = &["按", "选", "用", "采用", "定", "就", "走", ""];
     const ZH_DEICTICS: &[&str] = &["", "刚才", "上面", "前面", "你说的"];
     const ZH_CLASSIFIERS: &[char] = &['种', '个', '套', '条', '项'];
 
     for &verb in ZH_VERBS {
         for &deic in ZH_DEICTICS {
-            let need_explicit_verb = verb.is_empty() && deic.is_empty();
+            let need_affirm = verb.is_empty() && deic.is_empty();
             let p_di = format!("{verb}{deic}第");
             for (pos, _) in clause.match_indices(&p_di) {
                 let rest = &clause[pos + p_di.len()..];
                 if let Some((num, after_num)) = parse_leading_index_1_to_10(rest) {
                     let after_trim = after_num.trim_start();
                     let has_clf = ZH_CLASSIFIERS.iter().any(|&c| after_trim.starts_with(c));
-                    let has_tail_affirm = ["就行", "就可以", "吧", "好了", "方案"]
+                    let has_affirm = ["就行", "就可以", "吧", "好了", "方案"]
                         .iter()
                         .any(|a| after_trim.contains(a));
-                    if has_clf && (!need_explicit_verb || has_tail_affirm) {
+                    if has_clf && (!need_affirm || has_affirm) {
                         mask |= 1_u16 << num;
                     }
                 }
@@ -157,11 +168,10 @@ fn extract_clause_option_mask(clause: &str) -> u16 {
             }
         }
     }
-
     mask
 }
 
-fn parse_unambiguous_affirmative_option(text: &str) -> Option<usize> {
+fn parse_unambiguous_affirmative_option(text: &str) -> Option<ChosenOption> {
     const CLAUSE_NEGATIONS: &[&str] = &[
         "do not",
         "don't",
@@ -225,20 +235,30 @@ fn parse_unambiguous_affirmative_option(text: &str) -> Option<usize> {
         normalized = normalized.replace(sep, "; ");
     }
 
-    let mut chosen_mask = 0_u16;
+    let mut num_mask = 0_u16;
+    let mut let_mask = 0_u16;
     for raw_clause in normalized.split([',', '，', ';', '；', '。', '\n', '\r', '！']) {
         let clause = raw_clause.trim();
         if clause.is_empty() || CLAUSE_NEGATIONS.iter().any(|n| clause.contains(n)) {
             continue;
         }
-        chosen_mask |= extract_clause_option_mask(clause);
+        num_mask |= extract_clause_number_mask(clause);
+        let_mask |= extract_clause_letter_mask(clause);
     }
 
-    if chosen_mask.count_ones() != 1 {
-        return None;
+    if num_mask.count_ones() == 1 {
+        let idx = num_mask.trailing_zeros() as usize;
+        if (1..=10).contains(&idx) {
+            return Some(ChosenOption::Number(idx));
+        }
     }
-    let idx = chosen_mask.trailing_zeros() as usize;
-    (1..=10).contains(&idx).then_some(idx)
+    if num_mask == 0 && let_mask.count_ones() == 1 {
+        let idx = let_mask.trailing_zeros() as usize;
+        if idx < OPT_LETTERS.len() {
+            return Some(ChosenOption::Letter(idx));
+        }
+    }
+    None
 }
 
 fn option_markers_for(n: usize) -> Vec<String> {
@@ -260,13 +280,11 @@ fn option_markers_for(n: usize) -> Vec<String> {
     ]
 }
 
-fn find_markdown_list_item_pos(text: &str, n: usize) -> Option<usize> {
-    let prefixes = [
-        format!("{n}."),
-        format!("{n})"),
-        format!("({n})"),
-        format!("{n}、"),
-    ];
+pub(crate) fn find_markdown_list_item_pos(
+    text: &str,
+    prefixes: &[String],
+    digit_guard: bool,
+) -> Option<usize> {
     let mut offset = 0_usize;
     for raw_line in text.split_inclusive('\n') {
         let ws_bytes = raw_line.len() - raw_line.trim_start().len();
@@ -275,12 +293,25 @@ fn find_markdown_list_item_pos(text: &str, n: usize) -> Option<usize> {
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .unwrap_or(trimmed);
-        let bullet_delta = trimmed.len() - body.len();
-        for p in &prefixes {
-            if let Some(after) = body.strip_prefix(p.as_str())
-                && !after.chars().next().is_some_and(|c| c.is_ascii_digit())
-            {
-                return Some(offset + ws_bytes + bullet_delta);
+        let clean = body.strip_prefix("**").unwrap_or(body);
+        let delta = ws_bytes + (trimmed.len() - clean.len());
+        for p in prefixes {
+            if let Some(after) = clean.strip_prefix(p.as_str()) {
+                let after_bold = after.strip_prefix("**").unwrap_or(after);
+                let bad_next = if digit_guard {
+                    after_bold
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit())
+                } else {
+                    after_bold
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                };
+                if !bad_next {
+                    return Some(offset + delta);
+                }
             }
         }
         offset += raw_line.len();
@@ -293,7 +324,13 @@ fn find_option_start(text: &str, n: usize) -> Option<usize> {
         .into_iter()
         .filter_map(|m| find_bounded_marker_pos(text, &m))
         .min();
-    match (inline, find_markdown_list_item_pos(text, n)) {
+    let list_p = [
+        format!("{n}."),
+        format!("{n})"),
+        format!("({n})"),
+        format!("{n}、"),
+    ];
+    match (inline, find_markdown_list_item_pos(text, &list_p, true)) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
@@ -309,8 +346,6 @@ fn extract_numbered_option_clause(asst_text: &str, option_num: usize) -> Option<
         .filter_map(|n| find_option_start(asst_text, n))
         .min()
         .unwrap_or(0);
-    let preamble = &asst_text[..preamble_end];
-
     let start = find_option_start(asst_text, option_num)?;
     let tail = &asst_text[start..];
     let mut end = tail.len();
@@ -320,14 +355,7 @@ fn extract_numbered_option_clause(asst_text: &str, option_num: usize) -> Option<
         }
     }
     for next_n in (option_num + 1)..=10 {
-        for nm in option_markers_for(next_n) {
-            if let Some(pos) = find_bounded_marker_pos(tail, &nm)
-                && pos > 0
-            {
-                end = end.min(pos);
-            }
-        }
-        if let Some(pos) = find_markdown_list_item_pos(tail, next_n)
+        if let Some(pos) = find_option_start(tail, next_n)
             && pos > 0
         {
             end = end.min(pos);
@@ -343,5 +371,5 @@ fn extract_numbered_option_clause(asst_text: &str, option_num: usize) -> Option<
     let cleaned = tail[..end]
         .trim()
         .trim_end_matches(['，', ',', ';', '；', '.']);
-    (cleaned.chars().count() >= 5).then(|| (preamble, cleaned.to_owned()))
+    (cleaned.chars().count() >= 4).then(|| (&asst_text[..preamble_end], cleaned.to_owned()))
 }

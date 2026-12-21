@@ -25,6 +25,10 @@ const APPROVAL_HOLD_CUES: &[&str] = &[
     "尚未确认",
     "未确认",
     "未拍板",
+    "才算",
+    "才算数",
+    "才作数",
+    "审批",
     "pending approval",
     "needs approval",
 ];
@@ -40,7 +44,6 @@ const SETTLEMENT_OR_REVISION_CUES: &[&str] = &[
     "以后都照",
     "改成",
     "改用",
-    "换成",
     "切到",
     "切换到",
     "挪到",

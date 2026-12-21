@@ -1,4 +1,4 @@
-//! Bounded SQLite readers for cross-project / recent / forgotten-session recall (`DRS-213`).
+//! Bounded SQLite readers for cross-project / recent / forgotten-session recall (`DRS-213` / `DRS-289`).
 
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -9,6 +9,7 @@ use rsvu_core::{
 };
 
 use crate::model::{ConfirmationState, DecisionScope, EvidencePointer, RecalledDecision};
+use crate::promote_store::is_user_confirmed_host;
 use crate::search_fts::map_fts_sql_err;
 
 const CROSS_PROJECT_DECISION_LIMIT: i64 = 512;
@@ -29,6 +30,28 @@ pub(crate) type MsgRowTuple = (
     String,
     String,
 );
+
+pub(crate) fn query_repo_max_created_at(
+    conn: &Connection,
+    repo_id: &RepoId,
+    allow_cross_project: bool,
+) -> Result<i64, RsvuError> {
+    if allow_cross_project {
+        conn.query_row(
+            "SELECT COALESCE(MAX(created_at), 0) FROM messages",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_fts_sql_err("recall_global_max_ts", e))
+    } else {
+        conn.query_row(
+            "SELECT COALESCE(MAX(created_at), 0) FROM messages WHERE repo_id = ?1",
+            params![repo_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| map_fts_sql_err("recall_repo_max_ts", e))
+    }
+}
 
 pub(crate) fn load_scoped_recall_decisions(
     conn: &Connection,
@@ -145,12 +168,14 @@ pub(crate) fn load_bounded_cross_project_decisions(
         } else {
             ConfirmationState::Inferred
         };
+        let user_confirmed = evidence.iter().any(|ev| is_user_confirmed_host(&ev.host));
         let (polarity, clean_summary) =
             crate::query_cache::decode_stored_summary_polarity(raw_summary);
         let dec = RecalledDecision {
             decision_id: did,
             scope: d_scope,
             confirmation,
+            user_confirmed,
             polarity,
             topic_key: tk_opt
                 .as_deref()

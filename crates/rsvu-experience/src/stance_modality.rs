@@ -1,38 +1,30 @@
-//! Structural modality, temporal/conditional lifecycle downgrade, scoped-exception, and
-//! implicit replacement classifiers for experience extraction (`DRS-289`).
+//! Compositional modality, ephemeral task guards, scoped-carveout, and replacement classifiers (`DRS-289`).
 
-const HEDGING_MARKERS: &[&str] = &[
-    "倾向",
-    "偏向",
+pub(crate) use crate::stance_deadline::{has_expired_temporal_bound, is_time_or_condition_bounded};
+
+const HEDGING_OR_DEFERRED_MARKERS: &[&str] = &[
     "个人觉得",
     "初步想法",
-    "暂定想法",
-    "lean toward",
-    "leaning toward",
-    "personally prefer",
-    "tentatively ",
-];
-
-const DEFERRED_DECISION_MARKERS: &[&str] = &[
-    "周会再",
-    "会上再",
-    "开会再",
-    "讨论后再",
-    "评审后再",
-    "对齐后再",
-    "先别动",
     "暂不动",
     "先不动",
     "先不改",
+    "暂缓",
     "待定",
     "还没定",
     "尚未定",
-    "没拍板",
-    "点头才",
-    "审批通过才",
     "待审批",
-    "等审批",
-    "走完审批",
+    "再定",
+    "再拍板",
+    "再决定",
+    "再议",
+    "后再说",
+    "讨论再",
+    "评审再",
+    "开会再",
+    "leaning toward",
+    "lean toward",
+    "personally prefer",
+    "tentatively ",
     "wait until ",
     "decide later",
     "hold off",
@@ -43,10 +35,6 @@ const DEFERRED_DECISION_MARKERS: &[&str] = &[
 ];
 
 const EPHEMERAL_DEMO_MARKERS: &[&str] = &[
-    "只限这次",
-    "仅限这次",
-    "只限本次",
-    "仅限本次",
     "用于演示",
     "临时跳过",
     "先跳过",
@@ -57,108 +45,73 @@ const EPHEMERAL_DEMO_MARKERS: &[&str] = &[
     "temporarily skip",
 ];
 
-const TIME_OR_CONDITION_WINDOW_MARKERS: &[&str] = &[
-    "这个月",
-    "本月",
-    "这周先",
-    "本周",
-    "下周前",
-    "月底前",
-    "发版前",
-    "上线前",
-    "迁移期间",
-    "过渡期",
-    "暂时先",
-    "先临时",
-    "临时先",
-    "阶段性",
-    "this month",
-    "this week",
-    "for now",
-    "temporarily ",
-    "until ",
-    "during migration",
-];
-
-const SCOPED_EXCEPTION_MARKERS: &[&str] = &[
-    "例外",
+const SCOPED_CARVEOUT_MARKERS: &[&str] = &[
     "除外",
-    "唯独",
     "特例",
     "白名单",
-    "单独豁免",
-    "但对",
-    "except ",
-    "exception",
+    "豁免",
+    "不在此限",
+    "except for ",
+    "except when ",
+    "except in ",
+    "exempt from ",
+    "is exempt",
+    "are exempt",
     "special case",
-    "exempt ",
+    "carve-out",
 ];
 
-const EXPLORATORY_TRIAL_MARKERS: &[&str] = &[
-    "试试",
-    "试一下",
-    "看看",
-    "看下",
-    "测一下",
-    "验证看看",
-    "try ",
-    "test if ",
-];
-
-const ROUTINE_STATE_MUTATION_NOUNS: &[&str] = &["状态", "流转"];
-
-const IMPLICIT_REPLACEMENT_VERBS: &[&str] = &[
-    "换成",
+const MODULE_REPLACEMENT_VERBS: &[&str] = &[
     "换用",
     "改用",
     "切到",
     "切换到",
     "切回",
-    "改走",
     "迁到",
     "迁移到",
     "挪到",
     "改到",
+    "重构为",
     "switch to ",
-    "replace with ",
     "migrate to ",
+    "standardize on ",
+    "replace with ",
 ];
 
-/// Disambiguates `"确认一下"` between interrogative/uncertain checks (trap) and declarative rule confirmations.
+/// Detects unmarked Chinese/English interrogative checks compositionally from inquiry verbs + interrogative particles.
 #[must_use]
-pub(crate) fn has_interrogative_confirm_check(text: &str) -> bool {
+pub(crate) fn has_unmarked_interrogative_clause(text: &str) -> bool {
     let lower = text.to_lowercase();
-    if !lower.contains("确认一下") {
-        return false;
-    }
-    let trimmed = text.trim_end();
-    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+    if lower.contains("check whether ") || lower.contains("check if ") {
         return true;
     }
-    for (pos, _) in lower.match_indices("确认一下") {
-        let tail = &lower[pos + "确认一下".len()..];
-        let clause_tail = tail
-            .split(['。', '；', ';', '\n', '\r'])
-            .next()
-            .unwrap_or(tail)
-            .trim_start();
-        if clause_tail.starts_with('：') || clause_tail.starts_with(':') {
-            continue;
-        }
-        let interrogative_cues = [
-            "是不是",
-            "是否",
-            "能否",
-            "能不能",
-            "可不可以",
-            "要不要",
-            "对不对",
-            "对吗",
-            "行不行",
-            "吗",
-            "么",
-        ];
-        if interrogative_cues.iter().any(|c| clause_tail.contains(c)) {
+    let has_cjk_check = has_tentative_down_verb(&lower);
+    if !has_cjk_check {
+        return false;
+    }
+    [
+        "是不是",
+        "是否",
+        "能否",
+        "能不能",
+        "可不可以",
+        "要不要",
+        "对不对",
+        "行不行",
+    ]
+    .iter()
+    .any(|q| lower.contains(q))
+}
+
+fn has_tentative_down_verb(lower: &str) -> bool {
+    for (pos, _) in lower.match_indices('下') {
+        let before = &lower[..pos];
+        let stem = before.strip_suffix('一').unwrap_or(before);
+        if stem
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, '认' | '对' | '看' | '问' | '查'))
+        {
             return true;
         }
     }
@@ -169,108 +122,95 @@ pub(crate) fn has_interrogative_confirm_check(text: &str) -> bool {
 #[must_use]
 pub(crate) fn has_hedging_or_deferred_decision(text: &str) -> bool {
     let lower = text.to_lowercase();
-    if HEDGING_MARKERS.iter().any(|m| lower.contains(m))
-        || DEFERRED_DECISION_MARKERS.iter().any(|m| lower.contains(m))
-    {
-        return true;
-    }
-    for raw_clause in lower.split([',', '，', ';', '；', '。', '.', '\n', '\r']) {
-        let clause = raw_clause.trim();
-        if let Some(pos) = clause.find('等') {
-            let after = &clause[pos + '等'.len_utf8()..];
-            if ["再定", "再拍板", "再决定", "再议", "再改", "后再说"]
-                .iter()
-                .any(|tail| after.contains(tail))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    HEDGING_OR_DEFERRED_MARKERS
+        .iter()
+        .any(|m| lower.contains(m))
 }
 
-/// Returns true when a message describes a one-off demo/debug bypass that must never become a stored decision.
+/// Returns true when a message describes a one-off demo bypass, immediate bug-fix deadline urgency,
+/// or a local symbol rename instruction.
 #[must_use]
 pub(crate) fn is_one_shot_ephemeral_bypass(text: &str) -> bool {
     let lower = text.to_lowercase();
     if EPHEMERAL_DEMO_MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
-    let has_delete_after = lower.contains("完就删")
-        || lower.contains("后就删")
-        || lower.contains("完即删")
-        || lower.contains("结束就删");
-    let has_narrow_scope = lower.contains("只限")
-        || lower.contains("仅限")
-        || lower.contains("这次")
-        || lower.contains("本次")
-        || lower.contains("临时");
-    has_delete_after && has_narrow_scope
+    let has_only_this_time = (lower.contains("只限") || lower.contains("仅限"))
+        && (lower.contains("这次") || lower.contains("本次"));
+    let has_delete_after = lower.contains("就删")
+        && (lower.contains("只限") || lower.contains("仅限") || lower.contains("临时"));
+    if has_only_this_time || has_delete_after {
+        return true;
+    }
+    is_ephemeral_task_urgency(&lower) || is_one_shot_code_edit_instruction(&lower)
 }
 
-/// Returns true when a directive is bounded to a temporary time window or transitional expiry condition,
-/// requiring downgrade to `ConfirmationState::Inferred` rather than permanent `Confirmed` status.
-#[must_use]
-pub(crate) fn is_time_or_condition_bounded(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    if TIME_OR_CONDITION_WINDOW_MARKERS
+fn is_ephemeral_task_urgency(lower: &str) -> bool {
+    let has_immediate_deadline = ["今天", "今晚", "马上", "尽快", "today", "tonight", "asap"]
         .iter()
-        .any(|m| lower.contains(m))
-    {
+        .any(|d| lower.contains(d));
+    let has_cjk_done = lower.char_indices().any(|(i, ch)| {
+        matches!(ch, '完' | '好')
+            && lower[..i]
+                .chars()
+                .last()
+                .is_some_and(|v| matches!(v, '修' | '改' | '做' | '写' | '查'))
+    });
+    let has_task_done = has_cjk_done
+        || lower.contains("搞定")
+        || lower.contains("fix ")
+        || lower.contains("finish ");
+    if has_immediate_deadline && has_task_done {
         return true;
     }
-    if lower.contains("完就删")
-        || lower.contains("后就删")
-        || lower.contains("完就撤")
-        || lower.contains("再切回")
-    {
-        return true;
-    }
-    for prefix in ["等", "待"] {
-        for (pos, _) in lower.match_indices(prefix) {
-            let after = &lower[pos + prefix.len()..];
-            let clause = after
-                .split(['。', '；', ';', '\n', '\r'])
-                .next()
-                .unwrap_or(after);
-            if ["跑完", "迁完", "切完", "验证完", "上线后", "稳定后"]
-                .iter()
-                .any(|c| clause.contains(c))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    (lower.contains("线上 bug") || lower.contains("这个 bug") || lower.contains("this bug"))
+        && has_task_done
 }
 
-/// Returns true when a statement carves out a narrow exception rather than overturning the general rule.
+fn is_one_shot_code_edit_instruction(lower: &str) -> bool {
+    let has_universal_scope = [
+        "以后", "一律", "统一", "所有", "全局", "禁止", "严禁", "不得", "always", "never", "all ",
+    ]
+    .iter()
+    .any(|u| lower.contains(u));
+    if has_universal_scope {
+        return false;
+    }
+    if lower.contains("变量") || lower.contains("variable ") || lower.contains("rename ") {
+        return true;
+    }
+    lower.char_indices().any(|(i, ch)| {
+        ch == '名'
+            && ["参数", "字段", "函数", "方法"]
+                .iter()
+                .any(|p| lower[..i].ends_with(p))
+    })
+}
+
+/// Returns true when a statement carves out a narrow exemption rather than overturning the general rule.
 #[must_use]
 pub(crate) fn is_scoped_exception_claim(text: &str) -> bool {
     let lower = text.to_lowercase();
-    SCOPED_EXCEPTION_MARKERS.iter().any(|m| lower.contains(m))
+    SCOPED_CARVEOUT_MARKERS.iter().any(|m| lower.contains(m))
 }
 
-/// Detects schedule/slot shift expressions (e.g. moving a recurring task to a weekday/window)
-/// structurally without enumerating per-weekday literals.
+/// Detects schedule/slot shift expressions structurally without enumerating per-weekday literals.
 #[must_use]
 pub(crate) fn has_schedule_shift_verb(lower: &str) -> bool {
-    for verb in ["挪到", "挪至", "挪", "改到", "改在", "定在"] {
+    for verb in ["挪到", "改到", "定在"] {
         for (pos, _) in lower.match_indices(verb) {
             let rest = lower[pos + verb.len()..].trim_start();
-            if rest.starts_with("周")
+            if rest.starts_with(['周', '每'])
                 || rest.starts_with("星期")
-                || rest.starts_with("礼拜")
-                || rest.starts_with("每")
                 || rest.starts_with("凌晨")
-                || rest.starts_with("夜间")
             {
                 return true;
             }
         }
     }
-    for (pos, _) in lower.match_indices('改') {
-        let rest = &lower[pos + '改'.len_utf8()..];
+    for (pos, _) in lower.match_indices(['挪', '改']) {
+        let ch_len = lower[pos..].chars().next().map_or(0, char::len_utf8);
+        let rest = lower[pos + ch_len..].trim_start();
         if rest.starts_with('周') || rest.starts_with("星期") {
             return true;
         }
@@ -278,56 +218,88 @@ pub(crate) fn has_schedule_shift_verb(lower: &str) -> bool {
     false
 }
 
-/// Detects colloquial technical replacement directives (`"别搞 X 了，直接换成 Y"`, `"切到 Z"`)
-/// while excluding exploratory trials (`"试试"`) and routine business state transitions (`"状态...改为"`).
+/// Detects architectural/module rewrite & replacement directives while excluding exploratory trials,
+/// routine business state transitions, and one-off local identifier renames.
 #[must_use]
 pub(crate) fn has_implicit_replacement_directive(
     lower: &str,
     clause_negated: impl Fn(&str, usize) -> bool,
 ) -> bool {
-    if EXPLORATORY_TRIAL_MARKERS.iter().any(|m| lower.contains(m))
-        || ROUTINE_STATE_MUTATION_NOUNS
-            .iter()
-            .any(|n| lower.contains(n))
-        || lower.contains("暂时放弃")
-        || lower.contains("放弃方案")
-        || lower.contains("曾放弃")
+    if [
+        "试试",
+        "看看",
+        "try ",
+        "test if ",
+        "状态",
+        "流转",
+        "放弃方案",
+        "暂时放弃",
+        "曾放弃",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+        || has_tentative_down_verb(lower)
+        || is_one_shot_code_edit_instruction(lower)
     {
         return false;
     }
-    if has_schedule_shift_verb(lower) {
+    if has_schedule_shift_verb(lower) || has_structural_rewrite_directive(lower, &clause_negated) {
         return true;
     }
-    let has_drop_lead = [
-        "别搞",
-        "别用",
-        "不用",
-        "放弃",
-        "停用",
-        "stop using ",
-        "drop ",
-    ]
-    .iter()
-    .any(|d| lower.contains(d));
+    let has_drop_lead = ["别用", "不用", "放弃", "停用", "stop using ", "drop "]
+        .iter()
+        .any(|d| lower.contains(d));
     for raw_clause in lower.split([',', '，', ';', '；', '。', '.', '!', '！', '\n', '\r']) {
         let clause = raw_clause.trim();
         if clause.is_empty() {
             continue;
         }
-        for &verb in IMPLICIT_REPLACEMENT_VERBS {
+        for &verb in MODULE_REPLACEMENT_VERBS {
             for (pos, _) in clause.match_indices(verb) {
                 if clause_negated(clause, pos) {
                     continue;
                 }
                 let tail = clause[pos + verb.len()..].trim();
-                let tail_chars = tail.chars().count();
-                if tail_chars >= 2
+                if tail.chars().count() >= 2
                     && (has_drop_lead
-                        || verb != "改到" && verb != "挪到"
+                        || (verb != "改到" && verb != "挪到")
                         || tail.chars().any(|c| c.is_ascii_alphanumeric() || c == '/'))
                 {
                     return true;
                 }
+            }
+        }
+    }
+    false
+}
+
+fn has_structural_rewrite_directive(
+    lower: &str,
+    clause_negated: &impl Fn(&str, usize) -> bool,
+) -> bool {
+    for raw_clause in lower.split([',', '，', ';', '；', '。', '.', '!', '！', '\n', '\r']) {
+        let clause = raw_clause.trim();
+        if let Some(rw_pos) = clause.find("重写")
+            && !clause_negated(clause, rw_pos)
+            && let Some(use_pos) = clause[..rw_pos].rfind('用')
+            && !clause_negated(clause, use_pos)
+            && clause[use_pos + '用'.len_utf8()..rw_pos]
+                .trim()
+                .chars()
+                .count()
+                >= 2
+        {
+            return true;
+        }
+        if let Some(pos) = clause.find("rewrite ")
+            && !clause_negated(clause, pos)
+        {
+            let tail = &clause[pos + "rewrite ".len()..];
+            if [" in ", " with ", " using "]
+                .iter()
+                .any(|prep| tail.contains(prep))
+            {
+                return true;
             }
         }
     }
