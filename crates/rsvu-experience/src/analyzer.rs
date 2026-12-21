@@ -3,10 +3,8 @@
 use rsvu_core::{ByteOffset, MessageId, RuleVersion, TurnSeq};
 
 use crate::action_eval::{evaluate_command_actions, has_reverted_edit_in_span};
-use crate::anchor_extract::{
-    compact_claim, extract_deterministic_topic_key, find_related_qa_symbol,
-    resolve_anaphor_topic_key,
-};
+use crate::anchor_anaphor::{find_related_qa_symbol, resolve_anaphor_topic_key};
+use crate::anchor_extract::{compact_claim, extract_deterministic_topic_key};
 use crate::model::{CandidatePolarity, ConfirmationState, ExtractedCandidate, WindowBudget};
 use crate::stance_modality::{is_scoped_exception_claim, is_time_or_condition_bounded};
 use crate::stance_rules::{
@@ -88,9 +86,6 @@ pub fn truncate_tool_output(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Extracts experience candidates for turns with `turn_seq >= emit_from_seq`.
-///
-/// `turns` may include lookahead turns up to `latest_seq` so multi-turn command retries and
-/// edit reverts within `budget.max_candidate_span_turns` are resolved accurately.
 ///
 /// # Examples
 /// ```
@@ -179,7 +174,7 @@ pub fn analyze_turn_slice(
                     ConfirmationState::Confirmed
                 },
                 polarity: CandidatePolarity::Adopt,
-                confidence: if bounded { 84 } else { 92 },
+                confidence: if bounded { 78 } else { 84 },
                 topic_key: opt_topic,
                 claim_text: compact_claim(&opt_claim),
                 created_at: turn.created_at,

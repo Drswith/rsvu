@@ -14,7 +14,8 @@ use rsvu_storage::StoragePool;
 use crate::legacy_import_sql::{ImportedEntry, upsert_imported_entry_in_tx};
 use crate::model::{CandidatePolarity, DEFAULT_RULE_VERSION_NUM, RecalledDecision};
 use crate::note_sql::bump_note_scope_version;
-use crate::note_store::{NoteScopeKind, USER_NOTE_HOST, parse_note_topic_key};
+use crate::note_store::{NoteScopeKind, USER_NOTE_HOST};
+use crate::promote_query::{collect_evidence_for_decisions_in_tx, find_target_decisions_in_tx};
 use crate::query_cache::decode_stored_summary_polarity;
 use crate::recall_format::format_unix_utc_timestamp;
 use crate::topic_merge::map_tx_err;
@@ -39,9 +40,11 @@ pub fn is_user_confirmed_host(host: &str) -> bool {
 /// Returns true when a recalled decision carries at least one explicit user-confirmed evidence pointer.
 #[must_use]
 pub fn is_user_confirmed_decision(dec: &RecalledDecision) -> bool {
-    dec.evidence
-        .iter()
-        .any(|ev| is_user_confirmed_host(&ev.host))
+    dec.user_confirmed
+        || dec
+            .evidence
+            .iter()
+            .any(|ev| is_user_confirmed_host(&ev.host))
 }
 
 /// Target lifecycle disposition requested by `rsvu promote --state <confirmed|rejected>`.
@@ -82,7 +85,7 @@ impl PromoteTargetState {
 pub struct PromoteDecisionRequest {
     /// Explicit caller working directory.
     pub cwd: PathBuf,
-    /// Target `decision_id` (exact or `>= 8`-char prefix) or `TopicKey` (`path:...`, `rule:...`).
+    /// Target `decision_id` (exact or unambiguous `>= 8`-char ID prefix) or unique `TopicKey`.
     pub target: String,
     /// Target user disposition (`Confirmed` vs `Rejected`).
     pub target_state: PromoteTargetState,
@@ -101,9 +104,12 @@ pub struct PromoteDecisionReport {
     pub state: String,
     /// Applied polarity (`"adopt"` or `"abandon"`).
     pub polarity: String,
+    /// Preserved visibility scope (`"repo"` or `"worktree"`).
+    #[serde(default)]
+    pub scope_kind: String,
     /// Repository ID.
     pub repo_id: RepoId,
-    /// Worktree ID.
+    /// Effective Worktree ID.
     pub worktree_id: WorktreeId,
     /// Optional preserved topic anchor.
     pub topic_key: Option<TopicKey>,
@@ -121,17 +127,19 @@ pub fn format_promote_human(rep: &PromoteDecisionReport) -> String {
         .as_ref()
         .map_or_else(String::new, |t| format!(" topic={}", t.as_str()));
     format!(
-        "Updated decision {} -> state={} polarity={} [affected={}, ts=\"{}\"{topic}]: {}\n",
+        "Updated decision {} -> state={} polarity={} scope={} [affected={}, ts=\"{}\"{topic}]: {}\n",
         rep.decision_id,
         rep.state,
         rep.polarity,
+        rep.scope_kind,
         rep.affected_decision_ids.join(","),
         format_unix_utc_timestamp(rep.updated_at),
         rep.summary_text,
     )
 }
 
-/// Promotes an auto-extracted observation to user-confirmed authority or revokes it permanently.
+/// Promotes a single unambiguous observation to user-confirmed authority or revokes it permanently,
+/// strictly preserving its original `repo` vs `worktree` isolation scope (`AGENTS.md` §1.2).
 pub fn promote_decision(
     pool: &StoragePool,
     exclusion: &ExclusionPolicy,
@@ -171,10 +179,38 @@ pub fn promote_decision(
                 reason: format!("no active decision matching '{target}' in current project scope"),
             });
         }
+        if matched.len() > 1 {
+            let preview = matched
+                .iter()
+                .take(5)
+                .map(|m| m.decision_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(RsvuError::InvalidDomainValue {
+                field: "target",
+                reason: format!(
+                    "ambiguous target '{target}' matches {} active decisions ({preview}); specify a unique decision_id",
+                    matched.len()
+                ),
+            });
+        }
 
-        let affected_ids: Vec<String> = matched.iter().map(|m| m.0.clone()).collect();
         let primary = &matched[0];
-        let (inferred_pol, clean_body) = decode_stored_summary_polarity(primary.2.clone());
+        let preserved_scope = if primary.scope_kind == "worktree" {
+            NoteScopeKind::Worktree
+        } else {
+            NoteScopeKind::Repo
+        };
+        let eff_worktree_id = match (preserved_scope, primary.worktree_id.as_deref()) {
+            (NoteScopeKind::Worktree, Some(wt_raw)) => {
+                WorktreeId::parse(wt_raw).unwrap_or_else(|_| scope.worktree_id.clone())
+            }
+            _ => scope.worktree_id.clone(),
+        };
+
+        let affected_ids = vec![primary.decision_id.clone()];
+        let (inferred_pol, clean_body) =
+            decode_stored_summary_polarity(primary.summary_text.clone());
         let final_pol = req.polarity_override.unwrap_or(inferred_pol);
         let (redacted_cow, _) = redactor.redact(&clean_body);
         let clean_redacted = redacted_cow.into_owned();
@@ -183,7 +219,7 @@ pub fn promote_decision(
             CandidatePolarity::Abandon => format!("[ABANDON] {clean_redacted}"),
         };
 
-        let topic_str = match primary.1.as_deref() {
+        let topic_str = match primary.topic_key.as_deref() {
             Some(tk) => tk.to_owned(),
             None => {
                 let h =
@@ -195,9 +231,10 @@ pub fn promote_decision(
 
         let seed = sha256_parts(&[
             scope.repo_id.as_str().as_bytes(),
-            scope.worktree_id.as_str().as_bytes(),
+            eff_worktree_id.as_str().as_bytes(),
+            preserved_scope.as_str().as_bytes(),
             req.target_state.as_str().as_bytes(),
-            affected_ids.join(",").as_bytes(),
+            primary.decision_id.as_bytes(),
             now_unix.to_string().as_bytes(),
         ]);
         let short_id = &seed[..16];
@@ -219,9 +256,9 @@ pub fn promote_decision(
                 message_id: &message_id,
                 decision_id: &ov_decision_id,
                 topic_key: &topic_str,
-                scope_kind: "repo",
+                scope_kind: preserved_scope.as_str(),
                 repo_id: &scope.repo_id,
-                worktree_id: &scope.worktree_id,
+                worktree_id: &eff_worktree_id,
                 subpath: scope.subpath.as_deref(),
                 scope_path: Some(req.cwd.as_path()),
                 byte_offset: 0,
@@ -244,16 +281,14 @@ pub fn promote_decision(
 
         match req.target_state {
             PromoteTargetState::Confirmed => {
-                for old_id in &affected_ids {
-                    if old_id != &ov_decision_id {
-                        tx.execute(
-                            "UPDATE decisions
-                             SET status = 'superseded', superseded_by = ?1, valid_until = ?2
-                             WHERE decision_id = ?3",
-                            params![&ov_decision_id, now_unix, old_id],
-                        )
-                        .map_err(map_tx_err)?;
-                    }
+                if primary.decision_id != ov_decision_id {
+                    tx.execute(
+                        "UPDATE decisions
+                         SET status = 'superseded', superseded_by = ?1, valid_until = ?2
+                         WHERE decision_id = ?3",
+                        params![&ov_decision_id, now_unix, &primary.decision_id],
+                    )
+                    .map_err(map_tx_err)?;
                 }
             }
             PromoteTargetState::Rejected => {
@@ -268,19 +303,17 @@ pub fn promote_decision(
                     ],
                 )
                 .map_err(map_tx_err)?;
-                for old_id in &affected_ids {
-                    tx.execute(
-                        "UPDATE decisions
-                         SET status = 'revoked', superseded_by = ?1, valid_until = ?2
-                         WHERE decision_id = ?3",
-                        params![&ov_decision_id, now_unix, old_id],
-                    )
-                    .map_err(map_tx_err)?;
-                }
+                tx.execute(
+                    "UPDATE decisions
+                     SET status = 'revoked', superseded_by = ?1, valid_until = ?2
+                     WHERE decision_id = ?3",
+                    params![&ov_decision_id, now_unix, &primary.decision_id],
+                )
+                .map_err(map_tx_err)?;
             }
         }
 
-        bump_note_scope_version(&tx, NoteScopeKind::Repo, &scope.repo_id, &scope.worktree_id)?;
+        bump_note_scope_version(&tx, preserved_scope, &scope.repo_id, &eff_worktree_id)?;
         tx.commit().map_err(map_tx_err)?;
 
         Ok(PromoteDecisionReport {
@@ -291,98 +324,12 @@ pub fn promote_decision(
                 CandidatePolarity::Adopt => "adopt".to_owned(),
                 CandidatePolarity::Abandon => "abandon".to_owned(),
             },
+            scope_kind: preserved_scope.as_str().to_owned(),
             repo_id: scope.repo_id,
-            worktree_id: scope.worktree_id,
+            worktree_id: eff_worktree_id,
             topic_key: parsed_topic,
             summary_text: clean_redacted,
             updated_at: now_unix,
         })
     })
-}
-
-fn find_target_decisions_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    repo_id: &RepoId,
-    worktree_id: &WorktreeId,
-    target: &str,
-) -> Result<Vec<(String, Option<String>, String)>, RsvuError> {
-    let mut by_id = tx
-        .prepare(
-            "SELECT decision_id, topic_key, summary_text
-             FROM decisions
-             WHERE repo_id = ?1 AND status = 'active'
-               AND (scope_kind = 'repo' OR (scope_kind = 'worktree' AND worktree_id = ?2))
-               AND (decision_id = ?3 OR (LENGTH(?3) >= 8 AND decision_id LIKE ?4))
-             ORDER BY valid_from DESC, decision_id ASC",
-        )
-        .map_err(map_tx_err)?;
-    let prefix_pat = format!("{target}%");
-    let id_rows: Vec<(String, Option<String>, String)> = by_id
-        .query_map(
-            params![repo_id.as_str(), worktree_id.as_str(), target, prefix_pat],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .map_err(map_tx_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_tx_err)?;
-    if !id_rows.is_empty() {
-        return Ok(id_rows);
-    }
-
-    let Ok(parsed_tk) = parse_note_topic_key(target) else {
-        return Ok(Vec::new());
-    };
-    let mut by_tk = tx
-        .prepare(
-            "SELECT decision_id, topic_key, summary_text
-             FROM decisions
-             WHERE repo_id = ?1 AND status = 'active'
-               AND (scope_kind = 'repo' OR (scope_kind = 'worktree' AND worktree_id = ?2))
-               AND topic_key = ?3
-             ORDER BY valid_from DESC, decision_id ASC",
-        )
-        .map_err(map_tx_err)?;
-    let tk_rows = by_tk
-        .query_map(
-            params![repo_id.as_str(), worktree_id.as_str(), parsed_tk.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .map_err(map_tx_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_tx_err)?;
-    Ok(tk_rows)
-}
-
-type RawEvidenceRow = (String, String, String, String, i64, i64);
-
-fn collect_evidence_for_decisions_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    decision_ids: &[String],
-) -> Result<Vec<RawEvidenceRow>, RsvuError> {
-    let mut out = Vec::new();
-    let mut st = tx
-        .prepare(
-            "SELECT host, source_id, session_id, message_id, evidence_offset, created_at
-             FROM decision_evidence
-             WHERE decision_id = ?1",
-        )
-        .map_err(map_tx_err)?;
-    for did in decision_ids {
-        let rows = st
-            .query_map(params![did], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })
-            .map_err(map_tx_err)?;
-        for item in rows {
-            out.push(item.map_err(map_tx_err)?);
-        }
-    }
-    Ok(out)
 }

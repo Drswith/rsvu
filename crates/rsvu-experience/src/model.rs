@@ -39,8 +39,7 @@ impl Default for WindowBudget {
 }
 
 impl WindowBudget {
-    /// Effective turn horizon used identically across command-retry suppression, window lookback,
-    /// and segmented offline catch-up context loading so online, offline, and full rebuild match.
+    /// Effective turn horizon used across command-retry suppression and lookback.
     #[must_use]
     pub const fn effective_action_horizon_turns(self) -> u32 {
         if self.max_candidate_span_turns > 16 {
@@ -49,20 +48,19 @@ impl WindowBudget {
             16
         }
     }
-
-    /// Effective minimum turn lookback ensuring multi-turn spans never split across the freeze boundary.
+    /// Effective minimum turn lookback ensuring multi-turn spans never split across freeze boundaries.
     #[must_use]
     pub fn effective_lookback_turns(self) -> u32 {
         self.recent_turns.max(self.max_candidate_span_turns)
     }
 }
 
-/// Execution mode distinguishing online real-time appends from offline catch-up and full prefix rebuilds.
+/// Execution mode distinguishing online real-time appends from offline catch-up and full rebuilds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestExtractMode {
-    /// Online single-turn or small-batch append: freeze prefix, replace tail, mark `pending_recompute` if over budget.
+    /// Online single-turn or small-batch append: freeze prefix, replace tail.
     OnlineAppend,
-    /// Initial import or large offline backlog catch-up: segmented window progression without online circuit-breaking.
+    /// Initial import or large offline backlog catch-up: segmented window progression.
     OfflineCatchup {
         /// Maximum turns processed per transaction segment.
         segment_turns: u32,
@@ -94,7 +92,6 @@ impl CandidatePolarity {
             (ConfirmationState::Inferred, Self::Abandon) => "inferred:abandon",
         }
     }
-
     /// Decodes `(ConfirmationState, CandidatePolarity)` from persisted `candidate_kind`.
     #[must_use]
     pub fn decode_kind(raw: &str) -> Option<(ConfirmationState, Self)> {
@@ -108,12 +105,12 @@ impl CandidatePolarity {
     }
 }
 
-/// Separation between algorithm-inferred candidates and explicit user-confirmed rules (`DRS-193` §4).
+/// Storage-level scope/tier state (`repo`-shared vs `worktree`-local).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConfirmationState {
-    /// Algorithmically inferred from session dialogue and coding outcomes (`worktree`-local).
+    /// Algorithmically inferred (`worktree`-local).
     Inferred,
-    /// Explicitly confirmed by the user as an enduring rule or decision (`repo`-shared).
+    /// Repo-shared tier (`user_confirmed` distinguishes explicit user rules from auto-observations).
     Confirmed,
 }
 
@@ -131,11 +128,11 @@ impl ConfirmationState {
 /// Visibility scope of a persisted decision (`decisions.scope_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DecisionScope {
-    /// Shared across all worktrees of the same `RepoId` (requires `Confirmed`).
+    /// Shared across all worktrees of the same `RepoId`.
     Repo,
     /// Isolated to a single `(RepoId, WorktreeId)`.
     Worktree,
-    /// User-confirmed cross-repository rule (checked only when global rules are enabled).
+    /// User-confirmed cross-repository rule.
     Global,
 }
 
@@ -151,10 +148,10 @@ impl DecisionScope {
     }
 }
 
-/// Immutable pointer back to the original host message or action byte offset (`DRS-193` §6 item 4).
+/// Immutable pointer back to the original host message or action byte offset.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EvidencePointer {
-    /// Upstream agent host (`"codex"`, `"cursor"`, `"claude-code"`, `"opencode"`).
+    /// Upstream agent host.
     pub host: String,
     /// Upstream source file or DB identifier.
     pub source_id: SourceId,
@@ -173,23 +170,23 @@ pub struct EvidencePointer {
 pub struct ExtractedCandidate {
     /// Starting turn sequence of supporting evidence.
     pub turn_seq: TurnSeq,
-    /// Ending turn sequence (`end_turn_seq - turn_seq <= max_candidate_span_turns`).
+    /// Ending turn sequence.
     pub end_turn_seq: TurnSeq,
     /// Primary message or action identifier anchoring this candidate.
     pub message_id: MessageId,
-    /// Unique record byte offset within the session (`evidence_offset`).
+    /// Unique record byte offset within the session.
     pub evidence_offset: ByteOffset,
     /// Extractor rule version.
     pub rule_version: RuleVersion,
-    /// Explicit user confirmation vs algorithmic inference.
+    /// Repo-tier vs worktree-local tier classification.
     pub confirmation: ConfirmationState,
     /// Adopt vs Abandon stance.
     pub polarity: CandidatePolarity,
-    /// Algorithmic confidence (`0..=100`), kept strictly separate from `ConfirmationState`.
+    /// Algorithmic confidence (`0..=85` for auto-extracted items).
     pub confidence: u8,
-    /// Deterministic structural anchor (`None` for unanchored natural-language notes).
+    /// Deterministic structural anchor.
     pub topic_key: Option<TopicKey>,
-    /// Concise redacted summary of the rule or experience claim.
+    /// Concise redacted summary of the claim.
     pub claim_text: String,
     /// Unix timestamp of the primary turn.
     pub created_at: i64,
@@ -200,7 +197,7 @@ pub struct ExtractedCandidate {
 pub struct WindowExtractReport {
     /// Computed `window_start_seq` after cross-boundary back-shifting.
     pub window_start_seq: u32,
-    /// True if online byte budget was exceeded and session was marked `pending_recompute = 1`.
+    /// True if online byte budget was exceeded.
     pub deferred_over_budget: bool,
     /// Tail candidates deleted prior to recomputation.
     pub candidates_deleted: usize,
@@ -211,9 +208,9 @@ pub struct WindowExtractReport {
     pub unanchored_candidates_inserted: usize,
     /// Distinct `TopicKey`s merged across prefix + tail.
     pub topics_reconciled: usize,
-    /// True if repo-wide shared confirmed decisions changed (`repo_versions.shared_version` bumped).
+    /// True if repo-wide shared decisions changed.
     pub shared_version_bumped: bool,
-    /// True if worktree-local visible state changed (`worktree_versions.local_version` bumped).
+    /// True if worktree-local visible state changed.
     pub local_version_bumped: bool,
 }
 
@@ -222,7 +219,7 @@ pub struct WindowExtractReport {
 pub struct CodexExperienceIngestReport {
     /// True if the source was excluded before persistence.
     pub excluded: bool,
-    /// True if truncation, replacement, edit, or cursor/policy upgrade triggered reconciliation.
+    /// True if truncation, replacement, edit, or upgrade triggered reconciliation.
     pub reconciled: bool,
     /// Final durably committed byte offset.
     pub committed_offset: ByteOffset,
@@ -258,13 +255,13 @@ impl CodexExperienceIngestReport {
 /// Caller intent distinguishing unsolicited `hook-prompt` injection from active search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueryMode {
-    /// Unsolicited prompt hook: strict relevance gate to guard negative-sample precision (`<= 1%`).
+    /// Unsolicited prompt hook: strict relevance gate.
     HookPrompt,
-    /// Explicit user/MCP project query: includes lower-confidence candidates and broader matches.
+    /// Explicit user/MCP project query.
     ActiveQuery,
 }
 
-/// Explicit request context for project experience lookup (`AGENTS.md` §1.2: never infer `cwd`).
+/// Explicit request context for project experience lookup (`AGENTS.md` §1.2).
 #[derive(Debug, Clone)]
 pub struct ProjectQueryRequest {
     /// Explicit caller working directory.
@@ -285,15 +282,18 @@ pub struct ProjectQueryRequest {
     pub include_global_rules: bool,
 }
 
-/// Single recalled decision with full provenance chain.
+/// Single recalled decision with full provenance chain and explicit user-authority flag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecalledDecision {
     /// Stable decision identifier.
     pub decision_id: String,
     /// Visibility tier (`repo`, `worktree`, `global`).
     pub scope: DecisionScope,
-    /// `confirmed` vs `inferred`.
+    /// Storage scope tier (`Confirmed` vs `Inferred`).
     pub confirmation: ConfirmationState,
+    /// True strictly when backed by explicit user `rsvu note` / `rsvu promote` / imported user notes.
+    #[serde(default)]
+    pub user_confirmed: bool,
     /// `Adopt` vs `Abandon` stance.
     pub polarity: CandidatePolarity,
     /// Optional deterministic structural anchor.
@@ -306,54 +306,53 @@ pub struct RecalledDecision {
     pub evidence: Vec<EvidencePointer>,
 }
 
-/// Side-by-side conflict presentation for unanchored natural-language claims (`DRS-193` §4).
+/// Side-by-side conflict presentation for unanchored natural-language claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnanchoredConflict {
-    /// Newer or adopting claim with timestamps and evidence.
+    /// Newer or adopting claim.
     pub side_a: RecalledDecision,
-    /// Competing claim with timestamps and evidence (never auto-superseded without an anchor).
+    /// Competing claim.
     pub side_b: RecalledDecision,
 }
 
-/// Per-stage decision delivery funnel counters distinguishing unextracted, below-threshold,
-/// stale-guarded, and character-budget-truncated outcomes.
+/// Per-stage decision delivery funnel counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HookFunnelStats {
     /// Active scoped decisions evaluated before scoring.
     pub decisions_evaluated: usize,
-    /// Active decisions filtered out because relevance score was below threshold.
+    /// Active decisions filtered out below threshold.
     pub below_threshold_filtered: usize,
-    /// Qualified decisions suppressed by the live-worktree stale symbol/file guard.
+    /// Qualified decisions suppressed by the stale symbol/file guard.
     pub stale_guard_filtered: usize,
-    /// Qualified items/conflicts omitted due to `max_items` or `max_context_chars` truncation.
+    /// Qualified items/conflicts omitted due to budget truncation.
     pub budget_truncated_items: usize,
 }
 
 /// Structured response for `hook-prompt` and project queries, including audit diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookPromptResponse {
-    /// Resolved repository identity (`None` when degraded before scope resolution).
+    /// Resolved repository identity.
     pub repo_id: Option<RepoId>,
-    /// Resolved worktree identity (`None` when degraded before scope resolution).
+    /// Resolved worktree identity.
     pub worktree_id: Option<WorktreeId>,
     /// Observed composite project version at query time.
     pub project_version: ProjectVersion,
-    /// True when served directly from in-memory version-validated cache (`0` rows scanned).
+    /// True when served directly from in-memory version-validated cache.
     pub cache_hit: bool,
     /// Non-conflicting recalled decisions ranked by relevance.
     pub items: Vec<RecalledDecision>,
-    /// Unanchored natural-language conflicts presented side-by-side without taking sides.
+    /// Unanchored natural-language conflicts presented side-by-side.
     pub unanchored_conflicts: Vec<UnanchoredConflict>,
-    /// Compact formatted context block ready for `hook-prompt` stdout (`""` when nothing qualifies).
+    /// Compact formatted context block ready for `hook-prompt` stdout.
     pub formatted_context: String,
-    /// Structured fail-open reason if degraded (`None` on normal execution; prevents false TN counting).
+    /// Structured fail-open reason if degraded.
     pub degraded_reason: Option<String>,
     /// Per-stage ranking and delivery funnel counters.
     #[serde(default)]
     pub funnel: HookFunnelStats,
 }
 
-/// Snapshot of per-project cache reloads and SQLite experience rows scanned (`DRS-193` §3.5).
+/// Snapshot of per-project cache reloads and SQLite experience rows scanned.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AuditSnapshot {
     /// Cache misses / reloads keyed by `"<repo_id>:<worktree_id>"`.
@@ -372,27 +371,23 @@ impl AuditMetrics {
     /// Records a cache miss reload and the exact number of SQLite experience rows scanned.
     pub fn record_reload_and_scan(&self, scope_key: &str, rows_scanned: u64) {
         if let Ok(mut guard) = self.inner.lock() {
-            let reloads = guard
+            *guard
                 .cache_reloads_by_project
                 .entry(scope_key.to_owned())
-                .or_insert(0);
-            *reloads = reloads.saturating_add(1);
-            let scanned = guard
+                .or_insert(0) += 1;
+            *guard
                 .experience_rows_scanned
                 .entry(scope_key.to_owned())
-                .or_insert(0);
-            *scanned = scanned.saturating_add(rows_scanned);
+                .or_insert(0) += rows_scanned;
         }
     }
-
-    /// Resets all counters after warm-up (`DRS-193` §3.5 A/B isolation audit protocol).
+    /// Resets all counters after warm-up.
     pub fn reset(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.cache_reloads_by_project.clear();
             guard.experience_rows_scanned.clear();
         }
     }
-
     /// Returns a point-in-time copy of all counters.
     #[must_use]
     pub fn snapshot(&self) -> AuditSnapshot {
